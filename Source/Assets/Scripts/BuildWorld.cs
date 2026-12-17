@@ -426,6 +426,7 @@ public class BuildWorld : MonoBehaviour {
             }
         }
 
+        LostGrains.FinalPass();     // grains outside the container now are lost, not saved
         if(saveDataFile) DataSaver.saveLocationData(rock, saveFolder);
         if (saveGrainsFile) DataSaver.saveSingleGrainsMesh(rock, saveFolder);
         if (saveRockFile) DataSaver.saveMeshData(rock, saveFolder);
