@@ -1,0 +1,91 @@
+"""Saved positions are in the container's rest frame, and two grain keys 1.3 read swapped.
+
+1. The 1.3 keys Shake Transversely / Shake Rotationally move and tilt the container from the first
+   grain on. 1.3 wrote Results.dat in world coordinates while the container was still tilted (up to
+   180 x Shaking Rotation Fraction degrees about each axis) and, with Shake Transversely, after it
+   had wandered off (1.3 added each random jump to the last position), so grains touching the wall
+   appeared outside it. Now the shaking stops at the end of deposition, the container goes back to
+   rest, and every save is written in the container's rest frame. A grain touching the wall is then
+   at most the contact offset (Contact Offset = 0.01 in the template) past the inner wall radius;
+   the 1.3 build had grains 0.09 past it with Shaking Rotation Fraction 0.005 (seed 51) and 0.9 with
+   Shake Transversely.
+2. 1.3 read "Exact Vertical Creation" into Disappear At Bottom and the other way round.
+"""
+import json
+
+import numpy as np
+import pytest
+
+from particula.params import Params
+from particula.runner import run
+
+MONO = {"Mono": [(1.0, 1.0)]}
+TIMEOUT = 300
+CONTACT_OFFSET = 0.01
+
+
+def small(n=250, **values):
+    return Params.template().update({"Grain Count Goal": n, "Estimated Porosity": 0.55, **values})
+
+
+def finished(result):
+    assert not result.timed_out and result.exit_code == 0, result.log_text()[-3000:]
+    return json.load(open(result.run_info_path, encoding="utf-8"))
+
+
+def grains(result):
+    """x, y, z, d, identifier of every saved grain."""
+    with open(result.results_path) as fh:
+        rows = [line.split() for line in fh.read().splitlines()[1:]]
+    xyzd = np.array([[float(r[1]), float(r[2]), float(r[3]), float(r[7])] for r in rows])
+    ident = np.array([int(r[0].split("-I")[1]) for r in rows])
+    return xyzd[:, 0], xyzd[:, 1], xyzd[:, 2], xyzd[:, 3], ident
+
+
+@pytest.mark.parametrize("values", [
+    {"Shake Rotationally": True, "Shaking Rotation Fraction": 0.005},
+    {"Shake Transversely": True, "Shaking Fraction": 0.01},
+])
+def test_shaken_pack_is_saved_inside_the_container(exe, tmp_path, values):
+    r = run(exe, small(**values), str(tmp_path), psd=MONO, timeout=TIMEOUT, seed=51)
+    info = finished(r)
+    c = info["container"]
+    radius, floor, top = c["inner_diameter"] / 2, c["floor_z"], c["floor_z"] + c["height"]
+    assert floor == pytest.approx(0.0, abs=1e-4)          # the container's rest floor
+    x, y, z, d, _ = grains(r)
+    # grains between floor and rim (grains that fell out of the container are elsewhere)
+    held = (z - d / 2 >= floor - 0.05) & (z + d / 2 <= top) & (np.hypot(x, y) < radius + 1)
+    assert held.sum() > 150
+    past_wall = np.hypot(x, y)[held] + d[held] / 2 - radius
+    assert past_wall.max() <= CONTACT_OFFSET, np.sort(past_wall)[-5:]
+    assert (z - d / 2)[held].min() >= floor - CONTACT_OFFSET
+    assert info["settled"] is True                         # the shaking stopped, so the pack settled
+
+
+def test_exact_vertical_creation_and_disappear_at_bottom_are_read_as_named(exe, tmp_path):
+    # Exact Vertical Creation = True: a grain is made exactly 2 units above the rim (when that spot
+    # is free: 2 grains per second leaves the previous one 1.2 units lower). Saved at once
+    # (Settle Max Time = 0), the last grain made has not moved yet.
+    exact = run(exe, small(80, **{"Bed 1 Grain 1 Exact Vertical Creation": True, "Deposition Rate Per Sec": 2,
+                                  "Bed 1 Grain 1 Disappear At Bottom": False, "Settle Max Time": 0}),
+                str(tmp_path / "exact"), psd=MONO, timeout=TIMEOUT, seed=52)
+    info = finished(exact)
+    assert info["parameters"]["Bed 1 Grain 1 Exact Vertical Creation"] == "True"
+    assert info["parameters"]["Bed 1 Grain 1 Disappear At Bottom"] == "False"
+    c = info["container"]
+    x, y, z, d, ident = grains(exact)
+    assert z[np.argmax(ident)] == pytest.approx(c["floor_z"] + c["height"] + 2.0, abs=1e-3)
+    # nothing disappeared: inside the container most grains rest on other grains, off the floor
+    off_floor = (z - d / 2 > c["floor_z"] + 1) & (z + d / 2 <= c["floor_z"] + c["height"])
+    assert off_floor.sum() > 40
+
+    # Disappear At Bottom = True: a grain that touches the container floor is switched off where it
+    # is, so the grains after it fall through it to the floor too: every saved grain lies on the floor.
+    gone = run(exe, small(**{"Bed 1 Grain 1 Exact Vertical Creation": False,
+                             "Bed 1 Grain 1 Disappear At Bottom": True}),
+               str(tmp_path / "gone"), psd=MONO, timeout=TIMEOUT, seed=52)
+    info = finished(gone)
+    assert info["parameters"]["Bed 1 Grain 1 Disappear At Bottom"] == "True"
+    x, y, z, d, _ = grains(gone)
+    assert len(z) > 150
+    assert (z - d / 2).max() < info["container"]["floor_z"] + 0.1
