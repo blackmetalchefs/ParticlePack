@@ -724,6 +724,7 @@ public class BuildWorld : MonoBehaviour {
         string results = Path.Combine(saveFolder, "Results.dat");
         string poured = Path.Combine(saveFolder, "Results_poured.dat");
         ContainerFrame.Set(Container.GetComponent<Transform>(), containerRestPosition, containerRestRotation);
+        LostGrains.FinalPass();     // grains outside the container now are lost, not saved
         DataSaver.saveLocationData(rock, saveFolder);
         if (File.Exists(poured)) { File.Delete(poured); }
         File.Move(results, poured);
@@ -735,6 +736,7 @@ public class BuildWorld : MonoBehaviour {
     {
         string saveFolder = PrepareSaveFolder();
         ContainerFrame.Set(Container.GetComponent<Transform>(), containerRestPosition, containerRestRotation);
+        LostGrains.FinalPass();     // grains outside the container now are lost, not saved
         if(saveDataFile) DataSaver.saveLocationData(rock, saveFolder);
         if (saveGrainsFile) DataSaver.saveSingleGrainsMesh(rock, saveFolder);
         if (saveRockFile) DataSaver.saveMeshData(rock, saveFolder);
