@@ -392,11 +392,16 @@ def read_psd(path: str, unit_um: float | None = None) -> PSD:
 
     A byte order mark, CRLF and blank (or whitespace-only) lines are accepted. A line is a
     comment only when its first character is `-` (an indented " - note" is an error, as in the
-    program). Numbers must be plain decimals: no `_`, nan or inf. A row with a diameter <= 0 or a
-    negative proportion is an error. Every error names the file and line number."""
+    program). Numbers must be plain decimals: no `_`, nan or inf. A row with proportion exactly 0
+    is legal whatever its diameter and is dropped (the files shipped with 1.3 pad their tables
+    with `0,0` and `-0.01,0` rows). A negative proportion, or a diameter <= 0 with a positive
+    proportion, is an error. A line starting with `-` is a comment unless a digit or `.` follows;
+    then it is a row under the same rules. Every error names the file and line number."""
     d, p = [], []
     for n, line in enumerate(_lines(path), 1):
-        if not line.strip() or line.startswith("-"):
+        if not line.strip():
+            continue
+        if line.startswith("-") and not (len(line) > 1 and (line[1].isdigit() or line[1] == ".")):
             continue
         where = f"{path}, line {n}"
         parts = line.split(",")
@@ -406,14 +411,16 @@ def read_psd(path: str, unit_um: float | None = None) -> PSD:
             dv, pv = (_parse_number(x) for x in parts)
         except ValueError:
             raise ValueError(f"{where}: not a 'diameter,proportion' row: {line!r}") from None
-        if dv <= 0:
-            raise ValueError(f"{where}: diameter must be positive: {line!r}")
         if pv < 0:
             raise ValueError(f"{where}: proportion must not be negative: {line!r}")
+        if pv == 0:
+            continue
+        if dv <= 0:
+            raise ValueError(f"{where}: diameter must be positive: {line!r}")
         d.append(dv)
         p.append(pv)
     if not d:
-        raise ValueError(f"{path}: no rows")
+        raise ValueError(f"{path}: no row with a positive proportion")
     return PSD(np.array(d), np.array(p), unit_um)
 
 
