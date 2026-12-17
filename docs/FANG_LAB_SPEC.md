@@ -55,7 +55,10 @@ PARTICULA ERROR code=<n> msg="<text>"
 PARTICULA DONE code=0
 ```
 
-`x y z` in LOST lines use the Results.dat convention (z is up).
+`x y z` in LOST lines use the Results.dat convention (z is up). A lost grain is removed from the
+pack and is never written to Results.dat. Just before every save, any grain whose centre is
+outside the space grains can occupy (below the floor, outside the inner wall, or resting on top of
+the wall) is counted as lost with its route.
 
 ## 4. Parameter file
 
@@ -74,28 +77,40 @@ mark at the start of the file is accepted. Rules that are new:
 |---|---|---|---|
 | Random Seed | integer | 0 | 0 picks a seed (not from the clock, so runs started together differ) and logs it; any other value makes grain sizes, order and spawn points repeat |
 | Settle Max Time | number | 30 | Simulated seconds to wait after the last grain (or after agitation) at most. 0 gives the 1.3 behaviour: save at once |
-| Settle Speed Threshold | number | 0.02 | Settled when every grain's speed is below this (units per simulated second) for `Settle Hold Time` |
-| Settle Hold Time | number | 1 | Simulated seconds the speed must stay below the threshold |
+| Settle Speed Threshold | number | 0.02 | Settled when, over one `Settle Hold Time`, no grain has moved further than this threshold times the hold time (so it is a mean speed, in units per simulated second; a grain that only jitters in place does not block settling) |
+| Settle Hold Time | number | 1 | Length of the window, in simulated seconds, over which movement is judged. Must be greater than 0 |
 | Max Run Time | number | 0 | Wall-clock seconds; 0 means no cap. Reaching it is exit 5 |
 | Save Poured State | boolean | False | Also save the pack after the first settle, before any agitation |
 
-### Agitation Parameters (new section, wave 2: names may still change)
+### Agitation Parameters (new section)
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | Tap Count | integer | 0 | Vertical taps after the first settle |
-| Tap Height | number | 0.1 | Lift per tap, in simulation units |
-| Tap Rate | number | 2 | Taps per simulated second |
-| Shake After Deposition | boolean | False | Sideways shake after the first settle (uses `Shaking Fraction`) |
+| Tap Height | number | 1.0 | Lift per tap, in simulation units (about one coarse-grain diameter). The container is lifted, falls freely from this height and stops dead at its rest height |
+| Tap Rate | number | 0.8 | Taps per simulated second. A tap needs the lift, the fall time sqrt(2 x height / g) and a rest, so a rate too fast for the height is exit 2 |
+| Shake After Deposition | boolean | False | Sideways shake after the first settle: a sine along x with amplitude `Shaking Fraction` times the container's inner width |
+| Shake Frequency | number | 5 | Cycles per simulated second of that sine. `Fixed Delta Time` above 1 / (8 x frequency) is exit 2 |
 | Shake Duration | number | 0 | Simulated seconds of sideways shake |
 | Lid During Agitation | boolean | True | Close the lid while tapping or shaking |
 
-The 1.3 keys `Shake Transversely` and `Shake Rotationally` keep their meaning: shake from the
-first grain on.
+The 1.3 keys `Shake Transversely` and `Shake Rotationally` still shake from the first grain on,
+with two changes: the random offset is measured from the rest position (in 1.3 it accumulated and
+the container drifted away), and the shake stops when deposition ends, the container returns to
+rest and the pack settles before the save.
+
+`Deposition Rate Per Sec` is capped at one grain per `Fixed Delta Time` x `Time Scale` of simulated
+time (20 per second with the lab's values), which is the rate 1.3 really used. A higher request
+is logged and the cap applies.
+
+Run order: deposit, settle, tap (if `Tap Count` > 0), shake (if asked), settle2 (only after
+agitation), save. The container is back at its rest position and rotation before settle2.
 
 ## 5. Output files (in the save folder)
 
-- `Results.dat`: unchanged from 1.3. Space-separated, one header line, columns
+- `Results.dat`: same format as 1.3. Positions are in the container's rest frame, so a pack saved
+  while the container is displaced or tilted still sits inside the container RunInfo.json
+  describes (1.3 wrote world coordinates). Space-separated, one header line, columns
   `Name PositionX PositionY PositionZ RotationEu1 RotationEu2 RotationEu3 ScaleX ScaleY ScaleZ Mass Density Volume SurfaceArea`.
   PositionZ is up. For spheres ScaleX is the diameter. Grain names are `B<bed>-G<group>-I<index>`.
 - `Results_poured.dat`: same format, written when `Save Poured State = True`.
