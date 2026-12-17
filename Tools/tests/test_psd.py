@@ -334,3 +334,14 @@ def test_read_psd_drops_zero_proportion_padding_rows(tmp_path):
     psd = P.read_psd(str(f))
     assert list(psd.diameters) == [1.0, 2.0]
     assert list(psd.proportions) == [0.5, 0.5]
+
+
+def test_weights_typed_as_rounded_percentages_are_rescaled():
+    # three cuts whose rounded weights sum to 0.998 give the same PSD as the exact thirds;
+    # a sum of 0.99 is still refused
+    exact = P.from_cuts([P.Cut(1 / 3, [1.0]), P.Cut(1 / 3, [2.0]), P.Cut(1 / 3, [4.0])], 1)
+    rounded = P.from_cuts([P.Cut(0.3327, [1.0]), P.Cut(0.3327, [2.0]), P.Cut(0.3326, [4.0])], 1)
+    assert rounded.proportions == pytest.approx(exact.proportions, rel=1e-3)
+    assert sum(rounded.proportions) == pytest.approx(1.0, rel=TOL)
+    with pytest.raises(ValueError, match="sum to"):
+        P.from_cuts([P.Cut(0.33, [1.0]), P.Cut(0.33, [2.0]), P.Cut(0.33, [4.0])], 1)

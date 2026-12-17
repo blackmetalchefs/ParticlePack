@@ -366,3 +366,13 @@ def test_volume_weighted_diameter_is_d43_not_the_mean():
     # d = 1 and 2: sum d^4 / sum d^3 = (1 + 16) / (1 + 8) = 17/9; the plain mean is 1.5.
     pack = make_pack([0, 0], [0, 0], [1, 3], [1, 2], cyl(2.0))
     assert dn.volume_weighted_diameter(pack) == pytest.approx(17 / 9, abs=1e-12)
+
+
+def test_core_warns_when_it_is_about_one_grain_wide():
+    # grains up to 0.6 across (volume-weighted diameter about 0.5) in a container of radius 1.25:
+    # the default core radius is 0.625, under two such diameters, so the result carries a warning.
+    # In a container of radius 5 the core radius is 4 and there is none.
+    narrow = random_pack(n=60, seed=3, radius=1.25)
+    wide = random_pack(n=400, seed=3, radius=5.0)
+    assert "noisy" in (dn.core_region(narrow).warning or "")
+    assert dn.core_region(wide).warning is None
