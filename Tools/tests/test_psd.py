@@ -280,7 +280,9 @@ def test_mean_number_is_weighted():
     (" - indented note\n1,1\n", "line 1"),
     ("1_0,0.5\n", "line 1"),
     ("1,1\n0,0.5\n", "line 2: diameter"),
-    ("1,1\n-2,0.5\n2,-0.5\n", "line 3: proportion"),
+    ("1,1\n-2,0.5\n", "line 2: diameter"),
+    ("1,1\n2,-0.5\n", "line 2: proportion"),
+    ("0,0\n-0.01,0\n", "no row with a positive proportion"),
     ("nan,1\n", "line 1"),
 ])
 def test_read_psd_is_as_strict_as_the_program(tmp_path, text, msg):
@@ -323,3 +325,12 @@ def test_cli_compare_refuses_empty_results_and_bad_classes(tmp_path, capsys):
         assert P.main(["compare", str(empty), psd_file, "--requested", "10", "--classes", k]) == 2
         assert capsys.readouterr().err.startswith("error:")
     assert P.main(["compare", str(empty), psd_file, "--requested", "10"]) == 0
+
+
+def test_read_psd_drops_zero_proportion_padding_rows(tmp_path):
+    # the files shipped with 1.3 pad their tables with rows like these; none can be sampled
+    f = tmp_path / "padded.txt"
+    f.write_text("-0.01,0\n0,0\n1,0.5\n- a comment\n2,0.5\n3,0\n")
+    psd = P.read_psd(str(f))
+    assert list(psd.diameters) == [1.0, 2.0]
+    assert list(psd.proportions) == [0.5, 0.5]
