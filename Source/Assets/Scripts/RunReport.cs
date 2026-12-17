@@ -17,7 +17,8 @@ public static class RunReport
         json.Append("  \"container\": " + ContainerJson(container) + ",\n");
         json.Append("  \"requested_grains\": " + requestedGrains.ToString(CultureInfo.InvariantCulture) + ",\n");
         json.Append("  \"saved_grains\": " + savedGrains.ToString(CultureInfo.InvariantCulture) + ",\n");
-        json.Append("  \"lost_grains\": " + (requestedGrains - savedGrains).ToString(CultureInfo.InvariantCulture) + ",\n");
+        json.Append("  \"lost_grains\": " + LostGrains.Count.ToString(CultureInfo.InvariantCulture) + ",\n");
+        json.Append("  \"lost\": " + LostGrains.CountsJson() + ",\n");
         json.Append("  \"phases\": " + RunState.PhasesJson(RunState.SimTime) + ",\n");
         json.Append("  \"settled\": " + (RunState.Settled ? "true" : "false") + ",\n");
         json.Append("  \"parameters\": {");

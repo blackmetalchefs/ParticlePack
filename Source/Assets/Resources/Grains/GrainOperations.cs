@@ -18,15 +18,17 @@ public class GrainOperations : MonoBehaviour {
     public float grainSurfaceArea;
 
 
-    // Use this for initialization
-    void Start () {
-	
-	}
-	
+    // Every grain is watched for leaving the container (LostGrains.cs). Awake, not Start: the grain
+    // types override Start.
+    void Awake () {
+        LostGrains.Register(this);
+    }
+
 	// Update is called once per frame
 	void Update () {
-        if (gameObject.GetComponent<Transform>().position.y < -20)
+        if (gameObject.GetComponent<Transform>().position.y < LostGrains.DestroyBelowY)
         {
+            LostGrains.DestroyedBelow(this);
             Destroy(gameObject);
         }
 
