@@ -17,7 +17,7 @@ using System.Globalization;
 //   - side: the circle of radius R (an ellipse if Container Scale x != z) or the four box faces,
 //     extended straight up without end, so grains falling above the rim cannot be thrown out sideways
 //   - lid: the underside of the lid while the lid is closed, for grains that were below it
-// A grain whose sphere has gone into a surface by more than a small tolerance is put back so it just
+// A grain that has gone into a surface by more than a small tolerance is put back so it just
 // touches the surface, and its velocity relative to the surface gets one contact impulse: the normal
 // part is stopped (or reversed by the bounciness, as the engine does above Bounce Threshold) and the
 // sliding part is reduced by Coulomb friction (static, then dynamic), using the container's friction
@@ -27,6 +27,12 @@ using System.Globalization;
 // solved together with the grain-grain contacts. This correction only acts when the engine has let a
 // grain go deeper than the tolerance (fast grains, a moving container), so a resting pack is never
 // touched by it. The tolerance is 10 % of the grain radius, at most 0.002.
+//
+// The grain is treated as a sphere about its centre. For a sphere that is the grain itself. For other
+// shapes (Realistic, Cube, DeformedCube, a stretched sphere) it is a sphere that lies inside the grain:
+// 0.8 times the shortest distance from the grain's centre to its collider's surface. The centre can
+// therefore never leave the container, but corners and bumps can reach into a wall; the engine's
+// colliders hold those, and a non-sphere resting on a flat side is never pushed by this correction.
 //
 // It runs right after each physics step (WaitForFixedUpdate), before the lost-grain watcher and
 // before anything is saved.
@@ -42,6 +48,7 @@ public class Containment : MonoBehaviour
         public Collider collider;
         public float radius = -1f;        // radius used against the walls; -1 until first seen
         public bool isSphere;
+        public Mesh measuredMesh;         // the collider mesh the radius was measured on (non-spheres)
         public bool belowLid = true;      // centre was below the lid underside last step
         public bool launched;             // test option -launchGrain
         public float bornAt = -1f;        // simulated time of its first step
@@ -85,11 +92,13 @@ public class Containment : MonoBehaviour
         active = this;
         ops = GetComponent<ContainerOperations>();
         containerBody = GetComponent<Rigidbody>();
+        if (ReadOptions() == false) return;   // a refused test option: the run is stopping
         ReadGeometry();
-        BuildWallAbove();
         prevPos = containerBody.position;
         prevRot = containerBody.rotation;
-        if (ReadOptions() == false) return;   // a refused test option: the run is stopping
+        // Test option -containmentOff: the container as before the fix, nothing added; the per-step pass
+        // still runs for the other test options (-launchGrain, -wallDiag) but corrects nothing
+        if (containmentOff == false) BuildWallAbove();
         StartCoroutine(AfterEachStep());
     }
 
@@ -211,43 +220,59 @@ public class Containment : MonoBehaviour
     //   -launchGrain vx,vy,vz,h     when a grain's centre first drops below height h above the floor, set its
     //                               velocity to (vx, vy, vz) in the container frame (y up): fires grains at
     //                               the wall or the floor at a known speed, which a parameter file cannot do
-    //   -containmentOff             do not correct anything (the 1.3 behaviour), so the lost-grain watcher
-    //                               can still be tested on grains that really leave
+    //   -containmentOff             none of this script's additions: no correction, no wall above the rim,
+    //                               and the side wall keeps the engine's default material (CylinderOperations
+    //                               asks ContainmentOffRequested), so the container behaves as before this fix
+    //                               and the lost-grain watcher can still be tested on grains that really leave
     bool ReadOptions()
     {
         string[] args = Environment.GetCommandLineArgs();
         bool allowed = Array.IndexOf(args, "-testOptions") >= 0;
         string refused = null;
-        for (int i = 0; i < args.Length; i++)
+        for (int i = 0; i < args.Length && refused == null; i++)
         {
             string a = args[i];
             if (a != "-wallDiag" && a != "-launchGrain" && a != "-containmentOff") continue;
-            if (allowed == false) { refused = a; break; }
+            if (allowed == false) { refused = "command line " + a + " is a test option: add -testOptions to use it"; break; }
             Debug.Log("WALL test option " + a + (i + 1 < args.Length && a != "-containmentOff" ? " " + args[i + 1] : ""));
             if (a == "-containmentOff") { containmentOff = true; continue; }
-            if (i + 1 >= args.Length) { refused = a + " (no value)"; break; }
+            string value = i + 1 < args.Length ? args[i + 1] : "";
             if (a == "-wallDiag")
             {
-                diagEvery = float.Parse(args[i + 1], CultureInfo.InvariantCulture);
+                if (TryNumber(value, out diagEvery) == false || diagEvery <= 0f)
+                    refused = "command line -wallDiag '" + value + "': give the interval in simulated seconds, a number above 0";
             }
             if (a == "-launchGrain")
             {
-                string[] v = args[i + 1].Split(',');
-                launchVelocity = new Vector3(float.Parse(v[0], CultureInfo.InvariantCulture),
-                                             float.Parse(v[1], CultureInfo.InvariantCulture),
-                                             float.Parse(v[2], CultureInfo.InvariantCulture));
-                launchBelow = float.Parse(v[3], CultureInfo.InvariantCulture);
+                string[] v = value.Split(',');
+                float vx = 0, vy = 0, vz = 0;
+                if (v.Length != 4 || !TryNumber(v[0], out vx) || !TryNumber(v[1], out vy) || !TryNumber(v[2], out vz) || !TryNumber(v[3], out launchBelow))
+                    refused = "command line -launchGrain '" + value + "': give four numbers vx,vy,vz,h";
+                launchVelocity = new Vector3(vx, vy, vz);
                 launch = true;
             }
         }
         if (refused != null)
         {
             // Same line and exit code as a parameter error (BuildWorld.Fail)
-            Debug.Log("PARTICULA ERROR code=2 msg=\"command line " + refused + " is a test option: add -testOptions to use it\"");
+            Debug.Log("PARTICULA ERROR code=2 msg=\"" + refused.Replace("\"", "'") + "\"");
             Application.Quit(2);
             return false;
         }
         return true;
+    }
+
+    static bool TryNumber(string text, out float value)
+    {
+        return float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value)
+               && !float.IsNaN(value) && !float.IsInfinity(value);
+    }
+
+    // For the container scripts, which build the walls before this component exists
+    public static bool ContainmentOffRequested()
+    {
+        string[] args = Environment.GetCommandLineArgs();
+        return Array.IndexOf(args, "-testOptions") >= 0 && Array.IndexOf(args, "-containmentOff") >= 0;
     }
 
     //===================================================================
@@ -287,6 +312,7 @@ public class Containment : MonoBehaviour
             Rigidbody b = it.body;
             if (b.isKinematic || it.grain.gameObject.activeInHierarchy == false) continue;
             if (it.radius < 0f) { MeasureRadius(it); it.bornAt = Time.time; }
+            else if (it.measuredMesh != null && ((MeshCollider)it.collider).sharedMesh != it.measuredMesh) MeasureRadius(it);
 
             float r = it.radius;
             float tol = Mathf.Min(TolFraction * r, TolMax);
@@ -423,13 +449,17 @@ public class Containment : MonoBehaviour
     }
 
     //===================================================================
-    // Radius against the walls. Sphere: its collider radius. Other shapes (or a stretched sphere, which
-    // uses a mesh collider): half the smallest extent, so the centre can never reach a wall; the corners
-    // are left to the engine.
+    // Radius against the walls: the radius of a sphere about the grain's centre that lies inside the grain.
+    // Sphere: its collider radius. Box collider: half its smallest side. Mesh collider (Realistic,
+    // DeformedCube, a stretched sphere): 0.8 x the shortest distance from the centre to the mesh surface,
+    // scaled. That distance is a true lower bound of the centre-to-surface distance in every direction
+    // (the engine uses the convex hull of the mesh, which contains the mesh); the factor 0.8 leaves room
+    // for the engine simplifying a hull of more than 255 vertices, which can cut slightly into it.
     static void MeasureRadius(Item it)
     {
         Transform t = it.grain.transform;
         Vector3 s = t.lossyScale;
+        it.measuredMesh = null;
         SphereCollider sphere = it.grain.GetComponent<SphereCollider>();
         if (sphere != null && sphere.enabled)
         {
@@ -439,10 +469,59 @@ public class Containment : MonoBehaviour
             return;
         }
         it.isSphere = false;
-        it.collider = it.grain.GetComponent<Collider>();
+        it.collider = null;
         foreach (Collider col in it.grain.GetComponents<Collider>()) if (col.enabled) { it.collider = col; break; }
-        Vector3 size = it.grain.GetComponent<MeshFilter>().sharedMesh.bounds.size;
-        it.radius = 0.5f * Mathf.Min(Mathf.Abs(size.x * s.x), Mathf.Min(Mathf.Abs(size.y * s.y), Mathf.Abs(size.z * s.z)));
+        it.radius = 0f;   // unknown shape: only the centre is kept in
+        BoxCollider box = it.collider as BoxCollider;
+        MeshCollider meshCollider = it.collider as MeshCollider;
+        if (box != null)
+        {
+            Vector3 half = Vector3.Scale(box.size, s) * 0.5f;
+            it.radius = Mathf.Max(0f, Mathf.Min(Mathf.Abs(half.x), Mathf.Min(Mathf.Abs(half.y), Mathf.Abs(half.z))) - box.center.magnitude);
+        }
+        else if (meshCollider != null && meshCollider.sharedMesh != null)
+        {
+            it.measuredMesh = meshCollider.sharedMesh;
+            it.radius = 0.8f * DistanceToSurface(it.measuredMesh, s);
+        }
+    }
+
+    // Shortest distance from the mesh's origin to its surface (to any point of any triangle), with the
+    // mesh scaled by s. Done once per grain.
+    static float DistanceToSurface(Mesh mesh, Vector3 s)
+    {
+        Vector3[] v = mesh.vertices;
+        int[] tri = mesh.triangles;
+        for (int k = 0; k < v.Length; k++) v[k] = Vector3.Scale(v[k], s);
+        float best = float.PositiveInfinity;
+        for (int k = 0; k + 2 < tri.Length; k += 3)
+        {
+            float d = ClosestPointOnTriangle(Vector3.zero, v[tri[k]], v[tri[k + 1]], v[tri[k + 2]]).sqrMagnitude;
+            if (d < best) best = d;
+        }
+        return float.IsInfinity(best) ? 0f : Mathf.Sqrt(best);
+    }
+
+    // Closest point to p on triangle abc (Ericson, Real-Time Collision Detection, 5.1.5)
+    static Vector3 ClosestPointOnTriangle(Vector3 p, Vector3 a, Vector3 b, Vector3 c)
+    {
+        Vector3 ab = b - a, ac = c - a, ap = p - a;
+        float d1 = Vector3.Dot(ab, ap), d2 = Vector3.Dot(ac, ap);
+        if (d1 <= 0f && d2 <= 0f) return a;
+        Vector3 bp = p - b;
+        float d3 = Vector3.Dot(ab, bp), d4 = Vector3.Dot(ac, bp);
+        if (d3 >= 0f && d4 <= d3) return b;
+        float vc = d1 * d4 - d3 * d2;
+        if (vc <= 0f && d1 >= 0f && d3 <= 0f) return a + ab * (d1 / (d1 - d3));
+        Vector3 cp = p - c;
+        float d5 = Vector3.Dot(ab, cp), d6 = Vector3.Dot(ac, cp);
+        if (d6 >= 0f && d5 <= d6) return c;
+        float vb = d5 * d2 - d1 * d6;
+        if (vb <= 0f && d2 >= 0f && d6 <= 0f) return a + ac * (d2 / (d2 - d6));
+        float va = d3 * d6 - d5 * d4;
+        if (va <= 0f && (d4 - d3) >= 0f && (d5 - d6) >= 0f) return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+        float denom = 1f / (va + vb + vc);
+        return a + ab * (vb * denom) + ac * (vc * denom);
     }
 
     //===================================================================
@@ -462,7 +541,8 @@ public class Containment : MonoBehaviour
         int n = 0;
         foreach (Item it in items)
         {
-            if (it.grain == null || it.grain.gameObject.activeInHierarchy == false) continue;
+            // Hidden grains and cemented (kinematic) grains are not standing on the pack
+            if (it.grain == null || it.grain.gameObject.activeInHierarchy == false || it.body.isKinematic) continue;
             Vector3 q = inv * (it.body.position - pos);
             bool justSpawned = it.bornAt < 0f || Time.time - it.bornAt < 0.5f;
             if (q.y > rimY && !justSpawned && it.body.velocity.magnitude < 0.5f) n++;
