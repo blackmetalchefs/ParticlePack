@@ -170,6 +170,10 @@ def container_from_run_info(info: dict) -> Container:
     if kind == "Box":
         size = tuple(float(v) for v in c["size"])
         return Container("Box", None, float(c.get("floor_z", 0.0)), size[2], size, source="runinfo")
+    if c.get("inner_diameter") is None:
+        # the program writes null for an elliptical cylinder (x and z scale differ)
+        raise ValueError("RunInfo.json: the cylinder is elliptical (inner_diameters "
+                         f"{c.get('inner_diameters')}); this analysis needs a round cylinder or a box")
     return Container("Cylinder", float(c["inner_diameter"]) / 2.0, float(c.get("floor_z", 0.0)),
                      None if c.get("height") is None else float(c["height"]), source="runinfo")
 

@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from particula import density as dn
-from particula.results import Container, Pack, infer_container, load_pack, parse_name
+from particula.results import Container, Pack, container_from_run_info, infer_container, load_pack, parse_name
 
 HEADER = ("Name PositionX PositionY PositionZ RotationEu1 RotationEu2 RotationEu3 "
           "ScaleX ScaleY ScaleZ Mass Density Volume SurfaceArea\n")
@@ -250,3 +250,11 @@ def test_outside_allows_five_percent_of_the_radius_past_the_wall():
     pack = Pack(np.array(["B1-G1-I1", "B1-G1-I2"]), x, np.zeros(2), np.ones(2), np.full(2, 0.2),
                 Container("Cylinder", 2.0))
     assert list(pack.outside()) == [False, True]
+
+
+def test_elliptical_cylinder_in_run_info_is_refused():
+    # the program writes inner_diameter null when the container's two widths differ
+    info = {"container": {"type": "Cylinder", "inner_diameter": None, "inner_diameters": [8.0, 4.0],
+                          "height": 20.0, "floor_z": 0.0}}
+    with pytest.raises(ValueError, match="elliptical"):
+        container_from_run_info(info)
