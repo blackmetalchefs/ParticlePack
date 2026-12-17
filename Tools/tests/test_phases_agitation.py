@@ -119,6 +119,10 @@ def test_no_agitation_when_none_is_asked(exe, tmp_path):
     ({"Shake Duration": -1}, "Shake Duration"),
     ({"Settle Max Time": -1}, "Settle Max Time"),
     ({"Settle Hold Time": -0.5}, "Settle Hold Time"),
+    ({"Settle Hold Time": 0}, "Settle Hold Time"),          # a grain just made would count as settled
+    ({"Shake Frequency": 0}, "Shake Frequency"),
+    # a 5 Hz shake sampled every 0.1 s sees only the sine's zero crossings: at most 1 / (8 x 5) = 0.025
+    ({"Shake After Deposition": True, "Shake Duration": 2, "Fixed Delta Time": 0.1}, "0.025"),
 ])
 def test_agitation_values_that_cannot_run_are_exit_2(exe, tmp_path, values, words):
     r = run(exe, small(100, **values), str(tmp_path), psd=MONO, timeout=90)
@@ -126,3 +130,11 @@ def test_agitation_values_that_cannot_run_are_exit_2(exe, tmp_path, values, word
     errors = r.events("ERROR")
     assert r.exit_code == 2 and len(errors) == 1, r.log_text()[-2000:]
     assert words in errors[0]["msg"]
+
+
+def test_default_tap_is_one_unit_at_0_8_per_second(exe, tmp_path):
+    # Tap Height 1 and Tap Rate 0.8 by default (2 per second is too fast for a 1-unit fall)
+    r = run(exe, small(150, **{"Tap Count": 2}), str(tmp_path), psd=MONO, timeout=TIMEOUT, seed=25)
+    info = finished(r)
+    tap = info["phases"][2]
+    assert tap["name"] == "tap" and tap["t_end"] - tap["t_start"] == pytest.approx(2 / 0.8, abs=0.02)

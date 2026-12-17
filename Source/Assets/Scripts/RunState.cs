@@ -10,7 +10,8 @@ public static class RunState
     public static string Phase = "deposit";
 
     // Simulated seconds since the run started, at the start of the current physics step.
-    public static float SimTime = 0f;
+    // A double: a float has only about 0.0001 s resolution after 1000 s.
+    public static double SimTime = 0;
 
     // The phases so far, in order, for RunInfo.json. The current phase has End < 0.
     public class PhaseRecord

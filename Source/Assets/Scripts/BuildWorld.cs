@@ -97,10 +97,11 @@ public class BuildWorld : MonoBehaviour {
 
     [Header("Agitation Parameters")]
     public int tapCount = 0;
-    public float tapHeight = 0.1f;              // simulation units (a grain is about 1 unit across)
-    public float tapRate = 2;                   // taps per simulated second
+    public float tapHeight = 1f;                // simulation units (a grain is about 1 unit across)
+    public float tapRate = 0.8f;                // taps per simulated second (at most 0.86 for a height of 1)
     public bool shakeAfterDeposition = false;
     public float shakeDuration = 0;             // simulated seconds
+    public float shakeFrequency = 5;            // cycles per simulated second
     public bool lidDuringAgitation = true;
 
     public const string Version = "1.4-fl";
@@ -117,7 +118,10 @@ public class BuildWorld : MonoBehaviour {
     bool depositStarted = false;
     bool depositFinished = false;
     bool phasesDone = false;                    // nothing more for the controller to do
-    double calmSince = -1;                      // start of the current stretch with every grain slow, -1 = none
+    // Settling (StepSettle): the grains that can move, and where they were when the current hold window began
+    Rigidbody[] windowGrains = null;
+    Vector3[] windowPositions = null;
+    double windowStart = 0;
     Vector3 containerRestPosition;              // the container's rest pose: where it was built; taps and
     Quaternion containerRestRotation = Quaternion.identity;   // shakes return it there, and saves use its frame
     bool lidClosedForAgitation = false;
@@ -194,6 +198,11 @@ public class BuildWorld : MonoBehaviour {
         while (seed == 0) { seed = BitConverter.ToInt32(Guid.NewGuid().ToByteArray(), 0) & int.MaxValue; }
         Rock.SetSeed(seed);
         Debug.Log("PARTICULA START version=" + Version + " seed=" + seed + " params=" + Quote(parameterFilePath));
+        if (1.0 / depostionRatePerSec < (double)FixedDeltaTime * TimeScale)
+        {
+            Debug.Log("Deposition Rate Per Sec = " + depostionRatePerSec.ToString(CultureInfo.InvariantCulture) + " is above the cap of one grain per Fixed Delta Time x Time Scale: "
+                      + (1.0 / ((double)FixedDeltaTime * TimeScale)).ToString("0.###", CultureInfo.InvariantCulture) + " grains per simulated second will be used");
+        }
 
 
         // Construct rock
@@ -324,7 +333,7 @@ public class BuildWorld : MonoBehaviour {
     //===================================================================
     void StepRun () {
         float dt = Time.fixedDeltaTime;
-        RunState.SimTime = (float)simTime;
+        RunState.SimTime = simTime;
 
         // F5: save the pack as it is now; after deposition, exit too if Exit Automatically (as 1.3)
         if (manualSaveRequested == true)
@@ -352,6 +361,7 @@ public class BuildWorld : MonoBehaviour {
         {
             if (StepPhase(dt) == false) { break; }
         }
+        shaker.FollowCementedBeds();
 
         simTime += dt;
     }
@@ -424,24 +434,31 @@ public class BuildWorld : MonoBehaviour {
         return false;
     }
     //===================================================================
-    // Settling: every grain's speed below Settle Speed Threshold for Settle Hold Time,
-    // or Settle Max Time after the phase began, whichever comes first.
+    // Settling, judged over hold windows of Settle Hold Time simulated seconds. At the start of a
+    // window the position of every grain that can move is noted. At its end the pack is settled when
+    // no grain has moved further than Settle Speed Threshold x Settle Hold Time from where it was
+    // (so the threshold is a mean speed over the window) and no grain has appeared or gone; otherwise
+    // a new window starts from where the grains are now. A grain jittering in place (instantaneous
+    // speed above the threshold, but going nowhere) does not stop the pack from settling; a grain
+    // still falling, or one just made, does. Settle Max Time after the phase began ends it anyway.
+    // Positions are compared only at the end of each window, so the cost per step stays low.
     bool StepSettle()
     {
-        if (MaxGrainSpeed() < settleSpeedThreshold)
+        bool speedRuleMet = false;
+        if (windowGrains == null)
         {
-            if (calmSince < 0) { calmSince = simTime; }
+            StartHoldWindow();
         }
-        else
+        else if (simTime - windowStart >= settleHoldTime - 1e-6)
         {
-            calmSince = -1;
+            speedRuleMet = GrainsStayedPut();
+            if (speedRuleMet == false) { StartHoldWindow(); }
         }
-        bool speedRuleMet = calmSince >= 0 && simTime - calmSince >= settleHoldTime - 1e-6;
         bool outOfTime = simTime - phaseStart >= settleMaxTime - 1e-6;
         if (speedRuleMet == false && outOfTime == false) { return false; }
 
         RunState.Settled = speedRuleMet;
-        Debug.Log(RunState.Phase + ": " + (speedRuleMet ? "every grain below " + settleSpeedThreshold.ToString(CultureInfo.InvariantCulture) + " units/s for "
+        Debug.Log(RunState.Phase + ": " + (speedRuleMet ? "no grain moved faster than " + settleSpeedThreshold.ToString(CultureInfo.InvariantCulture) + " units/s on average over "
                   + settleHoldTime.ToString(CultureInfo.InvariantCulture) + " s" : "Settle Max Time reached before the grains settled"));
 
         if (RunState.Phase == "settle")
@@ -491,7 +508,7 @@ public class BuildWorld : MonoBehaviour {
         }
         float t = (float)(simTime + dt - phaseStart);
         float amplitude = ShakingFraction * Container.GetComponent<ContainerOperations>().scale.x;
-        shaker.MoveTo(containerRestPosition, containerRestRotation, new Vector3(Shaker.ShakeOffset(t, shakeDuration, amplitude), 0, 0));
+        shaker.MoveTo(containerRestPosition, containerRestRotation, new Vector3(Shaker.ShakeOffset(t, shakeDuration, amplitude, shakeFrequency), 0, 0));
         return false;
     }
     //===================================================================
@@ -501,7 +518,6 @@ public class BuildWorld : MonoBehaviour {
         {
             if (lidDuringAgitation == true) { CloseLid(); }
         }
-        shaker.ResetMotion();
         BeginPhase(phase);
     }
 
@@ -509,7 +525,6 @@ public class BuildWorld : MonoBehaviour {
     {
         // Back exactly to the rest pose before settle2 (also undoes any 1.3 jitter before the agitation)
         shaker.MoveTo(containerRestPosition, containerRestRotation, Vector3.zero);
-        shaker.ResetMotion();
         if (lidClosedForAgitation == true)
         {
             Container.GetComponent<ContainerOperations>().Lid.SetActive(false);
@@ -568,7 +583,7 @@ public class BuildWorld : MonoBehaviour {
         RunState.Phase = phase;
         RunState.Phases.Add(new RunState.PhaseRecord { Name = phase, Start = simTime });
         phaseStart = simTime;
-        calmSince = -1;
+        windowGrains = null;
         Debug.Log("PARTICULA PHASE name=" + phase + " t=" + RunState.Seconds(simTime));
         if (phase != "save") { updateText("Phase: " + phase); }
     }
@@ -578,16 +593,40 @@ public class BuildWorld : MonoBehaviour {
         if (RunState.Phases.Count > 0) { RunState.Phases[RunState.Phases.Count - 1].End = simTime; }
     }
     //===================================================================
-    // Largest speed of any moving grain (units per simulated second). Cemented grains do not count.
-    float MaxGrainSpeed()
+    // The grains that can move: active and not cemented
+    Rigidbody[] MovingGrains()
     {
-        float maxSpeed = 0;
+        System.Collections.Generic.List<Rigidbody> moving = new System.Collections.Generic.List<Rigidbody>();
         foreach (Rigidbody body in rock.rockObject.GetComponentsInChildren<Rigidbody>())
         {
-            if (body.isKinematic == true) { continue; }
-            maxSpeed = Mathf.Max(maxSpeed, body.velocity.magnitude);
+            if (body.isKinematic == false) { moving.Add(body); }
         }
-        return maxSpeed;
+        return moving.ToArray();
+    }
+
+    void StartHoldWindow()
+    {
+        windowGrains = MovingGrains();
+        windowPositions = new Vector3[windowGrains.Length];
+        for (int i = 0; i < windowGrains.Length; i++) { windowPositions[i] = windowGrains[i].position; }
+        windowStart = simTime;
+    }
+
+    // True when the same grains are there as at the start of the window and none has moved further
+    // than Settle Speed Threshold x Settle Hold Time
+    bool GrainsStayedPut()
+    {
+        Rigidbody[] now = MovingGrains();
+        if (now.Length != windowGrains.Length) { return false; }
+        float allowed = settleSpeedThreshold * settleHoldTime;
+        for (int i = 0; i < windowGrains.Length; i++)
+        {
+            Rigidbody grain = windowGrains[i];
+            // a grain destroyed (fell out), switched off or cemented since the window began
+            if (grain == null || grain.gameObject.activeInHierarchy == false || grain.isKinematic == true) { return false; }
+            if ((grain.position - windowPositions[i]).sqrMagnitude > allowed * allowed) { return false; }
+        }
+        return true;
     }
 
     double SpawnInterval()
@@ -707,6 +746,7 @@ public class BuildWorld : MonoBehaviour {
     // RunInfo.json and the SAVED log line
     private void WriteRunInfoAndLog(string state, string saveFolder)
     {
+        shaker.LogCementedBeds();
         int savedGrains = rock.GetGrainObjectsNumber();
         int requestedGrains = rock.grainCountGoal;
         // RunInfo.json describes the container at its rest pose, the frame the grains are saved in:
@@ -923,10 +963,11 @@ public class BuildWorld : MonoBehaviour {
 
         // Agitation Parameters (new, optional)
         tapCount = configFile.getInteger("Tap Count", 0);
-        tapHeight = configFile.getFloat("Tap Height", 0.1f);
-        tapRate = configFile.getFloat("Tap Rate", 2);
+        tapHeight = configFile.getFloat("Tap Height", 1f);
+        tapRate = configFile.getFloat("Tap Rate", 0.8f);
         shakeAfterDeposition = configFile.getBoolean("Shake After Deposition", false);
         shakeDuration = configFile.getFloat("Shake Duration", 0);
+        shakeFrequency = configFile.getFloat("Shake Frequency", 5);
         lidDuringAgitation = configFile.getBoolean("Lid During Agitation", true);
 
         // Every key in the file must be one the program reads
@@ -959,7 +1000,19 @@ public class BuildWorld : MonoBehaviour {
     {
         CheckNotNegative("Settle Max Time", settleMaxTime);
         CheckNotNegative("Settle Speed Threshold", settleSpeedThreshold);
-        CheckNotNegative("Settle Hold Time", settleHoldTime);
+        if (!(settleHoldTime > 0)) { throw new ParameterException("Settle Hold Time = " + settleHoldTime.ToString(CultureInfo.InvariantCulture) + ", it must be above 0"); }
+        if (!(shakeFrequency > 0)) { throw new ParameterException("Shake Frequency = " + shakeFrequency.ToString(CultureInfo.InvariantCulture) + ", it must be above 0"); }
+        if (shakeAfterDeposition == true && shakeDuration > 0)
+        {
+            // A sine sampled fewer than 8 times per cycle is not a shake (at 2 per cycle it can vanish)
+            float largestStep = 1f / (8f * shakeFrequency);
+            if (FixedDeltaTime > largestStep + 1e-7f)
+            {
+                throw new ParameterException("Fixed Delta Time = " + FixedDeltaTime.ToString(CultureInfo.InvariantCulture) + " is too large for Shake Frequency = "
+                    + shakeFrequency.ToString(CultureInfo.InvariantCulture) + ": the shake needs at least 8 steps per cycle, so Fixed Delta Time must be at most "
+                    + largestStep.ToString("0.#####", CultureInfo.InvariantCulture));
+            }
+        }
         CheckNotNegative("Shake Duration", shakeDuration);
         if (tapCount < 0) { throw new ParameterException("Tap Count = " + tapCount + ", it must be 0 (no taps) or more"); }
         if (tapCount > 0)
