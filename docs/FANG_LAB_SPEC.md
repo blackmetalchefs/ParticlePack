@@ -125,6 +125,8 @@ agitation), save. The container is back at its rest position and rotation before
   "requested_grains": 6000,
   "saved_grains": 6000,
   "lost_grains": 0,
+  "lost": {"wall": 0, "floor": 0, "top": 0, "unknown": 0},
+  "overfilled": false,
   "phases": [{"name": "deposit", "t_start": 0.0, "t_end": 61.2}],
   "settled": true,
   "parameters": {"Grain Count Goal": "6000"}
@@ -136,7 +138,25 @@ A Cylinder also carries `"inner_diameters": [x, y]`; when the two differ (an ell
 `inner_diameter` is `null`. The file never holds NaN or Infinity: a value that cannot be computed
 is `null`.
 `inner_diameter`, `height` and `floor_z` are in simulation units and describe the space grains
-can occupy.
+can occupy. `lost` counts lost grains by the boundary they left through. `overfilled` is true when a
+grain at rest has its centre above the rim: the pack is kept (the wall continues above the rim)
+and the lid stays open, so treat the top of such a pack with care.
+
+## 5a. Containment
+
+Version 1.3 lost 6 to 9 % of the grains of an ordinary run, nearly all of them fine grains passing
+through the cylinder's floor in one physics step, and far more with shaking. The lab build keeps
+every grain in: after each physics step each grain is tested against the container's exact inner
+surfaces (floor, wall, closed lid) in the container's own frame; a grain found inside a surface is
+put back on it and given one contact impulse with the container's bounciness and friction. The
+physics engine's own contacts still carry a resting pack, so the correction acts only on grains the
+engine failed to stop. The side wall now receives the `Container ... Friction` and `Bounciness`
+settings (in 1.3 only the floor did), and the wall continues above the rim so nothing leaves over
+the top. A non-sphere grain is treated as a sphere that lies inside it.
+
+Test options, refused with exit 2 unless `-testOptions` is also given: `-containmentOff` (the
+unfixed behaviour, so the lost-grain log can be tested on real exits), `-launchGrain vx,vy,vz,h`
+(fire grains at a surface) and `-wallDiag <seconds>` (log kinetic energy and correction counts).
 
 ## 6. Units
 
