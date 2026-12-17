@@ -29,7 +29,7 @@ Particula.exe -batchmode -nographics -logFile <log> [-params <file>] [-project <
 |---|---|
 | 0 | Ran to the end and saved every file the parameters asked for |
 | 2 | Parameter file or command-line problem: file missing, duplicate key, unknown key, value that does not parse or is out of range (`Grain Count Goal` below 1, a negative proportion, proportions that sum to 0, `Estimated Porosity` outside [0, 1), a negative `Max Run Time`), a bed or grain section that `Number of Beds` / `Number of Grains` promises but the file lacks |
-| 3 | PSD file problem: file missing, a row that does not parse, a diameter of 0 or less, a negative proportion, no row with a positive proportion |
+| 3 | PSD file problem: file missing, a row that does not parse, a diameter of 0 or less with a positive proportion, a negative proportion, no row with a positive proportion |
 | 4 | Any other error during the run |
 | 5 | `Max Run Time` reached before the save finished (reached after a complete save is exit 0) |
 
@@ -131,10 +131,12 @@ Python tools (`unit_um`: the size of one unit in microns), not by the program.
 ## 7. PSD files
 
 As in 1.3: text, one `diameter,proportion` row per line, in `<project>/<PDF Folder Name>/<name>.txt`.
-New: a UTF-8 byte order mark, blank lines and Windows line endings are accepted; a row that does
-not parse, or has a diameter of 0 or less or a negative proportion, is exit 3 with the file name
-and line number. A line starting with `-` is a comment unless a digit or `.` follows the `-` (that
-is a negative number, so a bad row). A row with proportion 0 is legal and never sampled.
+New: a UTF-8 byte order mark, blank lines and Windows line endings are accepted. A row with
+proportion exactly 0 is legal whatever its diameter and is dropped on reading (the files shipped
+with 1.3 pad their tables with such rows). Exit 3, with the file name and line number, for a row
+that does not parse, a row with a negative proportion, and a row with a diameter of 0 or less and a
+positive proportion. A line starting with `-` is a comment unless a digit or `.` follows the `-`;
+then it is a row under the same rules.
 
 ## 8. Python tools (`Tools/particula/`)
 
