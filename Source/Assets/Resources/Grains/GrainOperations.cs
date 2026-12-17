@@ -22,6 +22,7 @@ public class GrainOperations : MonoBehaviour {
     // types override Start.
     void Awake () {
         LostGrains.Register(this);
+        Containment.Register(this);     // kept inside the container's walls (Containment.cs)
     }
 
 	// Update is called once per frame
