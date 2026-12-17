@@ -13,6 +13,26 @@ public class Rock
     public GameObject container;
     public GameObject rockObject;
 
+    // Random numbers (docs/FANG_LAB_SPEC.md, Random Seed). Grain sizes, order and colours come from
+    // one stream; each grain's spawn point and rotation come from a stream seeded by its spawn number.
+    // The spawn-point search draws again when the first point is taken, and how often that happens
+    // depends on where earlier grains fell, so it must not shift the sizes of later grains.
+    public static int seed;
+    static Random.State grainStream;
+    public static void SetSeed(int newSeed)
+    {
+        seed = newSeed;
+        Random.InitState(seed);
+        grainStream = Random.state;
+    }
+    static int SpawnSeed(int spawnNumber)
+    {
+        // Mix seed and spawn number so neighbouring grains get unrelated streams
+        uint h = unchecked((uint)seed * 2654435761u ^ (uint)spawnNumber * 2246822519u);
+        h ^= h >> 15; h = unchecked(h * 2246822507u); h ^= h >> 13; h = unchecked(h * 3266489909u); h ^= h >> 16;
+        return unchecked((int)h);
+    }
+
     //===================================================================
     public Rock(Bed[] beds, int grainCountGoal, string projectFolderPath, string pdfFolderName, bool useVolumeProportion)
     {
@@ -164,7 +184,11 @@ public class Rock
     {
         if (nGrainsSimulated != grainCountGoal)
         {
+            Random.state = grainStream;
             GameObject grainPrefab = CreateNextGrain();
+            grainStream = Random.state;
+
+            Random.InitState(SpawnSeed(nGrainsSimulated));
             Vector3 grainLocation = container.GetComponent<ContainerOperations>().getNewLocation(grainPrefab);
             Quaternion grainRotation = Random.rotation;
 

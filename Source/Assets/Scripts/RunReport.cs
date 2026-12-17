@@ -1,0 +1,93 @@
+using UnityEngine;
+using System.Globalization;
+using System.Text;
+
+// Writes RunInfo.json next to Results.dat (docs/FANG_LAB_SPEC.md, section 5).
+// Lengths are in simulation units and use the Results.dat axes: z is up.
+public static class RunReport
+{
+    //===================================================================
+    public static void WriteRunInfo(string saveFolder, string version, int seed, GameObject container,
+                                    int requestedGrains, int savedGrains, float depositStart, float depositEnd,
+                                    ParameterGroup parameters)
+    {
+        StringBuilder json = new StringBuilder();
+        json.Append("{\n");
+        json.Append("  \"version\": " + Text(version) + ",\n");
+        json.Append("  \"seed\": " + seed.ToString(CultureInfo.InvariantCulture) + ",\n");
+        json.Append("  \"container\": " + ContainerJson(container) + ",\n");
+        json.Append("  \"requested_grains\": " + requestedGrains.ToString(CultureInfo.InvariantCulture) + ",\n");
+        json.Append("  \"saved_grains\": " + savedGrains.ToString(CultureInfo.InvariantCulture) + ",\n");
+        json.Append("  \"lost_grains\": " + (requestedGrains - savedGrains).ToString(CultureInfo.InvariantCulture) + ",\n");
+        json.Append("  \"phases\": [{\"name\": \"deposit\", \"t_start\": " + Number(depositStart) + ", \"t_end\": " + Number(depositEnd) + "}],\n");
+        json.Append("  \"settled\": false,\n");
+        json.Append("  \"parameters\": {");
+        if (parameters != null)
+        {
+            for (int i = 0; i < parameters.parameterName.Length; i++)
+            {
+                json.Append(i == 0 ? "\n    " : ",\n    ");
+                json.Append(Text(parameters.parameterName[i]) + ": " + Text(parameters.parameterValue[i]));
+            }
+            if (parameters.parameterName.Length > 0) json.Append("\n  ");
+        }
+        json.Append("}\n}\n");
+
+        System.IO.File.WriteAllText(saveFolder + "/RunInfo.json", json.ToString());
+    }
+    //===================================================================
+
+    //===================================================================
+    // The space grains can occupy, measured from the container's own walls as they are now.
+    // Cylinder: inner wall radius from the side mesh (built with inner radius InnerDiameter/2),
+    // floor = top face of the bottom cover, height = floor to top of the side wall.
+    // Box: inner faces of the four walls and the bottom. size = [x, y, z] with z up.
+    static string ContainerJson(GameObject container)
+    {
+        Transform walls = container.transform;
+        float floorY = walls.Find("Bottom").GetComponent<Collider>().bounds.max.y;
+
+        CylinderOperations cylinder = container.GetComponent<CylinderOperations>();
+        if (cylinder != null)
+        {
+            Transform side = walls.Find("Side");
+            Vector3 axis = side.TransformPoint(Vector3.zero);
+            float radius = cylinder.InnerDiameter / 2f;
+            float diameterX = 2f * (side.TransformPoint(new Vector3(radius, 0, 0)) - axis).magnitude;   // Results.dat x
+            float diameterY = 2f * (side.TransformPoint(new Vector3(0, 0, radius)) - axis).magnitude;   // Results.dat y
+            float height = side.TransformPoint(new Vector3(0, 1, 0)).y - floorY;
+            // A Container Scale with x != z gives an elliptical cylinder: no single diameter
+            bool isRound = Mathf.Abs(diameterX - diameterY) <= 1e-6f * Mathf.Max(diameterX, diameterY);
+            return "{\"type\": \"Cylinder\", \"inner_diameter\": " + (isRound ? Number(diameterX) : "null")
+                   + ", \"inner_diameters\": [" + Number(diameterX) + ", " + Number(diameterY) + "]"
+                   + ", \"height\": " + Number(height) + ", \"floor_z\": " + Number(floorY) + "}";
+        }
+
+        float sizeX = walls.Find("Right").GetComponent<Collider>().bounds.min.x - walls.Find("Left").GetComponent<Collider>().bounds.max.x;
+        float sizeY = walls.Find("Back").GetComponent<Collider>().bounds.min.z - walls.Find("Front").GetComponent<Collider>().bounds.max.z;
+        float sizeZ = walls.Find("Back").GetComponent<Collider>().bounds.max.y - floorY;
+        return "{\"type\": \"Box\", \"size\": [" + Number(sizeX) + ", " + Number(sizeY) + ", " + Number(sizeZ) + "], \"floor_z\": " + Number(floorY) + "}";
+    }
+    //===================================================================
+
+    //===================================================================
+    // JSON has no NaN or Infinity: a value that could not be computed is null
+    static string Number(float value)
+    {
+        if (float.IsNaN(value) || float.IsInfinity(value)) return "null";
+        return value.ToString("R", CultureInfo.InvariantCulture);
+    }
+
+    static string Text(string value)
+    {
+        StringBuilder s = new StringBuilder("\"");
+        foreach (char c in value)
+        {
+            if (c == '"' || c == '\\') { s.Append('\\').Append(c); }
+            else if (c < ' ') { s.Append("\\u").Append(((int)c).ToString("x4")); }
+            else { s.Append(c); }
+        }
+        return s.Append('"').ToString();
+    }
+    //===================================================================
+}

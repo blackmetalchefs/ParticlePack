@@ -65,7 +65,7 @@ public class Grain
     //===================================================================
     public void BuildGrain(string projectFolderPath, string pdfFolderName, bool useVolumeProportion)
     {
-        string pdfFileName = projectFolderPath + "/" + pdfFolderName + "/" + PDF + ".txt";
+        string pdfFileName = System.IO.Path.Combine(projectFolderPath, pdfFolderName, PDF + ".txt");
         string grainFileName = "Grains/" + Type.ToString();
         distribution = new Distribution(pdfFileName, useVolumeProportion, PDFMultiplier, PDFOffset);
         grain = Resources.Load<GameObject>(grainFileName);
