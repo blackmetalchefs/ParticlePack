@@ -26,8 +26,9 @@ public static class DataSaver {
                 {
                     for (int grainNumber = 0; grainNumber < nGrains; grainNumber++)
                     {
-                        Vector3 grainPosition = grainGroup.transform.GetChild(grainNumber).gameObject.GetComponent<Transform>().localPosition;
-                        Vector3 grainRatation = grainGroup.transform.GetChild(grainNumber).gameObject.GetComponent<Transform>().localEulerAngles;
+                        // In the container's rest frame (ContainerFrame), so a tilted or moved container does not shift the pack
+                        Vector3 grainPosition = ContainerFrame.Position(grainGroup.transform.GetChild(grainNumber));
+                        Vector3 grainRatation = ContainerFrame.Rotation(grainGroup.transform.GetChild(grainNumber)).eulerAngles;
                         Vector3 grainRadius = grainGroup.transform.GetChild(grainNumber).gameObject.GetComponent<Transform>().localScale;
                         float mass = grainGroup.transform.GetChild(grainNumber).gameObject.GetComponent<GrainOperations>().grainMass;
                         float density = grainGroup.transform.GetChild(grainNumber).gameObject.GetComponent<GrainOperations>().grainDensity;

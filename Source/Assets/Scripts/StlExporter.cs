@@ -25,11 +25,11 @@ public class StlExporter
             Quaternion rotation;
 
             if (isLocationRotationScale[0] == true)
-            { position = gameObjectsToSave[objectNumber].GetComponent<Transform>().localPosition - referencePoint; }
+            { position = ContainerFrame.Position(gameObjectsToSave[objectNumber].GetComponent<Transform>()) - referencePoint; }   // container's rest frame
             else {position = new Vector3(0, 0, 0);};
 
             if (isLocationRotationScale[1] == true) {
-                rotation = gameObjectsToSave[objectNumber].GetComponent<Transform>().localRotation;
+                rotation = ContainerFrame.Rotation(gameObjectsToSave[objectNumber].GetComponent<Transform>());
             }
             else {rotation = Quaternion.identity;}
 
