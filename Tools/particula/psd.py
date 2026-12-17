@@ -71,8 +71,9 @@ tolerance, so 0.3 um at w = 0.1 goes in [0.3, 0.4)), or [e_i, e_i+1) for `bin_ed
 `bin_diameter` "mid" (default) puts the row at the bin midpoint, "mean" at the mean measured
 diameter in the bin. Unknown keys anywhere in the JSON are refused, naming them.
 
-Weight fractions of the cuts and weight-based extras must sum to 1 (within 0.001); count
-fractions of extras must sum to less than 1. Weight fractions are not rescaled silently.
+Weight fractions of the cuts and weight-based extras must sum to 1 within 0.005 (weights typed
+as rounded percentages of several cuts can miss by that much) and are then rescaled to 1; count
+fractions of extras must sum to less than 1. A larger miss is an error, never rescaled silently.
 
 Command line (run from Tools/)
 ------------------------------
@@ -92,7 +93,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-WEIGHT_SUM_TOL = 1e-3
+WEIGHT_SUM_TOL = 5e-3
 
 
 # ---------------------------------------------------------------------------------------------

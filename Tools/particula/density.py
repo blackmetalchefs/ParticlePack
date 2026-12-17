@@ -318,6 +318,7 @@ class Measure:
     solid_volume: float
     fraction: float
     margins: dict | None = None      # core only: wall, floor and surface margins used
+    warning: str | None = None       # core only: set when the region is too small to trust
 
 
 def _measure(pack, name, z0, z1, radius=None) -> Measure:
@@ -376,6 +377,12 @@ def core_region(pack: Pack, wall: float | None = None, floor: float | None = Non
                          f"margins wall {wall:.4g}, floor {floor:.4g}, surface {surface:.4g})")
     m = _measure(pack, "core", z0, z1, r)
     m.margins = {"wall": wall, "floor": floor, "surface": surface}
+    d43 = volume_weighted_diameter(pack)
+    if r < 2 * d43:
+        # a core about one coarse grain wide samples a handful of grains: measured 5 to 8 points
+        # high, with a spread of up to 18 points, on the lab's 2.5-wide containers
+        m.warning = (f"core radius {r:.3g} is under 2 volume-weighted grain diameters ({d43:.3g}); "
+                     "the value is noisy and reads high. Use a wider container or the whole-pack value.")
     return m
 
 
@@ -494,6 +501,8 @@ def main(argv=None) -> int:
         print(f"{r.name:<8} {r.z0:9.4f} {r.z1:9.4f} {rr:>9} {r.fraction:9.4f}")
     if core is not None:
         mg = core.margins
+        if core.warning:
+            print("warning: " + core.warning, file=sys.stderr)
         print(f"core margins: wall {mg['wall']:.4g}, floor {mg['floor']:.4g}, "
               f"surface {mg['surface']:.4g}")
     else:
