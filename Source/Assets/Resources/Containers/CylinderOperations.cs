@@ -60,7 +60,8 @@ public class CylinderOperations : ContainerOperations {
         side.GetComponent<MeshRenderer>().material = renderMaterial;
         side.AddComponent<MeshCollider>();
         side.GetComponent<MeshCollider>().convex = false;
-        side.GetComponent<MeshCollider>().material = physMaterial;   // 1.3 left the side wall on the default material
+        // 1.3 left the side wall on the default material; the test option -containmentOff keeps that
+        if (Containment.ContainmentOffRequested() == false) side.GetComponent<MeshCollider>().material = physMaterial;
         side.GetComponent<Transform>().parent = gameObject.transform;
         side.GetComponent<Transform>().localScale = new Vector3(1, height, 1);
 

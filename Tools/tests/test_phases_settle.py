@@ -93,8 +93,10 @@ def test_a_grain_jittering_in_place_does_not_stop_settling(exe, tmp_path):
 
 def test_a_falling_grain_is_not_settled(exe, tmp_path):
     # One grain every 5 s: when the last one is made the others lie still, and the new grain starts
-    # at rest, 2 to 5 units above the rim. A short hold window (0.05 s) must still see it fall.
-    p = small(5, **{"Deposition Rate Per Sec": 0.2, "Settle Hold Time": 0.05})
+    # at rest above the rim. A short hold window (0.05 s) must still see it fall. The container is
+    # fixed and tall, so the five grains end well below the rim (an auto-sized one is exactly full).
+    p = small(5, **{"Deposition Rate Per Sec": 0.2, "Settle Hold Time": 0.05,
+                    "Modify Scale Automatically": False, "Container Scale": [1.5, 10, 1.5]})
     r = run(exe, p, str(tmp_path), psd=MONO, timeout=TIMEOUT, seed=26)
     info = finished(r)
     assert info["settled"] is True

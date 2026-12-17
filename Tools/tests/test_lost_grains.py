@@ -120,6 +120,10 @@ def test_lost_top_route(exe, tmp_path):
     """Containment off: grains roll off the heap over the rim."""
     r = top_run(exe, tmp_path, OFF)
     lost, info = check_bookkeeping(r)
+    # Containment off gives the container of the build without the wall fix: for this seed that build
+    # (fl/int, 2026-12-17) loses 88 grains, all over the top. The same count shows that nothing of the
+    # fix (correction, wall above the rim, side-wall material) is left switched on.
+    assert info["lost"] == {"wall": 0, "floor": 0, "top": 88, "unknown": 0}
     top = [ev for ev in lost if ev["exit"] == "top"]
     assert top, f"expected grains to leave over the rim, LOST lines: {lost}"
     c = info["container"]
