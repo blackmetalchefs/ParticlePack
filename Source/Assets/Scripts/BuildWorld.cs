@@ -66,7 +66,6 @@ public class BuildWorld : MonoBehaviour {
     public bool automaticDepostion = false;
     public float depostionRatePerSec = 10;
     //public bool autoFixedSolverDeltaTimeAtEnd = false;
-    float lastGenerationTime = 0;
 
     [Header("Saving Parameters")]
     public bool saveRockAutomatically = false;
@@ -81,10 +80,6 @@ public class BuildWorld : MonoBehaviour {
     bool cementationActive = false;
     bool disappearActive = false;
 
-    bool saveActive = false;
-    bool exitActive = false;
-    bool saveStatus = false;
-
 
     [Header("Project")]
     public bool autoLoadConfigFile = false;
@@ -95,27 +90,45 @@ public class BuildWorld : MonoBehaviour {
     [Header("Run Parameters")]
     public int randomSeed = 0;                  // 0 picks a seed and logs it
     public float maxRunTime = 0;                // wall-clock seconds, 0 = no cap; reaching it is exit 5
-    // Read now, used from the next version on: until then the pack is saved as in 1.3
-    public float settleMaxTime = 30;
-    public float settleSpeedThreshold = 0.02f;
-    public float settleHoldTime = 1;
+    public float settleMaxTime = 30;            // simulated seconds; 0 saves at once, as 1.3 did
+    public float settleSpeedThreshold = 0.02f;  // units per simulated second
+    public float settleHoldTime = 1;            // simulated seconds
     public bool savePouredState = false;
 
     [Header("Agitation Parameters")]
-    // Read now, used from the next version on
     public int tapCount = 0;
-    public float tapHeight = 0.1f;
-    public float tapRate = 2;
+    public float tapHeight = 1f;                // simulation units (a grain is about 1 unit across)
+    public float tapRate = 0.8f;                // taps per simulated second (at most 0.86 for a height of 1)
     public bool shakeAfterDeposition = false;
-    public float shakeDuration = 0;
+    public float shakeDuration = 0;             // simulated seconds
+    public float shakeFrequency = 5;            // cycles per simulated second
     public bool lidDuringAgitation = true;
 
     public const string Version = "1.4-fl";
     string parameterFilePath = "";
     ParameterGroup configFile;                  // the file as read, for RunInfo.json
-    float depositStartTime = -1;
-    float depositEndTime = -1;
     bool finished = false;                      // set once the program has decided to exit
+
+    // Phase controller (docs/FANG_LAB_SPEC.md, section 3). It runs in FixedUpdate, once per
+    // physics step, so a run goes through the same steps with and without a window:
+    // deposit -> settle -> (tap and/or shake, if asked) -> settle2 -> save.
+    double simTime = 0;                         // simulated seconds at the start of this physics step
+    double phaseStart = 0;                      // simulated time the current phase began
+    double nextSpawnTime = 0;                   // simulated time the next grain may be made
+    bool depositStarted = false;
+    bool depositFinished = false;
+    bool phasesDone = false;                    // nothing more for the controller to do
+    // Settling (StepSettle): the grains that can move, and where they were when the current hold window began
+    Rigidbody[] windowGrains = null;
+    Vector3[] windowPositions = null;
+    double windowStart = 0;
+    Vector3 containerRestPosition;              // the container's rest pose: where it was built; taps and
+    Quaternion containerRestRotation = Quaternion.identity;   // shakes return it there, and saves use its frame
+    bool lidClosedForAgitation = false;
+    bool manualSpawnRequested = false;          // Q or E pressed since the last grain was made
+    bool manualSaveRequested = false;           // F5 pressed since the last physics step
+    string preparedSaveFolder = null;           // set once the save folder has been checked and emptied
+    bool finalSaved = false;
 
     // UI
     GameObject uiText;
@@ -185,6 +198,11 @@ public class BuildWorld : MonoBehaviour {
         while (seed == 0) { seed = BitConverter.ToInt32(Guid.NewGuid().ToByteArray(), 0) & int.MaxValue; }
         Rock.SetSeed(seed);
         Debug.Log("PARTICULA START version=" + Version + " seed=" + seed + " params=" + Quote(parameterFilePath));
+        if (1.0 / depostionRatePerSec < (double)FixedDeltaTime * TimeScale)
+        {
+            Debug.Log("Deposition Rate Per Sec = " + depostionRatePerSec.ToString(CultureInfo.InvariantCulture) + " is above the cap of one grain per Fixed Delta Time x Time Scale: "
+                      + (1.0 / ((double)FixedDeltaTime * TimeScale)).ToString("0.###", CultureInfo.InvariantCulture) + " grains per simulated second will be used");
+        }
 
 
         // Construct rock
@@ -209,6 +227,8 @@ public class BuildWorld : MonoBehaviour {
         ContainerPrefab.GetComponent<ContainerOperations>().containerFrictionCombine = containerFrictionCombine;
         ContainerPrefab.GetComponent<ContainerOperations>().containerBounceCombine = containerBounceCombine;
         Container = Instantiate(ContainerPrefab);
+        containerRestPosition = Container.GetComponent<Transform>().position;
+        containerRestRotation = Container.GetComponent<Transform>().rotation;
 
         // Attach Camera
         userCamera = Camera.main.gameObject;
@@ -224,12 +244,14 @@ public class BuildWorld : MonoBehaviour {
         shaker = new Shaker();
         shaker.container = Container;
         shaker.rock = rock;
+        shaker.SetSeed(Rock.seed);
 
         OnValidate();
 
     }
     //===================================================================
-    // Update is called once per frame
+    // Update is called once per rendered frame: wall-clock limit and the keyboard only.
+    // Everything that moves grains or the container happens in FixedUpdate.
     void Update () {
         if (finished == true) { return; }
         try
@@ -247,59 +269,18 @@ public class BuildWorld : MonoBehaviour {
         if (maxRunTime > 0 && Time.realtimeSinceStartup > maxRunTime)
         {
             // After a complete save the run has done its job: exit 0
-            if (saveStatus == true) { Finish(); }
+            if (finalSaved == true) { Finish(); }
             else { Fail(5, "Max Run Time of " + maxRunTime.ToString(CultureInfo.InvariantCulture) + " s reached before the run finished"); }
             return;
         }
 
-        if (saveActive == true && saveStatus == false)
-        {
-            Debug.Log("Starting Saving");
-            saveData();
-            saveStatus = true;
-            if (exitActive == true)
-            {
-                Finish();
-                return;
-            }
-        }
-
-        bool userGeneratedInput = (Input.GetKey(KeyCode.Q) || Input.GetKeyDown(KeyCode.E)) && Time.time >= lastGenerationTime + (1f / depostionRatePerSec);
-        bool autoGeneratedInput = automaticDepostion == true & Time.time >= lastGenerationTime + (1f / depostionRatePerSec);
-        if (userGeneratedInput == true || autoGeneratedInput == true)
-        {
-            if (cementationActive == true)
-            {
-                rock.beds[rock.currentBed].CementAndUncement(true);
-                cementationActive = false;
-            }
-
-            if (disappearActive == true)
-            {
-                rock.beds[rock.currentBed].AppearAndDisappear(false);
-                disappearActive = false;
-            }
-
-
-            if (depositStartTime < 0) { depositStartTime = Time.time; }
-            rock.instantiateGrain();
-            lastGenerationTime = Time.time;
-  
-            // Check if we reached the next bed
-            if (rock.beds[rock.currentBed].IsDeposted() == true)
-            {
-                AfterBedOperations();
-            }
-        }
-
-        // Input
+        // Input. Keys that make grains or save are handed to the next physics step.
+        if (Input.GetKey(KeyCode.Q) || Input.GetKeyDown(KeyCode.E)) { manualSpawnRequested = true; }
         if (Input.GetKeyUp(KeyCode.C)) { stabilizeCamera = !stabilizeCamera;}
         if (Input.GetKeyUp(KeyCode.F5) == true)
         {
             updateText("Saving...");
-            saveActive = true;
-            saveStatus = false;
-
+            manualSaveRequested = true;
         }
 
         if (Input.GetKeyDown(KeyCode.J)) { ShakingFraction += .0001f;}
@@ -333,10 +314,330 @@ public class BuildWorld : MonoBehaviour {
 
         if (Input.GetKeyDown(KeyCode.F1)) { Application.Quit(); }
 
-        // Shaker
-        shaker.shakeBox(shakeTransversely, shakeRotationaly, ShakingFraction, ShakingRotationFraction);
         OnValidate();
 
+    }
+    //===================================================================
+    // FixedUpdate is called once per physics step, just before the step is simulated
+    void FixedUpdate () {
+        if (finished == true || rock == null) { return; }
+        try
+        {
+            StepRun();
+        }
+        catch (Exception e)
+        {
+            Fail(e);
+        }
+    }
+    //===================================================================
+    void StepRun () {
+        float dt = Time.fixedDeltaTime;
+        RunState.SimTime = simTime;
+
+        // F5: save the pack as it is now; after deposition, exit too if Exit Automatically (as 1.3)
+        if (manualSaveRequested == true)
+        {
+            manualSaveRequested = false;
+            SaveFinal();
+            if (exitAutomatically == true && depositFinished == true)
+            {
+                Finish();
+                return;
+            }
+        }
+
+        // 1.3 shaking (Shake Transversely / Shake Rotationally, keys K and M). While the tap or
+        // shake phase runs, that phase alone moves the container.
+        if (RunState.Phase != "tap" && RunState.Phase != "shake")
+        {
+            shaker.Jitter(shakeTransversely, shakeRotationaly, ShakingFraction, ShakingRotationFraction, dt, FixedDeltaTime * TimeScale,
+                          containerRestPosition, containerRestRotation);
+        }
+
+        // A phase that ends in this step hands over to the next one in the same step,
+        // so Settle Max Time = 0 saves in the step the last grain is made, as 1.3 did.
+        for (int handovers = 0; handovers < 10 && phasesDone == false && finished == false; handovers++)
+        {
+            if (StepPhase(dt) == false) { break; }
+        }
+        shaker.FollowCementedBeds();
+
+        simTime += dt;
+    }
+    //===================================================================
+    // One physics step of the current phase. Returns true when the phase ended in this step.
+    bool StepPhase(float dt)
+    {
+        switch (RunState.Phase)
+        {
+            case "deposit": return StepDeposit();
+            case "settle":
+            case "settle2": return StepSettle();
+            case "tap": return StepTap(dt);
+            case "shake": return StepShake(dt);
+            default: return false;
+        }
+    }
+    //===================================================================
+    // Make grains at Deposition Rate Per Sec, but at most one grain every Fixed Delta Time x Time Scale
+    // simulated seconds. 1.3 made at most one grain per rendered frame, and a frame was that long
+    // (see Shaker.Jitter), so a lab file with Deposition Rate Per Sec = 100, Fixed Delta Time = 0.01 and
+    // Time Scale = 5 rained 20 grains per simulated second; it still does. Raining faster throws many
+    // more grains out of the container (in one 300-grain test: 35 % at 100 per second, none at 20).
+    bool StepDeposit()
+    {
+        bool wanted = automaticDepostion == true || manualSpawnRequested == true;
+        if (wanted == false || simTime < nextSpawnTime - 1e-6) { return false; }
+        manualSpawnRequested = false;
+
+        if (cementationActive == true)
+        {
+            rock.beds[rock.currentBed].CementAndUncement(true);
+            cementationActive = false;
+        }
+        if (disappearActive == true)
+        {
+            rock.beds[rock.currentBed].AppearAndDisappear(false);
+            disappearActive = false;
+        }
+
+        if (depositStarted == false)
+        {
+            depositStarted = true;
+            BeginPhase("deposit");
+        }
+        rock.instantiateGrain();
+        // Next grain one interval later; a schedule that has fallen behind does not catch up in bursts
+        nextSpawnTime = Math.Max(nextSpawnTime + SpawnInterval(), simTime);
+
+        if (rock.beds[rock.currentBed].IsDeposted() == true)
+        {
+            AfterBedOperations();
+        }
+        if (rock.IsDeposted() == true)
+        {
+            depositFinished = true;
+            // Shake Transversely / Shake Rotationally shake from the first grain on and stop here, where
+            // 1.3 saved the pack; the container goes back to rest so the grains can settle. In a window,
+            // K and M start them again at any time.
+            if (shakeTransversely == true || shakeRotationaly == true)
+            {
+                shakeTransversely = false;
+                shakeRotationaly = false;
+                shaker.MoveTo(containerRestPosition, containerRestRotation, Vector3.zero);
+                Debug.Log("Shake Transversely / Shake Rotationally: stopped at the end of deposition, container back at rest");
+            }
+            BeginPhase("settle");
+            return true;
+        }
+        return false;
+    }
+    //===================================================================
+    // Settling, judged over hold windows of Settle Hold Time simulated seconds. At the start of a
+    // window the position of every grain that can move is noted. At its end the pack is settled when
+    // no grain has moved further than Settle Speed Threshold x Settle Hold Time from where it was
+    // (so the threshold is a mean speed over the window) and no grain has appeared or gone; otherwise
+    // a new window starts from where the grains are now. A grain jittering in place (instantaneous
+    // speed above the threshold, but going nowhere) does not stop the pack from settling; a grain
+    // still falling, or one just made, does. Settle Max Time after the phase began ends it anyway.
+    // Positions are compared only at the end of each window, so the cost per step stays low.
+    bool StepSettle()
+    {
+        bool speedRuleMet = false;
+        if (windowGrains == null)
+        {
+            StartHoldWindow();
+        }
+        else if (simTime - windowStart >= settleHoldTime - 1e-6)
+        {
+            speedRuleMet = GrainsStayedPut();
+            if (speedRuleMet == false) { StartHoldWindow(); }
+        }
+        bool outOfTime = simTime - phaseStart >= settleMaxTime - 1e-6;
+        if (speedRuleMet == false && outOfTime == false) { return false; }
+
+        RunState.Settled = speedRuleMet;
+        Debug.Log(RunState.Phase + ": " + (speedRuleMet ? "no grain moved faster than " + settleSpeedThreshold.ToString(CultureInfo.InvariantCulture) + " units/s on average over "
+                  + settleHoldTime.ToString(CultureInfo.InvariantCulture) + " s" : "Settle Max Time reached before the grains settled"));
+
+        if (RunState.Phase == "settle")
+        {
+            EndPhase();
+            if (savePouredState == true && saveRockAutomatically == true) { SavePoured(); }
+            if (tapCount > 0) { BeginAgitation("tap"); }
+            else if (shakeAfterDeposition == true && shakeDuration > 0) { BeginAgitation("shake"); }
+            else { BeginSave(); }
+        }
+        else
+        {
+            BeginSave();
+        }
+        return true;
+    }
+    //===================================================================
+    // Tapping: Tap Count taps of Tap Height at Tap Rate (one tap is described in Shaker.TapOffset)
+    bool StepTap(float dt)
+    {
+        float period = 1f / tapRate;
+        double tapPhaseLength = tapCount * (double)period;
+        if (simTime - phaseStart >= tapPhaseLength - 1e-6)
+        {
+            EndPhase();
+            if (shakeAfterDeposition == true && shakeDuration > 0) { BeginAgitation("shake"); }
+            else { EndAgitation(); }
+            return true;
+        }
+        // Where the container must be at the end of this step
+        double t = simTime + dt - phaseStart;
+        int tapNumber = (int)Math.Floor(t / period);
+        float timeInTap = (float)(t - tapNumber * (double)period);
+        float lift = tapNumber < tapCount ? Shaker.TapOffset(timeInTap, tapHeight, period, Gravity()) : 0f;
+        shaker.MoveTo(containerRestPosition, containerRestRotation, new Vector3(0, lift, 0));
+        return false;
+    }
+    //===================================================================
+    // Sideways shake after deposition (the motion is described in Shaker.ShakeOffset)
+    bool StepShake(float dt)
+    {
+        if (simTime - phaseStart >= shakeDuration - 1e-6)
+        {
+            EndPhase();
+            EndAgitation();
+            return true;
+        }
+        float t = (float)(simTime + dt - phaseStart);
+        float amplitude = ShakingFraction * Container.GetComponent<ContainerOperations>().scale.x;
+        shaker.MoveTo(containerRestPosition, containerRestRotation, new Vector3(Shaker.ShakeOffset(t, shakeDuration, amplitude, shakeFrequency), 0, 0));
+        return false;
+    }
+    //===================================================================
+    void BeginAgitation(string phase)
+    {
+        if (RunState.Phase != "tap" && RunState.Phase != "shake")
+        {
+            if (lidDuringAgitation == true) { CloseLid(); }
+        }
+        BeginPhase(phase);
+    }
+
+    void EndAgitation()
+    {
+        // Back exactly to the rest pose before settle2 (also undoes any 1.3 jitter before the agitation)
+        shaker.MoveTo(containerRestPosition, containerRestRotation, Vector3.zero);
+        if (lidClosedForAgitation == true)
+        {
+            Container.GetComponent<ContainerOperations>().Lid.SetActive(false);
+            lidClosedForAgitation = false;
+            rock.WakeUp();
+            Debug.Log("Lid During Agitation: lid opened");
+        }
+        BeginPhase("settle2");
+    }
+    //===================================================================
+    // Lid During Agitation: close the lid unless it is closed already. A lid that appeared inside
+    // grains standing above the rim would throw them out, so then it stays open (with a log line).
+    void CloseLid()
+    {
+        GameObject lid = Container.GetComponent<ContainerOperations>().Lid;
+        if (lid == null || lid.activeSelf == true) { return; }
+        Mesh lidMesh = lid.GetComponent<MeshFilter>().sharedMesh;
+        float lidBottom = lid.GetComponent<Transform>().TransformPoint(new Vector3(0, lidMesh.bounds.min.y, 0)).y;
+        float highestGrainTop = float.NegativeInfinity;
+        foreach (Collider grain in rock.rockObject.GetComponentsInChildren<Collider>())
+        {
+            highestGrainTop = Mathf.Max(highestGrainTop, grain.bounds.max.y);
+        }
+        if (highestGrainTop >= lidBottom)
+        {
+            Debug.Log("Lid During Agitation: lid left open, grains reach " + highestGrainTop.ToString(CultureInfo.InvariantCulture)
+                      + " and the lid's underside is at " + lidBottom.ToString(CultureInfo.InvariantCulture));
+            return;
+        }
+        lid.SetActive(true);
+        lidClosedForAgitation = true;
+        Debug.Log("Lid During Agitation: lid closed");
+    }
+    //===================================================================
+    void BeginSave()
+    {
+        if (saveRockAutomatically == false)
+        {
+            // A windowed run without automatic saving waits for F5
+            phasesDone = true;
+            updateText("Done: press F5 to save");
+            return;
+        }
+        BeginPhase("save");
+        phasesDone = true;
+        updateText("Saving...");
+        SaveFinal();
+        EndPhase();
+        if (exitAutomatically == true) { Finish(); }
+    }
+    //===================================================================
+    // Phase bookkeeping: RunState, the PHASE log line and the list for RunInfo.json
+    void BeginPhase(string phase)
+    {
+        if (RunState.Phases.Count > 0 && RunState.Phases[RunState.Phases.Count - 1].End < 0) { EndPhase(); }
+        RunState.Phase = phase;
+        RunState.Phases.Add(new RunState.PhaseRecord { Name = phase, Start = simTime });
+        phaseStart = simTime;
+        windowGrains = null;
+        Debug.Log("PARTICULA PHASE name=" + phase + " t=" + RunState.Seconds(simTime));
+        if (phase != "save") { updateText("Phase: " + phase); }
+    }
+
+    void EndPhase()
+    {
+        if (RunState.Phases.Count > 0) { RunState.Phases[RunState.Phases.Count - 1].End = simTime; }
+    }
+    //===================================================================
+    // The grains that can move: active and not cemented
+    Rigidbody[] MovingGrains()
+    {
+        System.Collections.Generic.List<Rigidbody> moving = new System.Collections.Generic.List<Rigidbody>();
+        foreach (Rigidbody body in rock.rockObject.GetComponentsInChildren<Rigidbody>())
+        {
+            if (body.isKinematic == false) { moving.Add(body); }
+        }
+        return moving.ToArray();
+    }
+
+    void StartHoldWindow()
+    {
+        windowGrains = MovingGrains();
+        windowPositions = new Vector3[windowGrains.Length];
+        for (int i = 0; i < windowGrains.Length; i++) { windowPositions[i] = windowGrains[i].position; }
+        windowStart = simTime;
+    }
+
+    // True when the same grains are there as at the start of the window and none has moved further
+    // than Settle Speed Threshold x Settle Hold Time
+    bool GrainsStayedPut()
+    {
+        Rigidbody[] now = MovingGrains();
+        if (now.Length != windowGrains.Length) { return false; }
+        float allowed = settleSpeedThreshold * settleHoldTime;
+        for (int i = 0; i < windowGrains.Length; i++)
+        {
+            Rigidbody grain = windowGrains[i];
+            // a grain destroyed (fell out), switched off or cemented since the window began
+            if (grain == null || grain.gameObject.activeInHierarchy == false || grain.isKinematic == true) { return false; }
+            if ((grain.position - windowPositions[i]).sqrMagnitude > allowed * allowed) { return false; }
+        }
+        return true;
+    }
+
+    double SpawnInterval()
+    {
+        return Math.Max(1.0 / depostionRatePerSec, (double)FixedDeltaTime * TimeScale);
+    }
+
+    static float Gravity()
+    {
+        float g = Mathf.Abs(Physics.gravity.y);
+        return g > 0 ? g : 9.81f;
     }
     //===================================================================
     // Editor function, does not affect the EXE
@@ -372,33 +673,20 @@ public class BuildWorld : MonoBehaviour {
 
     }
     //===================================================================
+    // A bed is complete: as in 1.3, the next bed starts Wait After Deposition simulated seconds
+    // later, and the cement / disappear settings of the finished bed act when it starts.
     private void AfterBedOperations()
     {
-        lastGenerationTime = Time.time + rock.beds[rock.currentBed].waitAfterDepostion;
+        nextSpawnTime = simTime + rock.beds[rock.currentBed].waitAfterDepostion + SpawnInterval();
         cementationActive = rock.beds[rock.currentBed].cementAfterDeposition;
         disappearActive = rock.beds[rock.currentBed].disappearAfterDeposition;
-
-
-        if (rock.currentBed+1 == rock.nBeds)
-        {
-            AfterRockOperations();
-        }
     }
     //===================================================================
-    private void AfterRockOperations()
+    // The save folder is checked (and emptied when Override Output Folder = True) once per run,
+    // at the first save, so Results_poured.dat survives the final save.
+    private string PrepareSaveFolder()
     {
-        depositEndTime = Time.time;
-        saveActive = saveRockAutomatically;
-        if (saveActive)
-        {
-            updateText("Saving...");
-        }
-        exitActive = exitAutomatically;
-    }
-    //===================================================================
-    // Saves the files the parameters ask for; a folder that cannot be used is an error (exit 4).
-    private void saveData()
-    {
+        if (preparedSaveFolder != null) { return preparedSaveFolder; }
         string saveFolder;
         saveFolder = Path.Combine(projectFolderPath, saveFolderName);
         DirectoryInfo directoryInfo  = new DirectoryInfo(saveFolder);
@@ -425,21 +713,54 @@ public class BuildWorld : MonoBehaviour {
                 throw new Exception("save folder " + directoryInfo.FullName + " is not empty and Override Output Folder = False");
             }
         }
-
+        preparedSaveFolder = directoryInfo.FullName;
+        return preparedSaveFolder;
+    }
+    //===================================================================
+    // Save Poured State: Results_poured.dat (same format as Results.dat) after the first settle
+    private void SavePoured()
+    {
+        string saveFolder = PrepareSaveFolder();
+        string results = Path.Combine(saveFolder, "Results.dat");
+        string poured = Path.Combine(saveFolder, "Results_poured.dat");
+        ContainerFrame.Set(Container.GetComponent<Transform>(), containerRestPosition, containerRestRotation);
+        DataSaver.saveLocationData(rock, saveFolder);
+        if (File.Exists(poured)) { File.Delete(poured); }
+        File.Move(results, poured);
+        WriteRunInfoAndLog("poured", saveFolder);
+    }
+    //===================================================================
+    // Saves the files the parameters ask for; a folder that cannot be used is an error (exit 4).
+    private void SaveFinal()
+    {
+        string saveFolder = PrepareSaveFolder();
+        ContainerFrame.Set(Container.GetComponent<Transform>(), containerRestPosition, containerRestRotation);
         if(saveDataFile) DataSaver.saveLocationData(rock, saveFolder);
         if (saveGrainsFile) DataSaver.saveSingleGrainsMesh(rock, saveFolder);
         if (saveRockFile) DataSaver.saveMeshData(rock, saveFolder);
-
-        // RunInfo.json and the SAVED log line
+        WriteRunInfoAndLog("final", saveFolder);
+        finalSaved = true;
+        resetText();
+    }
+    //===================================================================
+    // RunInfo.json and the SAVED log line
+    private void WriteRunInfoAndLog(string state, string saveFolder)
+    {
+        shaker.LogCementedBeds();
         int savedGrains = rock.GetGrainObjectsNumber();
         int requestedGrains = rock.grainCountGoal;
-        float depositEnd = depositEndTime >= 0 ? depositEndTime : Time.time;
-        RunReport.WriteRunInfo(saveFolder, Version, Rock.seed, Container, requestedGrains, savedGrains,
-                               Mathf.Max(depositStartTime, 0), depositEnd, configFile);
-        Debug.Log("PARTICULA SAVED state=final grains=" + savedGrains + " requested=" + requestedGrains
-                  + " lost=" + (requestedGrains - savedGrains) + " folder=" + Quote(directoryInfo.FullName));
-
-        resetText();
+        // RunInfo.json describes the container at its rest pose, the frame the grains are saved in:
+        // put it there for the measurement and back where it was (no physics step happens in between)
+        Transform container = Container.GetComponent<Transform>();
+        Vector3 positionNow = container.position;
+        Quaternion rotationNow = container.rotation;
+        container.SetPositionAndRotation(containerRestPosition, containerRestRotation);
+        Physics.SyncTransforms();
+        RunReport.WriteRunInfo(saveFolder, Version, Rock.seed, Container, requestedGrains, savedGrains, configFile);
+        container.SetPositionAndRotation(positionNow, rotationNow);
+        Physics.SyncTransforms();
+        Debug.Log("PARTICULA SAVED state=" + state + " grains=" + savedGrains + " requested=" + requestedGrains
+                  + " lost=" + (requestedGrains - savedGrains) + " folder=" + Quote(saveFolder));
     }
     //===================================================================
     private void CloseApplication()
@@ -601,8 +922,8 @@ public class BuildWorld : MonoBehaviour {
                     grains[grainGroupNumber].PDFMultiplier = configFile.getFloat("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " PDF Multiplier");
                     grains[grainGroupNumber].PDFOffset = configFile.getFloat("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " PDF Offset");
                     grains[grainGroupNumber].density = configFile.getFloat("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " Density");
-                    grains[grainGroupNumber].exactVerticalCreation = configFile.getBoolean("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " Disappear At Bottom");
-                    grains[grainGroupNumber].disappearAtBottom = configFile.getBoolean("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " Exact Vertical Creation");
+                    grains[grainGroupNumber].exactVerticalCreation = configFile.getBoolean("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " Exact Vertical Creation");   // 1.3 read these two keys swapped
+                    grains[grainGroupNumber].disappearAtBottom = configFile.getBoolean("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " Disappear At Bottom");
                     grains[grainGroupNumber].proportion = configFile.getFloat("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " Proportion");
                     grains[grainGroupNumber].depostionType = configFile.getEnum<Grain.DepostionType>("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " Deposition Type");
                     grains[grainGroupNumber].dynamicFriction = configFile.getFloat("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " Dynamic Friction");
@@ -642,10 +963,11 @@ public class BuildWorld : MonoBehaviour {
 
         // Agitation Parameters (new, optional)
         tapCount = configFile.getInteger("Tap Count", 0);
-        tapHeight = configFile.getFloat("Tap Height", 0.1f);
-        tapRate = configFile.getFloat("Tap Rate", 2);
+        tapHeight = configFile.getFloat("Tap Height", 1f);
+        tapRate = configFile.getFloat("Tap Rate", 0.8f);
         shakeAfterDeposition = configFile.getBoolean("Shake After Deposition", false);
         shakeDuration = configFile.getFloat("Shake Duration", 0);
+        shakeFrequency = configFile.getFloat("Shake Frequency", 5);
         lidDuringAgitation = configFile.getBoolean("Lid During Agitation", true);
 
         // Every key in the file must be one the program reads
@@ -655,6 +977,7 @@ public class BuildWorld : MonoBehaviour {
         if (grainCountGoal < 1) { throw new ParameterException("Grain Count Goal = " + grainCountGoal + ", it must be at least 1"); }
         if (estimatedPorosity < 0 || estimatedPorosity >= 1) { throw new ParameterException("Estimated Porosity = " + estimatedPorosity.ToString(CultureInfo.InvariantCulture) + ", it must be at least 0 and below 1"); }
         if (maxRunTime < 0) { throw new ParameterException("Max Run Time = " + maxRunTime.ToString(CultureInfo.InvariantCulture) + ", it must be 0 (no cap) or more"); }
+        CheckPhaseParameters();
         float bedProportionSum = 0;
         for (int b = 0; b < beds.Length; b++)
         {
@@ -671,6 +994,46 @@ public class BuildWorld : MonoBehaviour {
         if (bedProportionSum <= 0) { throw new ParameterException("the bed proportions add up to 0"); }
     }
 
+    //===================================================================
+    // Settle and agitation values that parse but cannot be run (exit 2)
+    private void CheckPhaseParameters()
+    {
+        CheckNotNegative("Settle Max Time", settleMaxTime);
+        CheckNotNegative("Settle Speed Threshold", settleSpeedThreshold);
+        if (!(settleHoldTime > 0)) { throw new ParameterException("Settle Hold Time = " + settleHoldTime.ToString(CultureInfo.InvariantCulture) + ", it must be above 0"); }
+        if (!(shakeFrequency > 0)) { throw new ParameterException("Shake Frequency = " + shakeFrequency.ToString(CultureInfo.InvariantCulture) + ", it must be above 0"); }
+        if (shakeAfterDeposition == true && shakeDuration > 0)
+        {
+            // A sine sampled fewer than 8 times per cycle is not a shake (at 2 per cycle it can vanish)
+            float largestStep = 1f / (8f * shakeFrequency);
+            if (FixedDeltaTime > largestStep + 1e-7f)
+            {
+                throw new ParameterException("Fixed Delta Time = " + FixedDeltaTime.ToString(CultureInfo.InvariantCulture) + " is too large for Shake Frequency = "
+                    + shakeFrequency.ToString(CultureInfo.InvariantCulture) + ": the shake needs at least 8 steps per cycle, so Fixed Delta Time must be at most "
+                    + largestStep.ToString("0.#####", CultureInfo.InvariantCulture));
+            }
+        }
+        CheckNotNegative("Shake Duration", shakeDuration);
+        if (tapCount < 0) { throw new ParameterException("Tap Count = " + tapCount + ", it must be 0 (no taps) or more"); }
+        if (tapCount > 0)
+        {
+            if (!(tapHeight > 0)) { throw new ParameterException("Tap Height = " + tapHeight.ToString(CultureInfo.InvariantCulture) + ", it must be above 0 when Tap Count is above 0"); }
+            if (!(tapRate > 0)) { throw new ParameterException("Tap Rate = " + tapRate.ToString(CultureInfo.InvariantCulture) + ", it must be above 0 when Tap Count is above 0"); }
+            // One tap needs a gentle lift and the free fall (Shaker.TapOffset)
+            float shortestPeriod = Shaker.TapMinimumPeriod(tapHeight, Gravity());
+            if (1f / tapRate < shortestPeriod - 1e-6f)
+            {
+                throw new ParameterException("Tap Rate = " + tapRate.ToString(CultureInfo.InvariantCulture) + " is too fast for Tap Height = " + tapHeight.ToString(CultureInfo.InvariantCulture)
+                    + ": one tap (lift, then free fall) takes at least " + shortestPeriod.ToString("0.###", CultureInfo.InvariantCulture)
+                    + " simulated s, so Tap Rate must be at most " + (1f / shortestPeriod).ToString("0.###", CultureInfo.InvariantCulture));
+            }
+        }
+    }
+
+    private static void CheckNotNegative(string what, float value)
+    {
+        if (!(value >= 0)) { throw new ParameterException(what + " = " + value.ToString(CultureInfo.InvariantCulture) + ", it must be 0 or more"); }
+    }
     //===================================================================
     private static void CheckProportion(string what, float proportion)
     {

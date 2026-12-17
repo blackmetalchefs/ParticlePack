@@ -8,8 +8,7 @@ public static class RunReport
 {
     //===================================================================
     public static void WriteRunInfo(string saveFolder, string version, int seed, GameObject container,
-                                    int requestedGrains, int savedGrains, float depositStart, float depositEnd,
-                                    ParameterGroup parameters)
+                                    int requestedGrains, int savedGrains, ParameterGroup parameters)
     {
         StringBuilder json = new StringBuilder();
         json.Append("{\n");
@@ -19,8 +18,8 @@ public static class RunReport
         json.Append("  \"requested_grains\": " + requestedGrains.ToString(CultureInfo.InvariantCulture) + ",\n");
         json.Append("  \"saved_grains\": " + savedGrains.ToString(CultureInfo.InvariantCulture) + ",\n");
         json.Append("  \"lost_grains\": " + (requestedGrains - savedGrains).ToString(CultureInfo.InvariantCulture) + ",\n");
-        json.Append("  \"phases\": [{\"name\": \"deposit\", \"t_start\": " + Number(depositStart) + ", \"t_end\": " + Number(depositEnd) + "}],\n");
-        json.Append("  \"settled\": false,\n");
+        json.Append("  \"phases\": " + RunState.PhasesJson(RunState.SimTime) + ",\n");
+        json.Append("  \"settled\": " + (RunState.Settled ? "true" : "false") + ",\n");
         json.Append("  \"parameters\": {");
         if (parameters != null)
         {
