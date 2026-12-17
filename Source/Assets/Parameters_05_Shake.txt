@@ -76,9 +76,7 @@ Save Rock Automatically = False
 Exit Automatically = False
 -----------------------------------------------
 - Deposition Parameters
-Save Rock Automatically = False
 Save Data File = True
 Save Rock File = True
 Save Grains File = True
-Exit Automatically = False
 -----------------------------------------------

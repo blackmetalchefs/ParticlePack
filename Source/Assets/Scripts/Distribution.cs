@@ -2,6 +2,12 @@
 using UnityEngine;
 using System.Globalization;
 
+// A problem with a PSD file: the program exits with code 3 (docs/FANG_LAB_SPEC.md, section 2).
+public class PsdException : System.Exception
+{
+    public PsdException(string message) : base(message) { }
+}
+
 public class Distribution{
 
     //===================================================================
@@ -70,30 +76,73 @@ public class Distribution{
     //===================================================================
 
     //===================================================================
-    // Load PDF Data from a file
+    // Load PDF Data from a file: one "diameter,proportion" row per line. Blank lines and lines
+    // starting with '-' (but not '-' and a number) are skipped; a byte order mark and Windows
+    // line endings are accepted. A row with proportion 0 is legal whatever its diameter (the
+    // shipped files pad with rows like "0,0" and "-0.01,0") and is dropped: it is never sampled.
     public float[,] loadData(string fileName)
     {
-        // Load Text File
-        string rawTextData = System.IO.File.ReadAllText(fileName);
-        string[] textData = rawTextData.Split('\n');
-
-        float[,] readData = new float[textData.Length, 2];
-
-
-        for (int i = 0; i <= textData.Length - 1; i++)
+        if (System.IO.File.Exists(fileName) == false)
         {
-            if (string.Equals(textData[i], "") == false)
+            throw new PsdException("PSD file not found: " + fileName);
+        }
+
+        string[] textData = System.IO.File.ReadAllText(fileName).Split('\n');
+        System.Collections.Generic.List<float[]> rows = new System.Collections.Generic.List<float[]>();
+        bool hasPositiveRow = false;
+
+        for (int i = 0; i < textData.Length; i++)
+        {
+            string line = textData[i].Replace("\uFEFF", "").Trim();
+            // '-' starts a comment, unless a number follows (a negative diameter is a bad row)
+            bool isNegativeNumber = line.Length > 1 && line[0] == '-' && (char.IsDigit(line[1]) || line[1] == '.');
+            if (line.Length == 0 || (line[0] == '-' && isNegativeNumber == false))
             {
-                if (textData[i][0] != '-')
-                {
-                    string[] splitText = textData[i].Split(',');
-                    readData[i, 0] = float.Parse(splitText[0].Trim(), CultureInfo.InvariantCulture);
-                    readData[i, 1] = float.Parse(splitText[1].Trim(), CultureInfo.InvariantCulture);
-                }
+                continue;
             }
+
+            string[] splitText = line.Split(',');
+            float diameter = 0, proportion = 0;
+            bool isRow = splitText.Length == 2
+                && float.TryParse(splitText[0].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out diameter)
+                && float.TryParse(splitText[1].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out proportion)
+                && IsFinite(diameter) && IsFinite(proportion);
+            if (isRow == false)
+            {
+                throw new PsdException(fileName + " line " + (i + 1) + ": '" + line + "' is not 'diameter,proportion'");
+            }
+            if (proportion < 0)
+            {
+                throw new PsdException(fileName + " line " + (i + 1) + ": '" + line + "': the proportion is negative");
+            }
+            if (proportion == 0)
+            {
+                continue;
+            }
+            if (diameter <= 0)
+            {
+                throw new PsdException(fileName + " line " + (i + 1) + ": '" + line + "': a row with a positive proportion needs a diameter above 0");
+            }
+
+            rows.Add(new float[] { diameter, proportion });
+            hasPositiveRow = true;
+        }
+
+        if (hasPositiveRow == false)
+        {
+            throw new PsdException(fileName + ": no row with a positive proportion");
+        }
+
+        float[,] readData = new float[rows.Count, 2];
+        for (int i = 0; i < rows.Count; i++)
+        {
+            readData[i, 0] = rows[i][0];
+            readData[i, 1] = rows[i][1];
         }
         return readData;
     }
+
+    static bool IsFinite(float x) { return float.IsNaN(x) == false && float.IsInfinity(x) == false; }
     //===================================================================
 
     //===================================================================
@@ -212,17 +261,29 @@ public class Distribution{
         int nDataPoint = cdfData.GetLength(0);
 
 
-        // Discrete CDF Sampling
+        // Discrete CDF Sampling. A row with proportion 0 is never picked. When rounding leaves the
+        // last cumulative value just below prop (0.99999976 < 1), the last row with a positive
+        // proportion is picked instead of returning 0.
         if (isInterpolateCDF == false)
         {
+            bool found = false;
             for (int i = 0; i <= nDataPoint - 1; i++)
             {
-                if (cdfData[i, 1] - prop >= 0)
+                if (cdfData[i, 1] - prop >= 0 && pdfData[i, 1] > 0)
                 {
                     value = cdfData[i, 0];
+                    found = true;
                     break;
                 }
 
+            }
+            for (int i = nDataPoint - 1; found == false && i >= 0; i--)
+            {
+                if (pdfData[i, 1] > 0)
+                {
+                    value = cdfData[i, 0];
+                    found = true;
+                }
             }
 
         }
@@ -298,7 +359,9 @@ public class Distribution{
                 totalPDF += pdfData[i, 1];
         }
 
-        for (int i = 0; i < nDataPoints - 1; i++)
+        // Every row, the last one too. (1.3 skipped the last row, which was harmless only because
+        // 1.3 read the blank line at the end of a file as an extra zero row.)
+        for (int i = 0; i < nDataPoints; i++)
         {
             newPdfData[i, 1] = newPdfData[i, 1] / totalPDF;
         }

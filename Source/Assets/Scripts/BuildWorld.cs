@@ -3,6 +3,7 @@ using System.Collections;
 using System.IO;
 using System;
 using System.Threading.Tasks;
+using System.Globalization;
 
 public class BuildWorld : MonoBehaviour {
 
@@ -90,12 +91,52 @@ public class BuildWorld : MonoBehaviour {
     public string projectNotes;
     public string configFileName = "Parameters.txt";
 
+    // Fang lab run parameters (docs/FANG_LAB_SPEC.md, section 4)
+    [Header("Run Parameters")]
+    public int randomSeed = 0;                  // 0 picks a seed and logs it
+    public float maxRunTime = 0;                // wall-clock seconds, 0 = no cap; reaching it is exit 5
+    // Read now, used from the next version on: until then the pack is saved as in 1.3
+    public float settleMaxTime = 30;
+    public float settleSpeedThreshold = 0.02f;
+    public float settleHoldTime = 1;
+    public bool savePouredState = false;
+
+    [Header("Agitation Parameters")]
+    // Read now, used from the next version on
+    public int tapCount = 0;
+    public float tapHeight = 0.1f;
+    public float tapRate = 2;
+    public bool shakeAfterDeposition = false;
+    public float shakeDuration = 0;
+    public bool lidDuringAgitation = true;
+
+    public const string Version = "1.4-fl";
+    string parameterFilePath = "";
+    ParameterGroup configFile;                  // the file as read, for RunInfo.json
+    float depositStartTime = -1;
+    float depositEndTime = -1;
+    bool finished = false;                      // set once the program has decided to exit
+
     // UI
     GameObject uiText;
 
     //===================================================================
     // Use this for initialization
     void Start () {
+        // Any exception anywhere (also in other scripts) ends the run with exit code 4
+        Application.logMessageReceived += OnLogMessage;
+        Application.SetStackTraceLogType(LogType.Log, StackTraceLogType.None);
+        try
+        {
+            StartRun();
+        }
+        catch (Exception e)
+        {
+            Fail(e);
+        }
+    }
+    //===================================================================
+    void StartRun () {
 
         Screen.fullScreen = false;
 
@@ -106,11 +147,44 @@ public class BuildWorld : MonoBehaviour {
         Application.runInBackground = true;
         Application.targetFrameRate = TargetFrameRate;
 
-        // Load configuration file
-        if (autoLoadConfigFile == true)
+        // Load configuration file (always when -params is given)
+        if (autoLoadConfigFile == true || GetCommandLineValue("-params") != null)
         {
             LoadConfigurationFile();
         }
+
+        // Command-line options override the file
+        string projectArgument = GetCommandLineValue("-project");
+        if (projectArgument != null) { projectFolderPath = projectArgument; }
+        string seedArgument = GetCommandLineValue("-seed");
+        if (seedArgument != null)
+        {
+            if (int.TryParse(seedArgument, NumberStyles.Integer, CultureInfo.InvariantCulture, out randomSeed) == false)
+            {
+                throw new ParameterException("command line -seed '" + seedArgument + "' is not a whole number");
+            }
+        }
+
+        // Batch mode has nobody to press F5 or close the window
+        if (Application.isBatchMode == true)
+        {
+            if (saveRockAutomatically == false)
+            {
+                throw new ParameterException("Save Rock Automatically = False: in batch mode nothing would be saved");
+            }
+            if (exitAutomatically == false)
+            {
+                Debug.Log("Exit Automatically = False is treated as True in batch mode");
+                exitAutomatically = true;
+            }
+        }
+
+        // Random seed: 0 picks one (not from the clock, so runs started together differ),
+        // and the log line lets every run be repeated
+        int seed = randomSeed;
+        while (seed == 0) { seed = BitConverter.ToInt32(Guid.NewGuid().ToByteArray(), 0) & int.MaxValue; }
+        Rock.SetSeed(seed);
+        Debug.Log("PARTICULA START version=" + Version + " seed=" + seed + " params=" + Quote(parameterFilePath));
 
 
         // Construct rock
@@ -157,12 +231,37 @@ public class BuildWorld : MonoBehaviour {
     //===================================================================
     // Update is called once per frame
     void Update () {
+        if (finished == true) { return; }
+        try
+        {
+            UpdateRun();
+        }
+        catch (Exception e)
+        {
+            Fail(e);
+        }
+    }
+    //===================================================================
+    void UpdateRun () {
+
+        if (maxRunTime > 0 && Time.realtimeSinceStartup > maxRunTime)
+        {
+            // After a complete save the run has done its job: exit 0
+            if (saveStatus == true) { Finish(); }
+            else { Fail(5, "Max Run Time of " + maxRunTime.ToString(CultureInfo.InvariantCulture) + " s reached before the run finished"); }
+            return;
+        }
 
         if (saveActive == true && saveStatus == false)
         {
             Debug.Log("Starting Saving");
-            saveStatus = saveData();
+            saveData();
             saveStatus = true;
+            if (exitActive == true)
+            {
+                Finish();
+                return;
+            }
         }
 
         bool userGeneratedInput = (Input.GetKey(KeyCode.Q) || Input.GetKeyDown(KeyCode.E)) && Time.time >= lastGenerationTime + (1f / depostionRatePerSec);
@@ -182,12 +281,7 @@ public class BuildWorld : MonoBehaviour {
             }
 
 
-            if (exitActive == true && saveStatus == true)
-            {
-                Application.Quit();
-            }
-
-
+            if (depositStartTime < 0) { depositStartTime = Time.time; }
             rock.instantiateGrain();
             lastGenerationTime = Time.time;
   
@@ -293,6 +387,7 @@ public class BuildWorld : MonoBehaviour {
     //===================================================================
     private void AfterRockOperations()
     {
+        depositEndTime = Time.time;
         saveActive = saveRockAutomatically;
         if (saveActive)
         {
@@ -301,10 +396,11 @@ public class BuildWorld : MonoBehaviour {
         exitActive = exitAutomatically;
     }
     //===================================================================
-    private bool saveData()
+    // Saves the files the parameters ask for; a folder that cannot be used is an error (exit 4).
+    private void saveData()
     {
         string saveFolder;
-        saveFolder = projectFolderPath + saveFolderName;
+        saveFolder = Path.Combine(projectFolderPath, saveFolderName);
         DirectoryInfo directoryInfo  = new DirectoryInfo(saveFolder);
 
         if (directoryInfo.Exists == false)
@@ -315,8 +411,7 @@ public class BuildWorld : MonoBehaviour {
                 directoryInfo = new DirectoryInfo(saveFolder);
             }
             else {
-                resetText();
-                return false;
+                throw new Exception("save folder " + directoryInfo.FullName + " does not exist and Create New Folder Automatically = False");
             }
         }
 
@@ -327,8 +422,7 @@ public class BuildWorld : MonoBehaviour {
                 FileOperations.EmptyDirectory(directoryInfo);
             }
             else {
-                resetText();
-                return false;
+                throw new Exception("save folder " + directoryInfo.FullName + " is not empty and Override Output Folder = False");
             }
         }
 
@@ -336,13 +430,70 @@ public class BuildWorld : MonoBehaviour {
         if (saveGrainsFile) DataSaver.saveSingleGrainsMesh(rock, saveFolder);
         if (saveRockFile) DataSaver.saveMeshData(rock, saveFolder);
 
+        // RunInfo.json and the SAVED log line
+        int savedGrains = rock.GetGrainObjectsNumber();
+        int requestedGrains = rock.grainCountGoal;
+        float depositEnd = depositEndTime >= 0 ? depositEndTime : Time.time;
+        RunReport.WriteRunInfo(saveFolder, Version, Rock.seed, Container, requestedGrains, savedGrains,
+                               Mathf.Max(depositStartTime, 0), depositEnd, configFile);
+        Debug.Log("PARTICULA SAVED state=final grains=" + savedGrains + " requested=" + requestedGrains
+                  + " lost=" + (requestedGrains - savedGrains) + " folder=" + Quote(directoryInfo.FullName));
+
         resetText();
-        return true;
     }
     //===================================================================
     private void CloseApplication()
     {
         Application.Quit();
+    }
+    //===================================================================
+    // Ending the run (docs/FANG_LAB_SPEC.md, sections 2 and 3)
+    private void Finish()
+    {
+        finished = true;
+        Debug.Log("PARTICULA DONE code=0");
+        Application.Quit(0);
+    }
+
+    private void Fail(Exception e)
+    {
+        if (e is ParameterException) { Fail(2, e.Message); }
+        else if (e is PsdException) { Fail(3, e.Message); }
+        else { Fail(4, e.GetType().Name + ": " + e.Message); }
+    }
+
+    private void Fail(int code, string message)
+    {
+        if (finished == true) { return; }
+        finished = true;
+        Debug.Log("PARTICULA ERROR code=" + code + " msg=" + Quote(message));
+        Application.Quit(code);
+    }
+
+    private void OnLogMessage(string condition, string stackTrace, LogType type)
+    {
+        if (type == LogType.Exception) { Fail(4, condition); }
+    }
+
+    // A log value in double quotes, with / for every backslash so a shell-style parser reads it unchanged
+    public static string Quote(string value)
+    {
+        return "\"" + value.Replace('\\', '/').Replace('"', '\'').Replace('\r', ' ').Replace('\n', ' ') + "\"";
+    }
+
+    // The value after a command-line option, or null when the option is not given
+    private static string GetCommandLineValue(string option)
+    {
+        string[] args = Environment.GetCommandLineArgs();
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i] == option) { return args[i + 1]; }
+        }
+        if (args.Length > 0 && args[args.Length - 1] == option)
+        {
+            throw new ParameterException("command line option " + option + " has no value");
+        }
+        return null;
     }
     //===================================================================
     private void updateText(string text)
@@ -359,11 +510,15 @@ public class BuildWorld : MonoBehaviour {
     public void LoadConfigurationFile()
     {
 
-        string folderPath = FileOperations.GetApplicationDirectory();
-        string parameterFilePath = folderPath + configFileName;
+        // -params <file>, or <exe>_Data/Parameters.txt as in 1.3
+        parameterFilePath = GetCommandLineValue("-params");
+        if (parameterFilePath == null)
+        {
+            parameterFilePath = FileOperations.GetApplicationDirectory() + configFileName;
+        }
 
         //uiText.GetComponent<UnityEngine.UI.Text>().text = parameterFilePath;
-        ParameterGroup configFile = new ParameterGroup(parameterFilePath);
+        configFile = new ParameterGroup(parameterFilePath);
 
         // Project
         projectNotes = configFile.getString("Notes");
@@ -407,11 +562,16 @@ public class BuildWorld : MonoBehaviour {
         useVolumeProportion = configFile.getBoolean("Use Volume Proportion");
         grainCountGoal = configFile.getInteger("Grain Count Goal");
         int nbeds = configFile.getInteger("Number of Beds");
+        if (nbeds < 1) { throw new ParameterException("Number of Beds = " + nbeds + ", it must be at least 1"); }
 
         beds = new Bed[nbeds];
         for (int bedNumber= 0; bedNumber < nbeds; bedNumber++)
         {
             int bedNumberOne = bedNumber+1;
+            if (configFile.hasKey("Bed " + bedNumberOne + " Name") == false)
+            {
+                throw new ParameterException("Number of Beds = " + nbeds + " but the file has no Bed " + bedNumberOne + " section (no key 'Bed " + bedNumberOne + " Name')");
+            }
             beds[bedNumber] = new Bed();
             beds[bedNumber].bedName = configFile.getString("Bed " + bedNumberOne + " Name");
             beds[bedNumber].proportion = configFile.getFloat("Bed " + bedNumberOne + " Proportion");
@@ -419,6 +579,7 @@ public class BuildWorld : MonoBehaviour {
             beds[bedNumber].cementAfterDeposition = configFile.getBoolean("Bed " + bedNumberOne + " Cement After Deposition");
             beds[bedNumber].disappearAfterDeposition = configFile.getBoolean("Bed " + bedNumberOne + " Disappear After Deposition");
             int nGrainGroups = configFile.getInteger("Bed " + bedNumberOne + " Number of Grains");
+            if (nGrainGroups < 1) { throw new ParameterException("Bed " + bedNumberOne + " Number of Grains = " + nGrainGroups + ", it must be at least 1"); }
 
             if (nGrainGroups > 0)
             {
@@ -427,6 +588,11 @@ public class BuildWorld : MonoBehaviour {
                 {
 
                     int grainGroupNumberOne = grainGroupNumber + 1;
+                    if (configFile.hasKey("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " Name") == false)
+                    {
+                        throw new ParameterException("Bed " + bedNumberOne + " Number of Grains = " + nGrainGroups + " but the file has no Bed " + bedNumberOne + " Grain " + grainGroupNumberOne
+                            + " section (no key 'Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " Name')");
+                    }
                     grains[grainGroupNumber] = new Grain();
                     grains[grainGroupNumber].grainName = configFile.getString("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " Name");
                     grains[grainGroupNumber].Type = configFile.getEnum<Grain.GrainType>("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " Type");
@@ -465,8 +631,51 @@ public class BuildWorld : MonoBehaviour {
         saveRockFile = configFile.getBoolean("Save Rock File");
         saveGrainsFile = configFile.getBoolean("Save Grains File");
         exitAutomatically = configFile.getBoolean("Exit Automatically");
+
+        // Run Parameters (new, optional)
+        randomSeed = configFile.getInteger("Random Seed", 0);
+        maxRunTime = configFile.getFloat("Max Run Time", 0);
+        settleMaxTime = configFile.getFloat("Settle Max Time", 30);
+        settleSpeedThreshold = configFile.getFloat("Settle Speed Threshold", 0.02f);
+        settleHoldTime = configFile.getFloat("Settle Hold Time", 1);
+        savePouredState = configFile.getBoolean("Save Poured State", false);
+
+        // Agitation Parameters (new, optional)
+        tapCount = configFile.getInteger("Tap Count", 0);
+        tapHeight = configFile.getFloat("Tap Height", 0.1f);
+        tapRate = configFile.getFloat("Tap Rate", 2);
+        shakeAfterDeposition = configFile.getBoolean("Shake After Deposition", false);
+        shakeDuration = configFile.getFloat("Shake Duration", 0);
+        lidDuringAgitation = configFile.getBoolean("Lid During Agitation", true);
+
+        // Every key in the file must be one the program reads
+        configFile.CheckUnknownKeys();
+
+        // Values that parse but cannot make a pack
+        if (grainCountGoal < 1) { throw new ParameterException("Grain Count Goal = " + grainCountGoal + ", it must be at least 1"); }
+        if (estimatedPorosity < 0 || estimatedPorosity >= 1) { throw new ParameterException("Estimated Porosity = " + estimatedPorosity.ToString(CultureInfo.InvariantCulture) + ", it must be at least 0 and below 1"); }
+        if (maxRunTime < 0) { throw new ParameterException("Max Run Time = " + maxRunTime.ToString(CultureInfo.InvariantCulture) + ", it must be 0 (no cap) or more"); }
+        float bedProportionSum = 0;
+        for (int b = 0; b < beds.Length; b++)
+        {
+            CheckProportion("Bed " + (b + 1) + " Proportion", beds[b].proportion);
+            bedProportionSum += beds[b].proportion;
+            float grainProportionSum = 0;
+            for (int g = 0; g < beds[b].grains.Length; g++)
+            {
+                CheckProportion("Bed " + (b + 1) + " Grain " + (g + 1) + " Proportion", beds[b].grains[g].proportion);
+                grainProportionSum += beds[b].grains[g].proportion;
+            }
+            if (grainProportionSum <= 0) { throw new ParameterException("the grain proportions of Bed " + (b + 1) + " add up to 0"); }
+        }
+        if (bedProportionSum <= 0) { throw new ParameterException("the bed proportions add up to 0"); }
     }
 
+    //===================================================================
+    private static void CheckProportion(string what, float proportion)
+    {
+        if (proportion < 0) { throw new ParameterException(what + " = " + proportion.ToString(CultureInfo.InvariantCulture) + ", it must not be negative"); }
+    }
     //===================================================================
     public void SaveConfigurationFile()
     {
@@ -577,11 +786,9 @@ public class BuildWorld : MonoBehaviour {
         rawData.AppendLine("- Deposition Parameters");
         rawData.AppendLine("Automatic Deposition" + " = " + automaticDepostion.ToString());
         rawData.AppendLine("Deposition Rate Per Sec" + " = " + depostionRatePerSec);
-        rawData.AppendLine("Save Rock Automatically" + " = " + saveRockAutomatically.ToString());
-        rawData.AppendLine("Exit Automatically" + " = " + exitAutomatically.ToString());
         rawData.AppendLine("-----------------------------------------------");
 
-        rawData.AppendLine("- Deposition Parameters");
+        rawData.AppendLine("- Saving Parameters");
         rawData.AppendLine("Save Rock Automatically" + " = " + saveRockAutomatically.ToString());
         rawData.AppendLine("Save Data File" + " = " + saveDataFile.ToString());
         rawData.AppendLine("Save Rock File" + " = " + saveRockFile.ToString());
