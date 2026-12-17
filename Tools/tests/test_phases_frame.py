@@ -89,3 +89,69 @@ def test_exact_vertical_creation_and_disappear_at_bottom_are_read_as_named(exe, 
     x, y, z, d, _ = grains(gone)
     assert len(z) > 150
     assert (z - d / 2).max() < info["container"]["floor_z"] + 0.1
+
+
+# -- a save made while the container is moved ----------------------------------------------------
+# With Settle Max Time = 0 the pack is saved in the step deposition ends, while the 1.3 shaking
+# still has the container off its rest position (the log line "Container at the save" says by how
+# much). The grains are converted to the container's rest frame using the container's pose at that
+# moment. What is checked is the floor: gravity keeps the bottom grains on the floor as it jumps,
+# so in the rest frame they lie at floor_z, and without the conversion they lie where the floor is
+# (0.30 to 0.36 higher for this seed, against -0.07 to -0.03 with it).
+# Sideways the grains do not follow each jump (one every 0.05 s, up to Shaking Fraction x size),
+# so a grain can overlap a wall that has just jumped by up to one jump in either frame; the wall
+# check below allows that much and no more.
+
+def save_pose(result):
+    line = [ln for ln in result.log_text().splitlines() if ln.startswith("Container at the save")]
+    assert len(line) == 1, result.log_text()[-2000:]
+    words = line[0].replace("(", " ").replace(")", " ").replace(",", " ").split()
+    moved = np.array([float(w) for w in words[5:8]])     # Unity axes: y is up
+    turned = float(words[words.index("turned") + 1])
+    return moved, turned
+
+
+def test_save_while_moved_is_in_the_rest_frame(exe, tmp_path):
+    fraction = 0.05
+    r = run(exe, small(**{"Shake Transversely": True, "Shaking Fraction": fraction, "Settle Max Time": 0}),
+            str(tmp_path), psd=MONO, timeout=TIMEOUT, seed=71)
+    info = finished(r)
+    moved, _ = save_pose(r)
+    assert moved[1] > 0.3                         # the floor was well above its rest height
+    c = info["container"]
+    radius, floor, top = c["inner_diameter"] / 2, c["floor_z"], c["floor_z"] + c["height"]
+    assert floor == pytest.approx(0.0, abs=1e-4)
+    x, y, z, d, _ = grains(r)
+    held = (np.hypot(x, y) < radius + 1) & (z - d / 2 > floor - 1) & (z + d / 2 <= top)
+    bottoms = np.sort((z - d / 2)[held])
+    assert abs(np.median(bottoms[:5]) - floor) < 0.15, (bottoms[:8], moved)
+    # one jump: up to fraction x size on each axis, so fraction x diameter x sqrt 2 sideways
+    jump = fraction * 2 * radius * np.sqrt(2)
+    assert (np.hypot(x, y) + d / 2 - radius)[held].max() <= jump
+    assert bottoms[0] >= floor - fraction * c["height"]
+
+
+def test_cemented_bed_comes_back_with_the_container(exe, tmp_path):
+    """Bed 1 is cemented (frozen) while Shake Rotationally tilts the container; when the shaking
+    stops the container goes back upright and the cemented bed must come back with it. Before, it
+    stayed turned by the last tilt (4.3 degrees for this input)."""
+    p = small(**{"Shake Rotationally": True, "Shaking Rotation Fraction": 0.02, "Number of Beds": 2,
+                 "Bed 1 Proportion": 0.5, "Bed 1 Cement After Deposition": True, "Bed 1 Wait After Deposition": 0})
+    text = p.text()
+    bed1 = text[text.index("- Bed 1"):text.index("- Deposition Parameters")]
+    bed2 = bed1.replace("Bed 1", "Bed 2").replace("Bed 2 Cement After Deposition = True", "Bed 2 Cement After Deposition = False")
+    p = Params(text.replace("- Deposition Parameters", bed2 + "- Deposition Parameters").splitlines())
+    r = run(exe, p, str(tmp_path), psd=MONO, timeout=TIMEOUT, seed=21)
+    info = finished(r)
+    report = [ln for ln in r.log_text().splitlines() if ln.startswith("Cemented bed 1:")]
+    assert len(report) == 1, r.log_text()[-2000:]
+    words = report[0].split()
+    assert float(words[3]) < 0.01 and float(words[6]) < 1e-3, report[0]   # degrees, units off its place
+    # The grains that were not cemented lie inside the upright container (the cemented ones were
+    # frozen wherever they were, some of them still falling outside the container)
+    c = info["container"]
+    names = np.array([ln.split()[0] for ln in open(r.results_path).read().splitlines()[1:]])
+    x, y, z, d, _ = grains(r)
+    loose = np.char.startswith(names, "B2") & (z + d / 2 <= c["floor_z"] + c["height"]) & (np.hypot(x, y) < c["inner_diameter"] / 2 + 1)
+    assert loose.sum() > 10
+    assert (np.hypot(x, y) + d / 2 - c["inner_diameter"] / 2)[loose].max() <= CONTACT_OFFSET

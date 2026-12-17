@@ -13,13 +13,18 @@ public class Shaker
     public GameObject container;
     public Rock rock;
 
-    // Shake After Deposition: frequency of the sideways sine, in cycles per simulated second.
-    // Not a parameter yet. 5 Hz gives 20 physics steps per cycle at Fixed Delta Time 0.01.
-    public const float SideShakeFrequency = 5f;
 
     System.Random jitterRandom = new System.Random(1);
     float jitterClock = 0;          // simulated seconds since the last 1.3-style jump
-    Vector3 lastOffset = Vector3.zero;
+
+    // Where the container has been told to be (MovePosition / MoveRotation act at the next physics step)
+    bool targetKnown = false;
+    Vector3 targetPosition;
+    Quaternion targetRotation;
+
+    // A cemented bed moves rigidly with the container: its pose in the container's frame, noted the
+    // first time the container moves after the bed was cemented
+    System.Collections.Generic.Dictionary<Bed, Pose> cementedInContainer = new System.Collections.Generic.Dictionary<Bed, Pose>();
 
     //===================================================================
     public void SetSeed(int seed)
@@ -47,24 +52,20 @@ public class Shaker
         if (jitterClock + 1e-6f < jumpInterval) { return; }
         jitterClock = 0;
 
-        Vector3 offset = lastOffset;
+        if (targetKnown == false) { NoteCurrentPose(); }
+        Vector3 position = targetPosition;
+        Quaternion rotation = targetRotation;
         if (isShaking == true)
         {
             Vector3 boxScale = container.GetComponent<Transform>().localScale;
-            offset = new Vector3(Uniform() * shakingFraction * boxScale.x, Uniform() * shakingFraction * boxScale.y, Uniform() * shakingFraction * boxScale.z);
-            container.GetComponent<Rigidbody>().MovePosition(restPosition + offset);
-            rock.MoveCementedGrains(offset - lastOffset, Quaternion.identity);
-            lastOffset = offset;
-            rock.WakeUp();
+            position = restPosition + new Vector3(Uniform() * shakingFraction * boxScale.x, Uniform() * shakingFraction * boxScale.y, Uniform() * shakingFraction * boxScale.z);
         }
-
         if (isShakingR == true)
         {
             Quaternion shakeR = Quaternion.Euler(180 * Uniform() * shakingRFraction, 180 * Uniform() * shakingRFraction, 180 * Uniform() * shakingRFraction);
-            container.GetComponent<Rigidbody>().MoveRotation(restRotation * shakeR);
-            rock.MoveCementedGrains(new Vector3(), shakeR);
-            rock.WakeUp();
+            rotation = restRotation * shakeR;
         }
+        Place(position, rotation);
     }
 
     float Uniform()
@@ -107,34 +108,87 @@ public class Shaker
 
     //===================================================================
     // Sideways shake after deposition: the container moves along x as
-    //   x(t) = amplitude * envelope(t) * sin(2 pi f t),   f = SideShakeFrequency,
+    //   x(t) = amplitude * envelope(t) * sin(2 pi f t),   f = Shake Frequency,
     // amplitude = Shaking Fraction x the container's inner width along x (its diameter for a
     // cylinder), the same scale 1.3 used for one jump. The envelope rises from 0 to 1 over the first
     // cycle and falls back to 0 over the last one (over half the duration if that is shorter), so the
     // container starts and stops without a jolt and ends exactly where it started.
-    public static float ShakeOffset(float t, float duration, float amplitude)
+    public static float ShakeOffset(float t, float duration, float amplitude, float frequency)
     {
         if (t <= 0 || t >= duration) { return 0; }
-        float ramp = Mathf.Min(1f / SideShakeFrequency, duration / 2f);
+        float ramp = Mathf.Min(1f / frequency, duration / 2f);
         float envelope = Mathf.Min(1f, Mathf.Min(t / ramp, (duration - t) / ramp));
-        return amplitude * envelope * Mathf.Sin(2f * Mathf.PI * SideShakeFrequency * t);
+        return amplitude * envelope * Mathf.Sin(2f * Mathf.PI * frequency * t);
     }
 
     //===================================================================
     // Put the container at restPosition + offset, upright (restRotation), at the end of this physics step.
-    // Cemented beds move with it, as they do with the 1.3 jitter.
+    // Cemented beds move with it.
     public void MoveTo(Vector3 restPosition, Quaternion restRotation, Vector3 offset)
     {
-        container.GetComponent<Rigidbody>().MovePosition(restPosition + offset);
-        container.GetComponent<Rigidbody>().MoveRotation(restRotation);
-        Vector3 step = offset - lastOffset;
-        if (step != Vector3.zero) { rock.MoveCementedGrains(step, Quaternion.identity); }
-        lastOffset = offset;
+        Place(restPosition + offset, restRotation);
+    }
+
+    //===================================================================
+    // Move the container to a new pose at the end of this physics step (cemented beds follow in
+    // FollowCementedBeds)
+    void Place(Vector3 position, Quaternion rotation)
+    {
+        container.GetComponent<Rigidbody>().MovePosition(position);
+        container.GetComponent<Rigidbody>().MoveRotation(rotation);
+        targetPosition = position;
+        targetRotation = rotation;
+        targetKnown = true;
         rock.WakeUp();   // a sleeping grain would hang in the air while the floor drops away
     }
 
-    public void ResetMotion()
+    void NoteCurrentPose()
     {
-        lastOffset = Vector3.zero;
+        targetPosition = container.GetComponent<Transform>().position;
+        targetRotation = container.GetComponent<Transform>().rotation;
+        targetKnown = true;
+    }
+
+    //===================================================================
+    // Called once per physics step, after the container has been told where to go. A cemented bed
+    // keeps the pose relative to the container that it had in the step it was cemented, so it moves,
+    // tilts and comes back to rest with the container.
+    public void FollowCementedBeds()
+    {
+        Transform containerNow = container.GetComponent<Transform>();
+        foreach (Bed bed in rock.beds)
+        {
+            if (bed.cemented == false) { cementedInContainer.Remove(bed); continue; }
+            if (cementedInContainer.ContainsKey(bed) == false)
+            {
+                // Cemented in this step: its grains lie where the container is now (before this step's move)
+                Transform bedNow = bed.bedObject.GetComponent<Transform>();
+                Quaternion inverse = Quaternion.Inverse(containerNow.rotation);
+                cementedInContainer[bed] = new Pose(inverse * (bedNow.position - containerNow.position), inverse * bedNow.rotation);
+            }
+            if (targetKnown == false) { continue; }   // the container has never been moved
+            Pose inContainer = cementedInContainer[bed];
+            Rigidbody bedBody = bed.bedObject.GetComponent<Rigidbody>();
+            bedBody.MovePosition(targetPosition + targetRotation * inContainer.position);
+            bedBody.MoveRotation(targetRotation * inContainer.rotation);
+        }
+    }
+
+    //===================================================================
+    // For the log at a save: how far each cemented bed is from its place in the container
+    // (0 when it has followed every move of the container)
+    public void LogCementedBeds()
+    {
+        Transform containerNow = container.GetComponent<Transform>();
+        foreach (Bed bed in rock.beds)
+        {
+            if (bed.cemented == false || cementedInContainer.ContainsKey(bed) == false) { continue; }
+            Pose inContainer = cementedInContainer[bed];
+            Transform bedNow = bed.bedObject.GetComponent<Transform>();
+            float turned = Quaternion.Angle(bedNow.rotation, containerNow.rotation * inContainer.rotation);
+            float moved = (bedNow.position - (containerNow.position + containerNow.rotation * inContainer.position)).magnitude;
+            Debug.Log("Cemented bed " + (bed.bedNumber + 1) + ": " + turned.ToString("0.####", System.Globalization.CultureInfo.InvariantCulture) + " degrees and "
+                      + moved.ToString("0.#####", System.Globalization.CultureInfo.InvariantCulture) + " units from its place in the container");
+        }
     }
 }
