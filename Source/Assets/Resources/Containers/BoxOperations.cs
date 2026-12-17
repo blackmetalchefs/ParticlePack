@@ -21,6 +21,7 @@ public class BoxOperations : ContainerOperations {
     {
         buildContainer();
         applyContainerScale();
+        gameObject.AddComponent<Containment>();   // exact wall, floor and lid (Containment.cs)
     }
     // ==============================================================================================================================================
     // Build the box
