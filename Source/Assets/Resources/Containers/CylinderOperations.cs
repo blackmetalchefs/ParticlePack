@@ -348,6 +348,9 @@ public class CylinderOperations : ContainerOperations {
     }
 
 
+    // The spawn search ignores the wall carried above the rim (Containment.cs), as 1.3 had nothing there
+    static readonly int SpawnSearchMask = ~(1 << Containment.WallAboveLayer);
+
     public override Vector3 getNewLocation(GameObject grainPrefab)
     {
         Vector3 grainLocation;
@@ -374,7 +377,7 @@ public class CylinderOperations : ContainerOperations {
         //Debug.Log((-scale.x + hitColliderSearch) / 2);
         grainLocation = this.GetComponent<Transform>().position + new Vector3(xLocation, yLocation, zLocation);
 
-        Collider[] hitColliders = Physics.OverlapSphere(grainLocation, hitColliderSearch);
+        Collider[] hitColliders = Physics.OverlapSphere(grainLocation, hitColliderSearch, SpawnSearchMask);
         int nTrys = 0;
         while (hitColliders.Length != 0 & nTrys <= 1000)
         {
@@ -387,7 +390,7 @@ public class CylinderOperations : ContainerOperations {
 
             grainLocation = this.GetComponent<Transform>().position + new Vector3(xLocation, yLocation, zLocation);
             //grainLocation = Container.GetComponent<Transform>().position + new Vector3(UnityEngine.Random.Range(-scale.x / bufferZone, scale.x / bufferZone), UnityEngine.Random.Range(scale.y + minimumDistanceToContainer, scale.y + maximumDistanceToContainer), UnityEngine.Random.Range(-scale.z / bufferZone, scale.z / bufferZone));
-            hitColliders = Physics.OverlapSphere(grainLocation, hitColliderSearch);
+            hitColliders = Physics.OverlapSphere(grainLocation, hitColliderSearch, SpawnSearchMask);
             nTrys += 1;
             if (nTrys > 500)
             {

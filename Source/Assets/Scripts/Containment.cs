@@ -67,7 +67,7 @@ public class Containment : MonoBehaviour
     // Test and diagnostic options (command line)
     float diagEvery = -1f, nextDiag;
     bool launch; Vector3 launchVelocity; float launchBelow;
-    float closeLidAt = -1f;
+    bool containmentOff;
 
     //===================================================================
     // Called by every grain when it is created (GrainOperations.Awake)
@@ -86,9 +86,10 @@ public class Containment : MonoBehaviour
         ops = GetComponent<ContainerOperations>();
         containerBody = GetComponent<Rigidbody>();
         ReadGeometry();
+        BuildWallAbove();
         prevPos = containerBody.position;
         prevRot = containerBody.rotation;
-        ReadOptions();
+        if (ReadOptions() == false) return;   // a refused test option: the run is stopping
         StartCoroutine(AfterEachStep());
     }
 
@@ -128,6 +129,70 @@ public class Containment : MonoBehaviour
         }
     }
 
+    //===================================================================
+    // The wall carried on above the rim as real colliders, so that the physics engine itself holds
+    // grains against it, in the same solve as their contacts with each other: grains falling in the
+    // spawn column above a narrow container, and grains of a pack that stands higher than the rim.
+    // (Held by the correction alone, a grain resting there was pushed back every few steps and never
+    // came to rest.) Invisible, on the Ignore Raycast layer so that the spawn search does not see it,
+    // with the container's material. A cylinder gets a ring of N thin boxes whose inner faces touch the
+    // circle of radius R (their corners stand at most R (1 / cos(pi / N) - 1) outside it: 1.2e-4 R);
+    // a box container gets its four walls carried up.
+    // Height above the rim: twice the container's height plus 20; the correction covers anything higher.
+    public const int WallAboveLayer = 2;     // built-in "Ignore Raycast"
+    const int RingSides = 200;
+
+    void BuildWallAbove()
+    {
+        Vector3 s = transform.lossyScale;
+        float above = 2f * (rimY - floorY) + 20f;
+        float yMid = rimY + above / 2f;
+        GameObject holder = new GameObject("WallAbove");
+        holder.layer = WallAboveLayer;
+        holder.transform.SetParent(transform, false);
+        PhysicMaterial material = ops.buildPhysicsMaterial(ops.containerDynamicFriction, ops.containerStaticFriction,
+            ops.containerBounciness, ops.containerFrictionCombine, ops.containerBounceCombine);
+
+        if (isCylinder)
+        {
+            float R = Mathf.Min(radiusX, radiusZ);
+            float thick = Mathf.Max(0.1f * R, 0.2f);
+            float width = 2f * R * Mathf.Tan(Mathf.PI / RingSides) * 1.1f;   // 10 % overlap between neighbours
+            for (int k = 0; k < RingSides; k++)
+            {
+                float theta = 2f * Mathf.PI * k / RingSides;
+                Vector3 centre = new Vector3(axis.x + (radiusX + thick / 2f) * Mathf.Cos(theta), yMid,
+                                             axis.y + (radiusZ + thick / 2f) * Mathf.Sin(theta));
+                // Rotating about y by -theta turns the box's x axis to point outward at angle theta
+                AddWallBox(holder.transform, centre, new Vector3(thick, above, width), Quaternion.Euler(0, -theta * Mathf.Rad2Deg, 0), s, material);
+            }
+        }
+        else
+        {
+            float thick = Mathf.Max(0.1f * Mathf.Min(maxX - minX, maxZ - minZ), 0.2f);
+            float spanX = maxX - minX + 2f * thick, spanZ = maxZ - minZ + 2f * thick;
+            float cx = (minX + maxX) / 2f, cz = (minZ + maxZ) / 2f;
+            AddWallBox(holder.transform, new Vector3(minX - thick / 2f, yMid, cz), new Vector3(thick, above, spanZ), Quaternion.identity, s, material);
+            AddWallBox(holder.transform, new Vector3(maxX + thick / 2f, yMid, cz), new Vector3(thick, above, spanZ), Quaternion.identity, s, material);
+            AddWallBox(holder.transform, new Vector3(cx, yMid, minZ - thick / 2f), new Vector3(spanX, above, thick), Quaternion.identity, s, material);
+            AddWallBox(holder.transform, new Vector3(cx, yMid, maxZ + thick / 2f), new Vector3(spanX, above, thick), Quaternion.identity, s, material);
+        }
+    }
+
+    // One box, given in the scaled container frame, as a child of the (scaled) container. The parent's
+    // scale is the same along x and z for a round cylinder, so turning about y adds no shear.
+    static void AddWallBox(Transform holder, Vector3 centre, Vector3 size, Quaternion turn, Vector3 s, PhysicMaterial material)
+    {
+        GameObject box = new GameObject("WallAboveBox");
+        box.layer = WallAboveLayer;
+        box.transform.SetParent(holder, false);
+        box.transform.localPosition = new Vector3(centre.x / s.x, centre.y / s.y, centre.z / s.z);
+        box.transform.localRotation = turn;
+        box.transform.localScale = new Vector3(size.x / s.x, size.y / s.y, size.z / s.z);
+        BoxCollider collider = box.AddComponent<BoxCollider>();
+        collider.material = material;
+    }
+
     // Container-frame coordinate (unscaled) of a box wall's inner face; inward = direction into the box
     static float Face(Transform c, string name, Vector3 inward)
     {
@@ -137,27 +202,35 @@ public class Containment : MonoBehaviour
     }
 
     //===================================================================
-    void ReadOptions()
+    // Test options. They exist for the tests in Tools/tests and for measurements; a lab run never
+    // needs them. Each is refused (exit 2) unless -testOptions is also on the command line, so one
+    // cannot slip into a production run by accident.
+    //   -wallDiag <s>               every s simulated seconds, one WALLDIAG log line: kinetic energy of
+    //                               the pack, grains asleep, and how often this script has corrected a
+    //                               grain at the floor, wall and lid (shows that a resting pack is left alone)
+    //   -launchGrain vx,vy,vz,h     when a grain's centre first drops below height h above the floor, set its
+    //                               velocity to (vx, vy, vz) in the container frame (y up): fires grains at
+    //                               the wall or the floor at a known speed, which a parameter file cannot do
+    //   -containmentOff             do not correct anything (the 1.3 behaviour), so the lost-grain watcher
+    //                               can still be tested on grains that really leave
+    bool ReadOptions()
     {
         string[] args = Environment.GetCommandLineArgs();
-        for (int i = 0; i + 1 < args.Length; i++)
+        bool allowed = Array.IndexOf(args, "-testOptions") >= 0;
+        string refused = null;
+        for (int i = 0; i < args.Length; i++)
         {
-            if (args[i] == "-wallDiag")
+            string a = args[i];
+            if (a != "-wallDiag" && a != "-launchGrain" && a != "-containmentOff") continue;
+            if (allowed == false) { refused = a; break; }
+            Debug.Log("WALL test option " + a + (i + 1 < args.Length && a != "-containmentOff" ? " " + args[i + 1] : ""));
+            if (a == "-containmentOff") { containmentOff = true; continue; }
+            if (i + 1 >= args.Length) { refused = a + " (no value)"; break; }
+            if (a == "-wallDiag")
             {
                 diagEvery = float.Parse(args[i + 1], CultureInfo.InvariantCulture);
-                Debug.Log("WALL option -wallDiag " + args[i + 1]);
             }
-            // Test option: "vx,vy,vz,h": when a grain's centre first drops below height h above the floor,
-            // set its velocity to (vx, vy, vz) in the container frame (y up). Used to fire grains at the
-            // wall or the floor at a known speed.
-            // Test option: close the lid at this simulated time (the run phases close it for tapping or
-            // shaking when Lid During Agitation is set; this lets the lid be tested on its own)
-            if (args[i] == "-closeLidAt")
-            {
-                closeLidAt = float.Parse(args[i + 1], CultureInfo.InvariantCulture);
-                Debug.Log("WALL option -closeLidAt " + args[i + 1]);
-            }
-            if (args[i] == "-launchGrain")
+            if (a == "-launchGrain")
             {
                 string[] v = args[i + 1].Split(',');
                 launchVelocity = new Vector3(float.Parse(v[0], CultureInfo.InvariantCulture),
@@ -165,9 +238,16 @@ public class Containment : MonoBehaviour
                                              float.Parse(v[2], CultureInfo.InvariantCulture));
                 launchBelow = float.Parse(v[3], CultureInfo.InvariantCulture);
                 launch = true;
-                Debug.Log("WALL option -launchGrain " + args[i + 1]);
             }
         }
+        if (refused != null)
+        {
+            // Same line and exit code as a parameter error (BuildWorld.Fail)
+            Debug.Log("PARTICULA ERROR code=2 msg=\"command line " + refused + " is a test option: add -testOptions to use it\"");
+            Application.Quit(2);
+            return false;
+        }
+        return true;
     }
 
     //===================================================================
@@ -188,13 +268,6 @@ public class Containment : MonoBehaviour
         Quaternion rot = containerBody.rotation;
         Quaternion inv = Quaternion.Inverse(rot);
         float dt = Time.fixedDeltaTime;
-
-        if (closeLidAt >= 0f && Time.time >= closeLidAt && ops.Lid != null)
-        {
-            ops.Lid.SetActive(true);
-            closeLidAt = -1f;
-            Debug.Log("WALL lid closed t=" + Num(Time.time));
-        }
 
         // Lid: closed or not, and where its underside is now (read also while open, so that a grain
         // above the lid when it closes stays above it)
@@ -264,6 +337,7 @@ public class Containment : MonoBehaviour
 
             it.belowLid = qc.y < lidY;
             if (!hitFloor && !hitLid && !hitWall) continue;
+            if (containmentOff) continue;   // test option: count nothing, correct nothing
 
             // Put the grain back and give it the contact impulse of each surface it hit
             Vector3 worldPoint = pos + rot * qc;

@@ -111,7 +111,8 @@ public class ContainerOperations : MonoBehaviour {
         int nChildren = gameObject.transform.childCount;
         for (int i = 0; i < nChildren; i++)
         {
-            gameObject.transform.GetChild(i).gameObject.GetComponent<MeshRenderer>().enabled = isVisible;
+            MeshRenderer shown = gameObject.transform.GetChild(i).gameObject.GetComponent<MeshRenderer>();
+            if (shown != null) shown.enabled = isVisible;   // the invisible wall above the rim has none
 
         }
     }

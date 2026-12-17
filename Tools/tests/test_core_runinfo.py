@@ -37,7 +37,7 @@ def test_run_info_fields_cylinder(exe, tmp_path):
     assert info["lost_grains"] == 250 - len(grains)
     assert info["phases"][0]["name"] == "deposit"
     assert 0 <= info["phases"][0]["t_start"] <= info["phases"][0]["t_end"]
-    assert info["settled"] is False
+    assert info["settled"] is True
     assert info["parameters"]["Grain Count Goal"] == "250"
     assert info["parameters"]["Container Type"] == "Cylinder"
     saved = r.events("SAVED")[0]
