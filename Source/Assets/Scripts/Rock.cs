@@ -167,19 +167,6 @@ public class Rock
     //===================================================================
 
     //===================================================================
-    public void MoveCementedGrains(Vector3 shake, Quaternion shakeR)
-    {
-        for (int i = 0; i < nBeds; i++)
-        {
-            if (beds[i].cemented == true)
-            {
-                beds[i].MoveCementedGrains(shake, shakeR);
-            }
-        }
-    }
-    //===================================================================
-
-    //===================================================================
     public void instantiateGrain()
     {
         if (nGrainsSimulated != grainCountGoal)

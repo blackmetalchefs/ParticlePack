@@ -11,7 +11,6 @@ public class BuildWorld : MonoBehaviour {
 
     [Header("Container")]
     public ContainerType containerType = ContainerType.Box;
-    //string ContainerName = "Cylinder";
     public Vector3 ContainerScale = new Vector3(1, 1, 1);
     public bool modifyScaleAutomatically = false;
     public float bufferLength = 0f;
@@ -65,7 +64,6 @@ public class BuildWorld : MonoBehaviour {
     [Header("Deposion Parameters")]
     public bool automaticDepostion = false;
     public float depostionRatePerSec = 10;
-    //public bool autoFixedSolverDeltaTimeAtEnd = false;
 
     [Header("Saving Parameters")]
     public bool saveRockAutomatically = false;
@@ -127,7 +125,9 @@ public class BuildWorld : MonoBehaviour {
     bool lidClosedForAgitation = false;
     bool manualSpawnRequested = false;          // Q or E pressed since the last grain was made
     bool manualSaveRequested = false;           // F5 pressed since the last physics step
+    string saveFolderPath = null;               // full path of the save folder, checked to be inside the project
     string preparedSaveFolder = null;           // set once the save folder has been checked and emptied
+    bool pouredSaved = false;
     bool finalSaved = false;
 
     // UI
@@ -190,7 +190,29 @@ public class BuildWorld : MonoBehaviour {
                 Debug.Log("Exit Automatically = False is treated as True in batch mode");
                 exitAutomatically = true;
             }
+            if (automaticDepostion == false)
+            {
+                throw new ParameterException("Automatic Deposition = False: in batch mode nobody can press Q or E to make grains, so the run would never end");
+            }
         }
+
+        // Values with which the run would never end (in any mode)
+        if (!(depostionRatePerSec > 0)) { throw new ParameterException("Deposition Rate Per Sec = " + depostionRatePerSec.ToString(CultureInfo.InvariantCulture) + ", it must be above 0"); }
+        if (!(TimeScale > 0)) { throw new ParameterException("Time Scale = " + TimeScale.ToString(CultureInfo.InvariantCulture) + ", it must be above 0"); }
+        if (!(FixedDeltaTime > 0)) { throw new ParameterException("Fixed Delta Time = " + FixedDeltaTime.ToString(CultureInfo.InvariantCulture) + ", it must be above 0"); }
+
+        // An elliptical cylinder (Container Scale x != z) is not run: containment is only approximate
+        // for it and an overfilled elliptical pack never settles. Modify Scale Automatically scales all
+        // three axes by one factor, so the file's ratio is the container's ratio.
+        if (containerType == ContainerType.Cylinder
+            && Mathf.Abs(ContainerScale.x - ContainerScale.z) > 1e-6f * Mathf.Max(Mathf.Abs(ContainerScale.x), Mathf.Abs(ContainerScale.z)))
+        {
+            throw new ParameterException("Container Scale = [" + ContainerScale.x.ToString(CultureInfo.InvariantCulture) + " " + ContainerScale.y.ToString(CultureInfo.InvariantCulture) + " "
+                + ContainerScale.z.ToString(CultureInfo.InvariantCulture) + "] makes an elliptical cylinder (x and z differ), which this program does not run: use a round cylinder (equal x and z) or Container Type = Box");
+        }
+
+        // Save folder, PSD folder and PSD files must be inside the project (exit 2 before anything is touched)
+        CheckProjectPaths();
 
         // Random seed: 0 picks one (not from the clock, so runs started together differ),
         // and the log line lets every run be repeated
@@ -204,10 +226,27 @@ public class BuildWorld : MonoBehaviour {
                       + (1.0 / ((double)FixedDeltaTime * TimeScale)).ToString("0.###", CultureInfo.InvariantCulture) + " grains per simulated second will be used");
         }
 
+        // The save folder is made ready now, before any grain is made: created, or emptied when
+        // Override Output Folder = True, or exit 4 at once. So a run that fails later leaves no
+        // Results.dat of an earlier run behind.
+        PrepareSaveFolder();
 
         // Construct rock
         rock = new Rock(beds, grainCountGoal, projectFolderPath, pdfFolderName, useVolumeProportion);
-        
+        CheckGrainSizes();
+        if (rock.grainCountGoal == grainCountGoal)
+        {
+            Debug.Log("Grain Count Goal = " + grainCountGoal + ": " + rock.grainCountGoal + " grains will be made");
+        }
+        else
+        {
+            Debug.Log("Grain Count Goal = " + grainCountGoal + ": " + rock.grainCountGoal + " grains will be made, because each bed's share of the goal and each grain group's share of its bed are rounded to whole grains");
+        }
+        if (rock.grainCountGoal < 1)
+        {
+            throw new ParameterException("Grain Count Goal = " + grainCountGoal + " gives 0 grains once each bed's and grain group's share is rounded to whole grains");
+        }
+
         // Construct container
         string ContainerName = containerType.ToString();
         GameObject ContainerPrefab = Resources.Load("Containers/" + ContainerName) as GameObject;
@@ -291,7 +330,7 @@ public class BuildWorld : MonoBehaviour {
         if (Input.GetKeyUp(KeyCode.M)) { shakeRotationaly = !shakeRotationaly;}
 
         if (Input.GetKeyUp(KeyCode.R)) { automaticDepostion = !automaticDepostion;}
-        if (Input.GetKeyUp(KeyCode.Escape)) {CloseApplication();}
+        if (Input.GetKeyUp(KeyCode.Escape)) { UserQuit("Escape"); return; }
         if (Input.GetKeyUp(KeyCode.G)) {Physics.gravity = new Vector3(0, -1f * Mathf.Abs(Physics.gravity.y + 9.81f), 0);}
         if (Input.GetKeyUp(KeyCode.X)) { rock.CementAndUnCement(false); }
         if (Input.GetKeyUp(KeyCode.Z)) { rock.CementAndUnCement(true);}
@@ -312,7 +351,7 @@ public class BuildWorld : MonoBehaviour {
         if (Input.GetKeyDown(KeyCode.Y)) { FixedDeltaTime += 0.001f; }
         if (Input.GetKeyDown(KeyCode.T)) { FixedDeltaTime -= 0.001f; }
 
-        if (Input.GetKeyDown(KeyCode.F1)) { Application.Quit(); }
+        if (Input.GetKeyDown(KeyCode.F1)) { UserQuit("F1"); return; }
 
         OnValidate();
 
@@ -464,7 +503,11 @@ public class BuildWorld : MonoBehaviour {
         if (RunState.Phase == "settle")
         {
             EndPhase();
-            if (savePouredState == true && saveRockAutomatically == true) { SavePoured(); }
+            if (savePouredState == true)
+            {
+                if (saveRockAutomatically == true) { SavePoured(); }
+                else { Debug.Log("Save Poured State = True is skipped: Save Rock Automatically = False, so nothing is saved automatically (F5 saves the pack as it is then)"); }
+            }
             if (tapCount > 0) { BeginAgitation("tap"); }
             else if (shakeAfterDeposition == true && shakeDuration > 0) { BeginAgitation("shake"); }
             else { BeginSave(); }
@@ -640,7 +683,10 @@ public class BuildWorld : MonoBehaviour {
         return g > 0 ? g : 9.81f;
     }
     //===================================================================
-    // Editor function, does not affect the EXE
+    // Clamps and applies the simulation settings (solver iterations, Time Scale, Fixed Delta Time,
+    // thresholds, camera). Unity calls it in the editor when a value changes in the Inspector; the
+    // program also calls it at the end of StartRun and every frame in UpdateRun, so keys that
+    // change Time Scale or Fixed Delta Time take effect in the built program too.
     void OnValidate()
     {
         // Validate
@@ -682,13 +728,120 @@ public class BuildWorld : MonoBehaviour {
         disappearActive = rock.beds[rock.currentBed].disappearAfterDeposition;
     }
     //===================================================================
+    // Folders (docs/FANG_LAB_SPEC.md, section 1). The save folder and the PSD folder must each
+    // resolve to a folder strictly inside the project folder (not the project folder itself), and
+    // every PSD file to a file inside the PSD folder. The check is made on full paths after "." and
+    // ".." are resolved, and no folder on the way may be a symbolic link or junction (it could lead
+    // outside). The save folder may not be or hold the PSD folder or the parameter file, which
+    // Override Output Folder = True would delete. Anything else is exit 2, before anything is
+    // created or deleted.
+    private void CheckProjectPaths()
+    {
+        string project;
+        try
+        {
+            if (string.IsNullOrEmpty(projectFolderPath) || projectFolderPath.Trim().Length == 0) { throw new ArgumentException("it is empty"); }
+            project = FileOperations.FullPath(projectFolderPath);
+        }
+        catch (Exception e) when (e is ArgumentException || e is NotSupportedException || e is PathTooLongException || e is System.Security.SecurityException)
+        {
+            throw new ParameterException("Project Folder Path = '" + projectFolderPath + "' is not a usable folder path: " + e.Message);
+        }
+
+        saveFolderPath = FolderInside("Save Folder Name", saveFolderName, project);
+        string pdfFolder = FolderInside("PDF Folder Name", pdfFolderName, project);
+
+        if (FileOperations.SamePath(saveFolderPath, pdfFolder) || FileOperations.IsStrictlyInside(pdfFolder, saveFolderPath))
+        {
+            throw new ParameterException("Save Folder Name = '" + saveFolderName + "' is or holds the PSD folder " + pdfFolder + ": emptying the save folder would delete the PSD files");
+        }
+        if (string.IsNullOrEmpty(parameterFilePath) == false && FileOperations.IsStrictlyInside(parameterFilePath, saveFolderPath))
+        {
+            throw new ParameterException("Save Folder Name = '" + saveFolderName + "' holds the parameter file " + FileOperations.FullPath(parameterFilePath) + ": emptying the save folder would delete it");
+        }
+
+        for (int b = 0; b < beds.Length; b++)
+        {
+            for (int g = 0; g < beds[b].grains.Length; g++)
+            {
+                string key = "Bed " + (b + 1) + " Grain " + (g + 1) + " PDF";
+                string name = beds[b].grains[g].PDF;
+                string file;
+                try
+                {
+                    if (string.IsNullOrEmpty(name) || name.Trim().Length == 0) { throw new ArgumentException("it is empty"); }
+                    file = FileOperations.FullPath(Path.Combine(pdfFolder, name + ".txt"));
+                }
+                catch (Exception e) when (e is ArgumentException || e is NotSupportedException || e is PathTooLongException)
+                {
+                    throw new ParameterException(key + " = '" + name + "' is not a usable file name: " + e.Message);
+                }
+                if (FileOperations.IsStrictlyInside(file, pdfFolder) == false)
+                {
+                    throw new ParameterException(key + " = '" + name + "' resolves to " + file + ", which is not a file inside the PSD folder " + pdfFolder);
+                }
+                string link = FileOperations.FirstLinkBetween(file, project);
+                if (link != null)
+                {
+                    throw new ParameterException(key + " = '" + name + "': " + link + " is a symbolic link or junction, which can lead outside the project folder");
+                }
+            }
+        }
+    }
+
+    // The full path of a folder named by a parameter, checked to be strictly inside the project
+    private static string FolderInside(string key, string value, string project)
+    {
+        string full;
+        try
+        {
+            if (string.IsNullOrEmpty(value) || value.Trim().Length == 0) { throw new ArgumentException("it is empty"); }
+            full = FileOperations.FullPath(Path.Combine(project, value));
+        }
+        catch (Exception e) when (e is ArgumentException || e is NotSupportedException || e is PathTooLongException)
+        {
+            throw new ParameterException(key + " = '" + value + "' is not a usable folder name inside the project folder " + project + ": " + e.Message);
+        }
+        if (FileOperations.IsStrictlyInside(full, project) == false)
+        {
+            throw new ParameterException(key + " = '" + value + "' resolves to " + full + ", which is not a folder inside the project folder " + project);
+        }
+        string link = FileOperations.FirstLinkBetween(full, project);
+        if (link != null)
+        {
+            throw new ParameterException(key + " = '" + value + "': " + link + " is a symbolic link or junction, which can lead outside the project folder " + project);
+        }
+        return full;
+    }
+    //===================================================================
+    // A grain size of 0 or less after PDF Multiplier and PDF Offset (exit 2)
+    private void CheckGrainSizes()
+    {
+        for (int b = 0; b < beds.Length; b++)
+        {
+            for (int g = 0; g < beds[b].grains.Length; g++)
+            {
+                Grain grain = beds[b].grains[g];
+                float[,] rows = grain.distribution.pdfData;
+                for (int i = 0; i < rows.GetLength(0); i++)
+                {
+                    if (rows[i, 1] > 0 && !(rows[i, 0] > 0))
+                    {
+                        throw new ParameterException("Bed " + (b + 1) + " Grain " + (g + 1) + " ('" + grain.grainName + "'): PSD '" + grain.PDF + "' with PDF Multiplier = "
+                            + grain.PDFMultiplier.ToString(CultureInfo.InvariantCulture) + " and PDF Offset = " + grain.PDFOffset.ToString(CultureInfo.InvariantCulture)
+                            + " gives a grain size of " + rows[i, 0].ToString(CultureInfo.InvariantCulture) + "; every size must be above 0");
+                    }
+                }
+            }
+        }
+    }
+    //===================================================================
     // The save folder is checked (and emptied when Override Output Folder = True) once per run,
-    // at the first save, so Results_poured.dat survives the final save.
+    // at the start, so Results_poured.dat survives the final save. A folder that cannot be used is exit 4.
     private string PrepareSaveFolder()
     {
         if (preparedSaveFolder != null) { return preparedSaveFolder; }
-        string saveFolder;
-        saveFolder = Path.Combine(projectFolderPath, saveFolderName);
+        string saveFolder = saveFolderPath;
         DirectoryInfo directoryInfo  = new DirectoryInfo(saveFolder);
 
         if (directoryInfo.Exists == false)
@@ -729,6 +882,7 @@ public class BuildWorld : MonoBehaviour {
         if (File.Exists(poured)) { File.Delete(poured); }
         File.Move(results, poured);
         WriteRunInfoAndLog("poured", saveFolder);
+        pouredSaved = true;
     }
     //===================================================================
     // Saves the files the parameters ask for; a folder that cannot be used is an error (exit 4).
@@ -758,15 +912,20 @@ public class BuildWorld : MonoBehaviour {
         Quaternion rotationNow = container.rotation;
         container.SetPositionAndRotation(containerRestPosition, containerRestRotation);
         Physics.SyncTransforms();
-        RunReport.WriteRunInfo(saveFolder, Version, Rock.seed, Container, requestedGrains, savedGrains, configFile);
+        RunReport.WriteRunInfo(saveFolder, Version, Rock.seed, Container, grainCountGoal, requestedGrains, savedGrains, configFile);
         container.SetPositionAndRotation(positionNow, rotationNow);
         Physics.SyncTransforms();
         Debug.Log("PARTICULA SAVED state=" + state + " grains=" + savedGrains + " requested=" + requestedGrains
                   + " lost=" + (requestedGrains - savedGrains) + " folder=" + Quote(saveFolder));
     }
     //===================================================================
-    private void CloseApplication()
+    // Escape or F1 in a window: quit at once (exit 0, as 1.3), saying what was saved
+    private void UserQuit(string key)
     {
+        finished = true;
+        if (finalSaved == true) { Debug.Log("The user quit with " + key + " after the save"); }
+        else if (pouredSaved == true) { Debug.Log("The user quit with " + key + " before the final save: only Results_poured.dat was saved"); }
+        else { Debug.Log("The user quit with " + key + " before a save: nothing was saved"); }
         Application.Quit();
     }
     //===================================================================
@@ -804,17 +963,29 @@ public class BuildWorld : MonoBehaviour {
         return "\"" + value.Replace('\\', '/').Replace('"', '\'').Replace('\r', ' ').Replace('\n', ' ') + "\"";
     }
 
-    // The value after a command-line option, or null when the option is not given
+    // Options of this program and of Unity's player that may follow an option whose value is missing
+    static readonly string[] KnownOptions = { "-params", "-project", "-seed", "-logFile", "-batchmode", "-nographics",
+                                              "-testOptions", "-containmentOff", "-launchGrain", "-wallDiag" };
+
+    // The value after a command-line option, or null when the option is not given. An option
+    // that is last, or followed by another option (a known one, or '-' and a letter), has no value: exit 2.
     private static string GetCommandLineValue(string option)
     {
         string[] args = Environment.GetCommandLineArgs();
-        for (int i = 0; i < args.Length - 1; i++)
+        for (int i = 1; i < args.Length; i++)
         {
-            if (args[i] == option) { return args[i + 1]; }
-        }
-        if (args.Length > 0 && args[args.Length - 1] == option)
-        {
-            throw new ParameterException("command line option " + option + " has no value");
+            if (args[i] != option) { continue; }
+            if (i + 1 >= args.Length)
+            {
+                throw new ParameterException("command line option " + option + " has no value");
+            }
+            string value = args[i + 1];
+            bool isOption = Array.IndexOf(KnownOptions, value) >= 0 || (value.Length > 1 && value[0] == '-' && char.IsLetter(value[1]));
+            if (isOption)
+            {
+                throw new ParameterException("command line option " + option + " has no value: it is followed by the option " + value);
+            }
+            return value;
         }
         return null;
     }
@@ -827,7 +998,7 @@ public class BuildWorld : MonoBehaviour {
     //===================================================================
     private void resetText()
     {
-        uiText.GetComponent<UnityEngine.UI.Text>().text = "Mustafa Al Ibrahim (Mustafa.Geoscientist@Outlook.com)\nAll Rights Reserved, 2019, Version 1.12";
+        uiText.GetComponent<UnityEngine.UI.Text>().text = "Particula " + Version + ", a fork of Particula 1.3 (M. Al Ibrahim), BSD-3-Clause";
     }
     //===================================================================
     public void LoadConfigurationFile()
@@ -840,7 +1011,6 @@ public class BuildWorld : MonoBehaviour {
             parameterFilePath = FileOperations.GetApplicationDirectory() + configFileName;
         }
 
-        //uiText.GetComponent<UnityEngine.UI.Text>().text = parameterFilePath;
         configFile = new ParameterGroup(parameterFilePath);
 
         // Project
@@ -1042,136 +1212,153 @@ public class BuildWorld : MonoBehaviour {
         if (proportion < 0) { throw new ParameterException(what + " = " + proportion.ToString(CultureInfo.InvariantCulture) + ", it must not be negative"); }
     }
     //===================================================================
+    // The editor's Save Configuration button: writes every key LoadConfigurationFile reads, numbers
+    // in the invariant culture (a decimal point, whatever the machine's language), so the strict
+    // reader takes the file back.
     public void SaveConfigurationFile()
     {
-        string folderPath = FileOperations.GetApplicationDirectory();
-        string parameterFilePath = folderPath + configFileName;
-
+        string parameterFilePath = FileOperations.GetApplicationDirectory() + configFileName;
         System.Text.StringBuilder rawData = new System.Text.StringBuilder();
+        const string rule = "-----------------------------------------------";
 
-        Debug.Log(parameterFilePath);
         // Project
-        rawData.AppendLine("Notes" + " = " + projectNotes);
-        rawData.AppendLine("-----------------------------------------------");
+        Line(rawData, "Notes", projectNotes);
+        rawData.AppendLine(rule);
 
         // Container
         rawData.AppendLine("- Container Parameters");
-        rawData.AppendLine("Container Type" + " = " + containerType.ToString());
-        rawData.AppendLine("Container Scale" + " = " + "[" + ContainerScale.x + " " + ContainerScale.y + " " + ContainerScale.z + "]");
-        rawData.AppendLine("Container Dynamic Friction" + " = " + containerDynamicFriction);
-        rawData.AppendLine("Container Static Friction" + " = " + containerStaticFriction);
-        rawData.AppendLine("Container Bounciness" + " = " + containerBounciness);
-        rawData.AppendLine("Modify Scale Automatically" + " = " + modifyScaleAutomatically.ToString());
-        rawData.AppendLine("Buffer Length" + " = " + bufferLength);
-        rawData.AppendLine("Estimated Porosity" + " = " + estimatedPorosity);
-        rawData.AppendLine("Background Color" + " = "  + "[" + 255 * backgroundColor.r + " " + 255 * backgroundColor.g + " " + 255 * backgroundColor.b + " " + 255 * backgroundColor.a + "]");
-        rawData.AppendLine("-----------------------------------------------");
+        Line(rawData, "Container Type", containerType.ToString());
+        Line(rawData, "Container Scale", Vector(ContainerScale));
+        Line(rawData, "Container Dynamic Friction", Number(containerDynamicFriction));
+        Line(rawData, "Container Static Friction", Number(containerStaticFriction));
+        Line(rawData, "Container Bounciness", Number(containerBounciness));
+        Line(rawData, "Modify Scale Automatically", modifyScaleAutomatically.ToString());
+        Line(rawData, "Buffer Length", Number(bufferLength));
+        Line(rawData, "Estimated Porosity", Number(estimatedPorosity));
+        Line(rawData, "Background Color", ColorText(backgroundColor));
+        rawData.AppendLine(rule);
 
         // Simulation Parameters
         rawData.AppendLine("- Simulation Parameters");
-        rawData.AppendLine("Fixed Delta Time" + " = " + FixedDeltaTime);
-        rawData.AppendLine("Solver Iteration Count" + " = " + SolverIterationCount);
-        rawData.AppendLine("Velocity Solver Iteration Count" + " = " + velocitySolverIterationCount);
-        rawData.AppendLine("Sleep Threshold" + " = " + SleepThreshold);
-        rawData.AppendLine("Bounce Threshold" + " = " + BounceThreshold);
-        rawData.AppendLine("Time Scale" + " = " + TimeScale);
-        rawData.AppendLine("Target Frame Rate" + " = " + TargetFrameRate);
-        rawData.AppendLine("Contact Offset" + " = " + contactOffset);
-        rawData.AppendLine("-----------------------------------------------");
+        Line(rawData, "Fixed Delta Time", Number(FixedDeltaTime));
+        Line(rawData, "Solver Iteration Count", Whole(SolverIterationCount));
+        Line(rawData, "Velocity Solver Iteration Count", Whole(velocitySolverIterationCount));
+        Line(rawData, "Sleep Threshold", Number(SleepThreshold));
+        Line(rawData, "Bounce Threshold", Number(BounceThreshold));
+        Line(rawData, "Time Scale", Number(TimeScale));
+        Line(rawData, "Target Frame Rate", Whole(TargetFrameRate));
+        Line(rawData, "Contact Offset", Number(contactOffset));
+        rawData.AppendLine(rule);
 
         // Shaking Parameters
         rawData.AppendLine("- Shaking Parameters");
-        rawData.AppendLine("Shake Transversely" + " = " + shakeTransversely.ToString());
-        rawData.AppendLine("Shake Rotationally" + " = " + shakeRotationaly.ToString());
-        rawData.AppendLine("Stabilize Camera" + " = " + stabilizeCamera.ToString());
-        rawData.AppendLine("Shaking Fraction" + " = " + ShakingFraction);
-        rawData.AppendLine("Shaking Rotation Fraction" + " = " + ShakingRotationFraction);
-        rawData.AppendLine("-----------------------------------------------");
+        Line(rawData, "Shake Transversely", shakeTransversely.ToString());
+        Line(rawData, "Shake Rotationally", shakeRotationaly.ToString());
+        Line(rawData, "Stabilize Camera", stabilizeCamera.ToString());
+        Line(rawData, "Shaking Fraction", Number(ShakingFraction));
+        Line(rawData, "Shaking Rotation Fraction", Number(ShakingRotationFraction));
+        rawData.AppendLine(rule);
 
         // Folder Parameters
         rawData.AppendLine("- Folders Parameters");
-        rawData.AppendLine("Project Folder Path" + " = " + projectFolderPath);
-        rawData.AppendLine("PDF Folder Name" + " = " + pdfFolderName);
-        rawData.AppendLine("Save Folder Name" + " = " + saveFolderName);
-        rawData.AppendLine("Create New Folder Automatically" + " = " + createNewFolderAutomatically.ToString());
-        rawData.AppendLine("Override Output Folder" + " = " + overrideOutputFolder.ToString());
-        rawData.AppendLine("-----------------------------------------------");
+        Line(rawData, "Project Folder Path", projectFolderPath);
+        Line(rawData, "PDF Folder Name", pdfFolderName);
+        Line(rawData, "Save Folder Name", saveFolderName);
+        Line(rawData, "Create New Folder Automatically", createNewFolderAutomatically.ToString());
+        Line(rawData, "Override Output Folder", overrideOutputFolder.ToString());
+        rawData.AppendLine(rule);
 
-        // Folder Parameters
+        // Particle Groups
         rawData.AppendLine("- Particle Groups");
-        rawData.AppendLine("Use Volume Proportion" + " = " + useVolumeProportion);
-        rawData.AppendLine("Grain Count Goal" + " = " + grainCountGoal);
-        rawData.AppendLine("Number of Beds" + " = " + beds.Length);
-        rawData.AppendLine("-----------------------------------------------");
+        Line(rawData, "Use Volume Proportion", useVolumeProportion.ToString());
+        Line(rawData, "Grain Count Goal", Whole(grainCountGoal));
+        Line(rawData, "Number of Beds", Whole(beds.Length));
+        rawData.AppendLine(rule);
 
         // Beds
         for (int bedNumber = 0; bedNumber < beds.Length; bedNumber++)
         {
-            int bedNumberOne = bedNumber + 1;
-            rawData.AppendLine("- Bed " + bedNumberOne);
-            rawData.AppendLine("Bed " + bedNumberOne + " " + "Name" + " = " + beds[bedNumber].bedName);
-            rawData.AppendLine("Bed " + bedNumberOne + " " + "Proportion" + " = " + beds[bedNumber].proportion);
-            rawData.AppendLine("Bed " + bedNumberOne + " " + "Wait After Deposition" + " = " + beds[bedNumber].waitAfterDepostion);
-            rawData.AppendLine("Bed " + bedNumberOne + " " + "Cement After Deposition" + " = " + beds[bedNumber].cementAfterDeposition);
-            rawData.AppendLine("Bed " + bedNumberOne + " " + "Disappear After Deposition" + " = " + beds[bedNumber].disappearAfterDeposition);
-            rawData.AppendLine("Bed " + bedNumberOne + " " + "Number of Grains" + " = " + beds[bedNumber].grains.Length);
+            string bed = "Bed " + (bedNumber + 1) + " ";
+            rawData.AppendLine("- Bed " + (bedNumber + 1));
+            Line(rawData, bed + "Name", beds[bedNumber].bedName);
+            Line(rawData, bed + "Proportion", Number(beds[bedNumber].proportion));
+            Line(rawData, bed + "Wait After Deposition", Whole(beds[bedNumber].waitAfterDepostion));
+            Line(rawData, bed + "Cement After Deposition", beds[bedNumber].cementAfterDeposition.ToString());
+            Line(rawData, bed + "Disappear After Deposition", beds[bedNumber].disappearAfterDeposition.ToString());
+            Line(rawData, bed + "Number of Grains", Whole(beds[bedNumber].grains.Length));
 
             for (int grainGroupNumber = 0; grainGroupNumber < beds[bedNumber].grains.Length; grainGroupNumber++)
             {
-                int grainGroupNumberOne = grainGroupNumber + 1;
+                string g = bed + "Grain " + (grainGroupNumber + 1) + " ";
                 Grain grain = beds[bedNumber].grains[grainGroupNumber];
-                rawData.AppendLine("-- Bed " + bedNumberOne + " Grain " + grainGroupNumberOne);
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "Name" + " = " + grain.grainName);
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "Type" + " = " + grain.Type.ToString());
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "Parameters" + " = " + grain.parameters);
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "PDF" + " = " + grain.PDF);
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "PDF Multiplier" + " = " + grain.PDFMultiplier);
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "PDF Offset" + " = " + grain.PDFOffset);
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "Density" + " = " + grain.density);
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "Exact Vertical Creation" + " = " + grain.exactVerticalCreation);
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "Disappear At Bottom" + " = " + grain.disappearAtBottom);
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "Proportion" + " = " + grain.proportion);
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "Deposition Type" + " = " + grain.depostionType.ToString());
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "Dynamic Friction" + " = " + grain.dynamicFriction);
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "Static Friction" + " = " + grain.staticFriction);
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "Bounciness" + " = " + grain.bounciness);
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "Friction Combine" + " = " + grain.frictionCombine.ToString());
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "Bounce Combine" + " = " + grain.bounceCombine.ToString());
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "Color Type" + " = " + grain.colorType.ToString());
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "Base Color" + " = " + "[" + 255*grain.baseColor.r + " " + 255*grain.baseColor.g + " " + 255*grain.baseColor.b + " " + 255*grain.baseColor.a + "]");
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "Secondary Color" + " = " + "[" + 255 * grain.secondaryColor.r + " " + 255 * grain.secondaryColor.g + " " + 255 * grain.secondaryColor.b + " " + 255 * grain.secondaryColor.a + "]");
-                rawData.AppendLine("Bed " + bedNumberOne + " Grain " + grainGroupNumberOne + " " + "Scale" + " = " + "[" + grain.scale.x + " " + grain.scale.y + " " + grain.scale.z + "]");
-
+                rawData.AppendLine("-- " + g.Trim());
+                Line(rawData, g + "Name", grain.grainName);
+                Line(rawData, g + "Type", grain.Type.ToString());
+                Line(rawData, g + "Parameters", grain.parameters);
+                Line(rawData, g + "PDF", grain.PDF);
+                Line(rawData, g + "PDF Multiplier", Number(grain.PDFMultiplier));
+                Line(rawData, g + "PDF Offset", Number(grain.PDFOffset));
+                Line(rawData, g + "Density", Number(grain.density));
+                Line(rawData, g + "Exact Vertical Creation", grain.exactVerticalCreation.ToString());
+                Line(rawData, g + "Disappear At Bottom", grain.disappearAtBottom.ToString());
+                Line(rawData, g + "Proportion", Number(grain.proportion));
+                Line(rawData, g + "Deposition Type", grain.depostionType.ToString());
+                Line(rawData, g + "Dynamic Friction", Number(grain.dynamicFriction));
+                Line(rawData, g + "Static Friction", Number(grain.staticFriction));
+                Line(rawData, g + "Bounciness", Number(grain.bounciness));
+                Line(rawData, g + "Friction Combine", grain.frictionCombine.ToString());
+                Line(rawData, g + "Bounce Combine", grain.bounceCombine.ToString());
+                Line(rawData, g + "Color Type", grain.colorType.ToString());
+                Line(rawData, g + "Base Color", ColorText(grain.baseColor));
+                Line(rawData, g + "Secondary Color", ColorText(grain.secondaryColor));
+                Line(rawData, g + "Scale", Vector(grain.scale));
             }
-
-            rawData.AppendLine("-----------------------------------------------");
-
+            rawData.AppendLine(rule);
         }
 
         rawData.AppendLine("- Deposition Parameters");
-        rawData.AppendLine("Automatic Deposition" + " = " + automaticDepostion.ToString());
-        rawData.AppendLine("Deposition Rate Per Sec" + " = " + depostionRatePerSec);
-        rawData.AppendLine("-----------------------------------------------");
+        Line(rawData, "Automatic Deposition", automaticDepostion.ToString());
+        Line(rawData, "Deposition Rate Per Sec", Number(depostionRatePerSec));
+        rawData.AppendLine(rule);
 
         rawData.AppendLine("- Saving Parameters");
-        rawData.AppendLine("Save Rock Automatically" + " = " + saveRockAutomatically.ToString());
-        rawData.AppendLine("Save Data File" + " = " + saveDataFile.ToString());
-        rawData.AppendLine("Save Rock File" + " = " + saveRockFile.ToString());
-        rawData.AppendLine("Save Grains File" + " = " + saveGrainsFile.ToString());
+        Line(rawData, "Save Rock Automatically", saveRockAutomatically.ToString());
+        Line(rawData, "Save Data File", saveDataFile.ToString());
+        Line(rawData, "Save Rock File", saveRockFile.ToString());
+        Line(rawData, "Save Grains File", saveGrainsFile.ToString());
+        Line(rawData, "Exit Automatically", exitAutomatically.ToString());
+        rawData.AppendLine(rule);
 
-        rawData.AppendLine("Exit Automatically" + " = " + exitAutomatically.ToString());
-        rawData.AppendLine("-----------------------------------------------");
+        rawData.AppendLine("- Run Parameters");
+        Line(rawData, "Random Seed", Whole(randomSeed));
+        Line(rawData, "Max Run Time", Number(maxRunTime));
+        Line(rawData, "Settle Max Time", Number(settleMaxTime));
+        Line(rawData, "Settle Speed Threshold", Number(settleSpeedThreshold));
+        Line(rawData, "Settle Hold Time", Number(settleHoldTime));
+        Line(rawData, "Save Poured State", savePouredState.ToString());
+        rawData.AppendLine(rule);
+
+        rawData.AppendLine("- Agitation Parameters");
+        Line(rawData, "Tap Count", Whole(tapCount));
+        Line(rawData, "Tap Height", Number(tapHeight));
+        Line(rawData, "Tap Rate", Number(tapRate));
+        Line(rawData, "Shake After Deposition", shakeAfterDeposition.ToString());
+        Line(rawData, "Shake Frequency", Number(shakeFrequency));
+        Line(rawData, "Shake Duration", Number(shakeDuration));
+        Line(rawData, "Lid During Agitation", lidDuringAgitation.ToString());
+        rawData.AppendLine(rule);
 
         System.IO.File.WriteAllText(parameterFilePath, rawData.ToString());
-        Debug.Log("Saving Parameter File Done");
+        Debug.Log("Parameter file saved: " + parameterFilePath);
     }
+
+    static void Line(System.Text.StringBuilder text, string key, string value)
+    {
+        text.Append(key).Append(" = ").AppendLine(value);
+    }
+    static string Number(float value) { return value.ToString("R", CultureInfo.InvariantCulture); }
+    static string Whole(int value) { return value.ToString(CultureInfo.InvariantCulture); }
+    static string Vector(Vector3 v) { return "[" + Number(v.x) + " " + Number(v.y) + " " + Number(v.z) + "]"; }
+    static string ColorText(Color c) { return "[" + Number(255 * c.r) + " " + Number(255 * c.g) + " " + Number(255 * c.b) + " " + Number(255 * c.a) + "]"; }
     //===================================================================
-
-
-
-
-
-
 }
-
-

@@ -158,7 +158,6 @@ public class Bed {
         //Debug.Log("Simulating Bed Number " + bedNumber + " and Grain Type " + grainNumber);
         while (grains[grainNumber].nGrainsSimulated == grains[grainNumber].grainCountGoal)
         {
-            //bedDistribution.removePdfValue(grainNumber);
             grainNumber = (int)bedDistribution.GetValuefromCDF(Random.value);
         }
 
@@ -203,17 +202,6 @@ public class Bed {
             return true;
         }
         else { return false; }
-
-    }
-    //===================================================================
-
-    //===================================================================
-    public void MoveCementedGrains(Vector3 shake, Quaternion shakeR)
-    {
-
-       Vector3 currentPosition = bedObject.GetComponent<Transform>().position;
-        bedObject.GetComponent<Rigidbody>().MovePosition(currentPosition + shake);
-        bedObject.GetComponent<Rigidbody>().MoveRotation(shakeR);
 
     }
     //===================================================================

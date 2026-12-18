@@ -8,13 +8,16 @@ public static class RunReport
 {
     //===================================================================
     public static void WriteRunInfo(string saveFolder, string version, int seed, GameObject container,
-                                    int requestedGrains, int savedGrains, ParameterGroup parameters)
+                                    int grainCountGoal, int requestedGrains, int savedGrains, ParameterGroup parameters)
     {
         StringBuilder json = new StringBuilder();
         json.Append("{\n");
         json.Append("  \"version\": " + Text(version) + ",\n");
         json.Append("  \"seed\": " + seed.ToString(CultureInfo.InvariantCulture) + ",\n");
         json.Append("  \"container\": " + ContainerJson(container) + ",\n");
+        // grain_count_goal is the parameter; requested_grains is what the program set out to make
+        // once each bed's and grain group's share was rounded to whole grains
+        json.Append("  \"grain_count_goal\": " + grainCountGoal.ToString(CultureInfo.InvariantCulture) + ",\n");
         json.Append("  \"requested_grains\": " + requestedGrains.ToString(CultureInfo.InvariantCulture) + ",\n");
         json.Append("  \"saved_grains\": " + savedGrains.ToString(CultureInfo.InvariantCulture) + ",\n");
         json.Append("  \"lost_grains\": " + LostGrains.Count.ToString(CultureInfo.InvariantCulture) + ",\n");
