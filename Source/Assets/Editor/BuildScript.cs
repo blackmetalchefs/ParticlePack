@@ -49,7 +49,7 @@ public static class BuildScript
         if (succeeded == false) EditorApplication.Exit(1);
     }
 
-    // Next to the program: the PSD folder, the licences and the README; in <exe>_Data the default
+    // Next to the program: the PSD folder, the licences, the README, NOTICE.md, Getting Started.txt and Changelog.txt; in <exe>_Data the default
     // Parameters.txt that a start without -params reads (docs/FANG_LAB_SPEC.md, section 1).
     static void CopyReleaseFiles(string outFolder, string exeName)
     {
@@ -62,6 +62,8 @@ public static class BuildScript
         CopyFolder(Path.Combine(repository, "External Libraries Licenses"), Path.Combine(outFolder, "External Libraries Licenses"));
         File.Copy(Path.Combine(repository, "LICENSE"), Path.Combine(outFolder, "LICENSE"), true);
         File.Copy(Path.Combine(repository, "README.md"), Path.Combine(outFolder, "README.md"), true);
+        foreach (string name in new[] { "NOTICE.md", "Getting Started.txt", "Changelog.txt" })
+            File.Copy(Path.Combine(repository, name), Path.Combine(outFolder, name), true);
     }
 
     static void CopyFolder(string from, string to)

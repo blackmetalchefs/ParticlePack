@@ -81,7 +81,7 @@ def test_rounded_grain_count_is_logged_and_in_runinfo(exe, tmp_path):
     assert "rounded" in lines[0]
 
 
-def test_windowed_save_poured_state_skip_is_logged(exe, tmp_path):
+def test_windowed_save_poured_state_skip_is_logged(exe, tmp_path, window):
     """Windowed (opens a small window for about 20 s; needs a desktop session). Without automatic
     saving the run waits for F5 until Max Run Time ends it (exit 5); the skipped poured save is logged."""
     import os

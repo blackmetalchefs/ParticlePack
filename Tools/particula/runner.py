@@ -9,6 +9,11 @@
 
 Before a run starts, the output files of an earlier run in the same save folder (Results.dat,
 Results_poured.dat, RunInfo.json) are deleted, so every file found afterwards is this run's.
+Before anything is written or deleted, the save folder, the PSD folder and every PSD file to be
+written are resolved (real paths, links followed) and must lie strictly inside the work folder;
+a name part the program refuses (ending in a dot or a space, '~' and a digit, a ':' that is not
+a drive letter's on Windows) is refused here too. Otherwise run() raises ValueError and nothing
+on disk has changed.
 
 Two builds are supported (docs/FANG_LAB_SPEC.md):
 - the lab build takes `-params` and `-project`, so nothing is written next to the program;
@@ -94,6 +99,46 @@ def parse_events(log_text: str) -> list[tuple[str, dict]]:
     return out
 
 
+_SHORT_NAME = re.compile(r"~[0-9]")
+
+
+def ambiguous_part(value: str) -> str | None:
+    """The part of a path that Windows would not take at face value, or None (the program's rule,
+    FileOperations.AmbiguousPart): a part other than `.` and `..` that ends in a dot or a space or
+    holds '~' and a digit; on Windows also a ':' that does not follow a drive letter at the start."""
+    for part in re.split(r"[\\/]", value):
+        if part in ("", ".", ".."):
+            continue
+        if part.endswith((".", " ")) or _SHORT_NAME.search(part):
+            return part
+    if os.name == "nt":
+        for k, ch in enumerate(value):
+            if ch == ":" and not (k == 1 and value[0].isascii() and value[0].isalpha()):
+                return value
+    return None
+
+
+def _strictly_inside(child: str, parent: str) -> bool:
+    c, p = os.path.normcase(child), os.path.normcase(parent)
+    prefix = p if p.endswith(os.sep) else p + os.sep
+    return c != p and c.startswith(prefix)
+
+
+def resolve_inside(base: str, value: str, what: str, suffix: str = "") -> str:
+    """The real path of `value` + suffix taken relative to the real folder `base`; ValueError
+    unless it is strictly inside `base` and no part of `value` is ambiguous."""
+    if value is None or not str(value).strip():
+        raise ValueError(f"{what} is empty")
+    bad = ambiguous_part(value)
+    if bad is not None:
+        raise ValueError(f"{what} = {value!r}: {bad!r} ends in a dot or a space, holds '~' and a "
+                         "digit, or holds a ':' that is not a drive letter's; the program refuses it")
+    full = os.path.realpath(os.path.join(base, value + suffix))
+    if not _strictly_inside(full, base):
+        raise ValueError(f"{what} = {value!r} resolves to {full}, which is not inside {base}")
+    return full
+
+
 def write_psd(folder: str, name: str, rows) -> str:
     """Write one PSD file: rows of (diameter, proportion)."""
     os.makedirs(folder, exist_ok=True)
@@ -114,13 +159,21 @@ def run(exe: str, params: Params | str, workdir: str, *, psd: dict | None = None
     timeout: wall-clock seconds; at the limit the process is killed and timed_out is True.
     """
     exe = os.path.abspath(exe)
-    workdir = os.path.abspath(workdir)
-    os.makedirs(workdir, exist_ok=True)
     p = params if isinstance(params, Params) else Params.load(params)
-    pdf_folder = os.path.join(workdir, p.get("PDF Folder Name", "PDFs"))
+    # Every path checked before anything is written or deleted (ValueError leaves the disk as it was)
+    workdir = os.path.realpath(os.path.abspath(workdir))
+    bad = ambiguous_part(workdir)
+    if bad is not None:
+        raise ValueError(f"work folder {workdir!r}: {bad!r} is a name part the program refuses")
+    if os.path.dirname(workdir) == workdir:
+        raise ValueError(f"work folder {workdir!r} is a root; the program refuses it")
+    pdf_folder = resolve_inside(workdir, p.get("PDF Folder Name", "PDFs"), "PDF Folder Name")
+    save_folder = resolve_inside(workdir, p.get("Save Folder Name", "Output1"), "Save Folder Name")
+    for name in psd or {}:
+        resolve_inside(pdf_folder, name, f"PSD name {name!r}", ".txt")
+    os.makedirs(workdir, exist_ok=True)
     for name, rows in (psd or {}).items():
         write_psd(pdf_folder, name, rows)
-    save_folder = os.path.join(workdir, p.get("Save Folder Name", "Output1"))
     log_path = os.path.join(workdir, "run.log")
     for stale in [log_path] + [os.path.join(save_folder, f) for f in OUTPUT_FILES]:
         if os.path.exists(stale):

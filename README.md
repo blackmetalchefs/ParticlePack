@@ -53,7 +53,7 @@ Particula.exe -batchmode -nographics -logFile run.log -params MyRun.txt -project
 | `-project <folder>` | Replaces `Project Folder Path`. The PSD folder and the save folder are inside it. |
 | `-seed <n>` | Replaces `Random Seed`. |
 
-An option given without its value is an error (exit code 2).
+An option given without its value, or followed by another option, is an error (exit code 2).
 
 | Exit code | Meaning |
 |---|---|
@@ -82,6 +82,30 @@ Without a window nobody can press a key, so two 1.3 settings change meaning ther
 `Save Rock Automatically = False` is an error (nothing would ever be saved), and
 `Exit Automatically = False` is treated as `True` (with one log line saying so). With a window both
 behave as in 1.3.
+
+Folders are checked before anything is created or deleted (exit code 2 otherwise):
+
+- `Save Folder Name` and `PDF Folder Name` must each be a folder strictly inside the project folder
+  (not the project folder itself, not through a symbolic link or junction), and each PSD name a
+  file inside the PSD folder. A 1.3 parameter file that saves to an absolute path outside the
+  project folder is refused: put the save folder inside the project, or make the project folder
+  (`-project`) one that holds it.
+- The save folder may not be or hold the PSD folder, the parameter file or the program's own
+  folders; with `Override Output Folder = True` they would be emptied.
+- A name part that ends in a dot or a space, or holds `~` and a digit (an 8.3 short name), is
+  refused in these names and in the project path, on every system, because Windows would open a
+  different folder than the one written. On Windows a `:` that is not a drive letter's is refused too.
+- The project folder must exist (it is not created) and may not be a drive root or `/`.
+- The save folder is created or emptied only after every check has passed, including reading every
+  PSD file, so a run that ends with exit code 2 or 3 has changed nothing on disk. A symbolic link or
+  junction inside the save folder is never followed or deleted: the run stops with exit code 4
+  before deleting anything, naming the link, which you remove by hand.
+
+Also exit code 2 at start: `Deposition Rate Per Sec`, `Time Scale` or `Fixed Delta Time` of 0 or
+less; a grain size of 0 or less after `PDF Multiplier` and `PDF Offset`; a Cylinder whose
+`Container Scale` x and z differ; a `Grain Count Goal` that rounds to 0 grains; without a window,
+`Automatic Deposition = False`; and a test option (`-containmentOff`, `-launchGrain`, `-wallDiag`)
+without `-testOptions`.
 
 Note also: 1.3 read `Exact Vertical Creation` and `Disappear At Bottom` the wrong way round
 (each key set the other's behaviour); the fork reads each key as named.
@@ -167,8 +191,8 @@ python -m pytest Tools/tests -q                                      # tool test
 PARTICULA_EXE=/path/to/Particula.x86_64 python -m pytest Tools/tests  # also runs the program (over 20 minutes)
 ```
 
-Tests that run the program are skipped unless `PARTICULA_EXE` names a built program. Two tests open
-a window; they are skipped on Linux without a display and wherever `PARTICULA_NO_WINDOW=1` is set.
+Tests that run the program are skipped unless `PARTICULA_EXE` names a built program. The tests that
+open a window are skipped on Linux without a display and wherever `PARTICULA_NO_WINDOW=1` is set.
 
 ### Building
 

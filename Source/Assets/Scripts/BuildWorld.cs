@@ -127,6 +127,8 @@ public class BuildWorld : MonoBehaviour {
     bool manualSaveRequested = false;           // F5 pressed since the last physics step
     string saveFolderPath = null;               // full path of the save folder, checked to be inside the project
     string preparedSaveFolder = null;           // set once the save folder has been checked and emptied
+    string checkedProjectPath = null;           // full path of the project folder, checked to exist
+    string checkedPdfFolderPath = null;         // full path of the PSD folder, checked to be inside the project
     bool pouredSaved = false;
     bool finalSaved = false;
 
@@ -211,6 +213,10 @@ public class BuildWorld : MonoBehaviour {
                 + ContainerScale.z.ToString(CultureInfo.InvariantCulture) + "] makes an elliptical cylinder (x and z differ), which this program does not run: use a round cylinder (equal x and z) or Container Type = Box");
         }
 
+        // Test options without -testOptions, or with a bad value (Containment.ReadOptions gives the
+        // same refusal later; checked here so the refusal comes before the save folder is touched)
+        CheckTestOptions();
+
         // Save folder, PSD folder and PSD files must be inside the project (exit 2 before anything is touched)
         CheckProjectPaths();
 
@@ -226,13 +232,8 @@ public class BuildWorld : MonoBehaviour {
                       + (1.0 / ((double)FixedDeltaTime * TimeScale)).ToString("0.###", CultureInfo.InvariantCulture) + " grains per simulated second will be used");
         }
 
-        // The save folder is made ready now, before any grain is made: created, or emptied when
-        // Override Output Folder = True, or exit 4 at once. So a run that fails later leaves no
-        // Results.dat of an earlier run behind.
-        PrepareSaveFolder();
-
-        // Construct rock
-        rock = new Rock(beds, grainCountGoal, projectFolderPath, pdfFolderName, useVolumeProportion);
+        // Construct rock: reads and checks every PSD file (exit 3), from the checked paths
+        rock = new Rock(beds, grainCountGoal, checkedProjectPath, checkedPdfFolderPath, useVolumeProportion);
         CheckGrainSizes();
         if (rock.grainCountGoal == grainCountGoal)
         {
@@ -246,6 +247,12 @@ public class BuildWorld : MonoBehaviour {
         {
             throw new ParameterException("Grain Count Goal = " + grainCountGoal + " gives 0 grains once each bed's and grain group's share is rounded to whole grains");
         }
+
+        // Every check is done. Only now is the save folder made ready, before any grain is made:
+        // created, or emptied when Override Output Folder = True, or exit 4 at once. So a run that
+        // ends with exit 2 or 3 has changed nothing on disk, and a run that fails later leaves no
+        // Results.dat of an earlier run behind.
+        PrepareSaveFolder();
 
         // Construct container
         string ContainerName = containerType.ToString();
@@ -732,32 +739,75 @@ public class BuildWorld : MonoBehaviour {
     // resolve to a folder strictly inside the project folder (not the project folder itself), and
     // every PSD file to a file inside the PSD folder. The check is made on full paths after "." and
     // ".." are resolved, and no folder on the way may be a symbolic link or junction (it could lead
-    // outside). The save folder may not be or hold the PSD folder or the parameter file, which
-    // Override Output Folder = True would delete. Anything else is exit 2, before anything is
-    // created or deleted.
+    // outside). The save folder may not be or hold the PSD folder, the parameter file or the
+    // program's own folders, which Override Output Folder = True would delete; these are compared
+    // as full paths and also by what they open on disk (FileOperations.IsOrHolds, DiskIdentity).
+    // A name part that Windows would read differently from its text (trailing dot or space, 8.3
+    // short name, NTFS stream) is refused on every system (FileOperations.AmbiguousPart). The
+    // project folder must exist and may not be a drive root or the file-system root. Anything else
+    // is exit 2, before anything is created or deleted.
     private void CheckProjectPaths()
     {
         string project;
         try
         {
             if (string.IsNullOrEmpty(projectFolderPath) || projectFolderPath.Trim().Length == 0) { throw new ArgumentException("it is empty"); }
+            RefuseAmbiguous("Project Folder Path", projectFolderPath);
             project = FileOperations.FullPath(projectFolderPath);
         }
         catch (Exception e) when (e is ArgumentException || e is NotSupportedException || e is PathTooLongException || e is System.Security.SecurityException)
         {
             throw new ParameterException("Project Folder Path = '" + projectFolderPath + "' is not a usable folder path: " + e.Message);
         }
+        if (Directory.Exists(project) == false)
+        {
+            throw new ParameterException("Project Folder Path = '" + projectFolderPath + "': the project folder " + project + " does not exist (it is not created: make it, or correct the path)");
+        }
+        string root = Path.GetPathRoot(project);
+        string rootId = FileOperations.DiskIdentity(root);
+        if (FileOperations.SamePath(project, root) || (rootId != null && FileOperations.DiskIdentity(project) == rootId))
+        {
+            throw new ParameterException("Project Folder Path = '" + projectFolderPath + "' is the root " + root + " of a drive or of the file system: use a folder of its own as the project folder");
+        }
+        checkedProjectPath = project;
 
+        RefuseAmbiguous("Save Folder Name", saveFolderName);
+        RefuseAmbiguous("PDF Folder Name", pdfFolderName);
         saveFolderPath = FolderInside("Save Folder Name", saveFolderName, project);
         string pdfFolder = FolderInside("PDF Folder Name", pdfFolderName, project);
+        checkedPdfFolderPath = pdfFolder;
 
-        if (FileOperations.SamePath(saveFolderPath, pdfFolder) || FileOperations.IsStrictlyInside(pdfFolder, saveFolderPath))
+        // An existing save folder that cannot be opened to compare it on disk is not used
+        if (FileOperations.IsWindows() && (Directory.Exists(saveFolderPath) || File.Exists(saveFolderPath)) && FileOperations.DiskIdentity(saveFolderPath) == null)
+        {
+            throw new ParameterException("Save Folder Name = '" + saveFolderName + "': the save folder " + saveFolderPath + " exists but cannot be opened to check what it is");
+        }
+        if (FileOperations.IsOrHolds(saveFolderPath, project))
+        {
+            throw new ParameterException("Save Folder Name = '" + saveFolderName + "' is or holds the project folder " + project + " on disk");
+        }
+        if (FileOperations.IsOrHolds(saveFolderPath, pdfFolder))
         {
             throw new ParameterException("Save Folder Name = '" + saveFolderName + "' is or holds the PSD folder " + pdfFolder + ": emptying the save folder would delete the PSD files");
         }
-        if (string.IsNullOrEmpty(parameterFilePath) == false && FileOperations.IsStrictlyInside(parameterFilePath, saveFolderPath))
+        if (string.IsNullOrEmpty(parameterFilePath) == false && FileOperations.IsOrHolds(saveFolderPath, parameterFilePath))
         {
             throw new ParameterException("Save Folder Name = '" + saveFolderName + "' holds the parameter file " + FileOperations.FullPath(parameterFilePath) + ": emptying the save folder would delete it");
+        }
+        // The program's own folders: <name>_Data (Application.dataPath), and the folders the build
+        // ships beside it. Emptying one of them would break the program.
+        // (holding one of the shipped folders means holding the program's folder, checked first)
+        string dataFolder = FileOperations.FullPath(Application.dataPath);
+        string programFolder = Path.GetDirectoryName(dataFolder) ?? dataFolder;
+        string[] shippedFolders = { dataFolder, Path.Combine(programFolder, "MonoBleedingEdge"), Path.Combine(programFolder, "External Libraries Licenses") };
+        bool programHit = FileOperations.IsOrHolds(saveFolderPath, programFolder) || FileOperations.IsOrHolds(saveFolderPath, dataFolder);
+        foreach (string shipped in shippedFolders)
+        {
+            if (programHit == false && FileOperations.IsSame(saveFolderPath, shipped)) { programHit = true; }
+        }
+        if (programHit)
+        {
+            throw new ParameterException("Save Folder Name = '" + saveFolderName + "' is or holds a folder of the program itself (" + programFolder + "): emptying the save folder would delete the program's files");
         }
 
         for (int b = 0; b < beds.Length; b++)
@@ -770,6 +820,7 @@ public class BuildWorld : MonoBehaviour {
                 try
                 {
                     if (string.IsNullOrEmpty(name) || name.Trim().Length == 0) { throw new ArgumentException("it is empty"); }
+                    RefuseAmbiguous(key, name);
                     file = FileOperations.FullPath(Path.Combine(pdfFolder, name + ".txt"));
                 }
                 catch (Exception e) when (e is ArgumentException || e is NotSupportedException || e is PathTooLongException)
@@ -787,6 +838,51 @@ public class BuildWorld : MonoBehaviour {
                 }
             }
         }
+    }
+
+    // Exit 2 for a name part that Windows would not take at face value (FileOperations.AmbiguousPart)
+    private static void RefuseAmbiguous(string key, string value)
+    {
+        string why;
+        string part = FileOperations.AmbiguousPart(value, out why);
+        if (part != null)
+        {
+            throw new ParameterException(key + " = '" + value + "': '" + part + "' " + why + ", so the program could check one folder and use another;"
+                + " such names are refused on every system: rename the folder or file");
+        }
+    }
+
+    // The test options' refusals (Containment.ReadOptions, which runs later, when the container
+    // exists): a test option without -testOptions, or a value that does not parse. Exit 2.
+    private static void CheckTestOptions()
+    {
+        string[] args = Environment.GetCommandLineArgs();
+        bool allowed = Array.IndexOf(args, "-testOptions") >= 0;
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (a != "-wallDiag" && a != "-launchGrain" && a != "-containmentOff") { continue; }
+            if (allowed == false) { throw new ParameterException("command line " + a + " is a test option: add -testOptions to use it"); }
+            string value = i + 1 < args.Length ? args[i + 1] : "";
+            float number;
+            if (a == "-wallDiag" && (TestNumber(value, out number) == false || number <= 0f))
+            {
+                throw new ParameterException("command line -wallDiag '" + value + "': give the interval in simulated seconds, a number above 0");
+            }
+            if (a == "-launchGrain")
+            {
+                string[] v = value.Split(',');
+                bool ok = v.Length == 4;
+                for (int k = 0; ok && k < 4; k++) { ok = TestNumber(v[k], out number); }
+                if (ok == false) { throw new ParameterException("command line -launchGrain '" + value + "': give four numbers vx,vy,vz,h"); }
+            }
+        }
+    }
+
+    static bool TestNumber(string text, out float value)
+    {
+        return float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value)
+               && !float.IsNaN(value) && !float.IsInfinity(value);
     }
 
     // The full path of a folder named by a parameter, checked to be strictly inside the project
@@ -860,6 +956,13 @@ public class BuildWorld : MonoBehaviour {
         {
             if (overrideOutputFolder == true)
             {
+                // A symbolic link or junction inside is never followed or deleted: exit 4 before
+                // anything is deleted
+                string link = FileOperations.FirstLinkedFolderInside(directoryInfo);
+                if (link != null)
+                {
+                    throw new IOException("the save folder " + directoryInfo.FullName + " holds " + link + ", a symbolic link or junction: this program never follows or deletes a link, so nothing was deleted; remove the link by hand and run again");
+                }
                 FileOperations.EmptyDirectory(directoryInfo);
             }
             else {

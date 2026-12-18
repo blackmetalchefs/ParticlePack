@@ -19,8 +19,9 @@ Container geometry comes from, in order:
 
 Notes (`pack.notes`) also report what RunInfo.json says about the run: an overfilled pack (grains
 at rest above the rim: treat its top with care), a run that did not settle before saving, and
-grains lost during the run. A poured pack (Results_poured.dat) is noted as such, because the
-RunInfo.json beside it describes the final save, not the poured one.
+grains lost during the run. A poured pack (Results_poured.dat) is noted as such, with whether the
+RunInfo.json beside it describes the final save (its phases hold a "save" phase) or, after a run
+that stopped before its final save, the poured save itself.
 
 Grains must be spheres (ScaleX = ScaleY = ScaleZ within 1e-6 relative). Pass
 `allow_nonspheres=True` to treat other grains as spheres of equal volume.
@@ -211,13 +212,25 @@ def container_from_run_info(info: dict) -> Container:
 
 def run_info_notes(info: dict | None, poured: bool = False) -> list[str]:
     """Warnings about the run from RunInfo.json: overfilled, not settled, lost grains, and for a
-    poured pack that the file describes the final save. Missing or null fields add nothing."""
+    poured pack which save the file describes. Missing or null fields add nothing."""
     if not info:
         return []
     out = []
     if poured:
-        out.append("this is the poured pack (Results_poured.dat); RunInfo.json describes the final "
-                   "save, so its settled, lost and phases entries are not about this pack")
+        # The program adds a "save" phase only for the final save; RunInfo.json written at the
+        # poured save (left alone when the run stopped before its final save, e.g. exit 5) ends
+        # with the "settle" phase.
+        phases = info.get("phases")
+        names = [ph.get("name") for ph in phases if isinstance(ph, dict)] if isinstance(phases, list) else []
+        if "save" in names:
+            out.append("this is the poured pack (Results_poured.dat); RunInfo.json describes the final "
+                       "save, so its settled, lost and phases entries are not about this pack")
+        elif names and names[-1] == "settle":
+            out.append("this is the poured pack (Results_poured.dat); the run stopped before its final "
+                       "save, and RunInfo.json was written at the poured save, so it describes this pack")
+        else:
+            out.append("this is the poured pack (Results_poured.dat); RunInfo.json has no final save "
+                       "phase, so it may not describe this pack")
     if info.get("overfilled") is True:
         out.append("RunInfo.json: overfilled: grains at rest have their centres above the rim; "
                    "treat the top of the pack with care (use a lower top or the core region)")

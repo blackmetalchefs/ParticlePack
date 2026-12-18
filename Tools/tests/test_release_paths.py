@@ -208,14 +208,20 @@ def test_psd_name_outside_psd_folder_is_refused(exe, tmp_path, name):
 
 # -- 4. The save folder is made ready at the start -------------------------------------------------
 
-def test_failed_rerun_leaves_no_earlier_results(exe, tmp_path):
+def test_failed_rerun_exit_3_keeps_and_exit_5_empties_earlier_results(exe, tmp_path):
+    """Every check (parameters, start-up checks, PSD files) comes before the save folder is touched:
+    a rerun refused with exit 3 leaves the earlier results; a rerun that passes the checks empties the
+    save folder before its first grain, so one stopped by Max Run Time (exit 5) leaves none."""
     outer, project, sentinels = layout(tmp_path)
     code, timed_out, events, text = launch(exe, tmp_path, project, small(), timeout=RUN_TIMEOUT)
     assert not timed_out and code == 0, text[-2000:]
     out = project / "Output1"
     assert (out / "Results.dat").exists()
-    # The rerun fails on its PSD file (exit 3); the earlier run's output must be gone
+    earlier = (out / "Results.dat").read_bytes()
     refused(launch(exe, tmp_path, project, small(**{"Bed 1 Grain 1 PDF": "Missing"})), code=3)
+    assert (out / "Results.dat").read_bytes() == earlier
+    assert (out / "RunInfo.json").exists()
+    refused(launch(exe, tmp_path, project, small(**{"Max Run Time": 0.5})), code=5)
     assert not (out / "Results.dat").exists()
     assert not (out / "RunInfo.json").exists()
 
