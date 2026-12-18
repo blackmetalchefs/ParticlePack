@@ -56,7 +56,6 @@ public static class DataSaver {
         {
             string filePath = saveFolder + "/MeshData" + ".stl";
             StlExporter.MeshToFile(grains, filePath);
-            Debug.Log("Saved");
         }
     }
 

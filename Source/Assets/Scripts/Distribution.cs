@@ -14,7 +14,6 @@ public class Distribution{
     // Variables
     public float[,] pdfData;
     public float[,] cdfData;
-    public bool isInterpolateCDF = false;
     public float maximumValue;
     public float minimumValue;
     //===================================================================
@@ -30,14 +29,11 @@ public class Distribution{
         if (PDFOffset != 0) { pdfData = AddToLength(pdfData, PDFOffset); }
         cdfData = Pdf2Cdf();
         GetMaxMinValue(out minimumValue, out maximumValue);
-        //printPDForCDF(cdfData);
-
     }
     public Distribution(float[,] pdfData)
     {
         this.pdfData = pdfData;
         normalizePDF();
-        //printPDForCDF(pdfData);
         cdfData = Pdf2Cdf();
         GetMaxMinValue(out minimumValue, out maximumValue);
     }
@@ -155,7 +151,7 @@ public class Distribution{
         minValue = float.MaxValue;
 
 
-        for (int i = 1; i <= nDataPoint - 1; i++)
+        for (int i = 0; i < nDataPoint; i++)
         {
             if (pdfData[i, 0] > maxValue & pdfData[i, 1] > 0)
             {
@@ -249,99 +245,30 @@ public class Distribution{
     //===================================================================
 
     //===================================================================
-    // Sample value from CDF
+    // Sample a value from the CDF. Discrete sampling: the first row whose cumulative proportion reaches prop. A row with
+    // proportion 0 is never picked. When rounding leaves the last cumulative value just below prop
+    // (0.99999976 < 1), the last row with a positive proportion is picked instead of returning 0.
     public float GetValuefromCDF(float prop)
     {
-        return GetValuefromCDF(prop, false);
-    }
-    public float GetValuefromCDF(float prop, bool isInterpolateCDF)
-    {
-
-        float value = 0;
         int nDataPoint = cdfData.GetLength(0);
-
-
-        // Discrete CDF Sampling. A row with proportion 0 is never picked. When rounding leaves the
-        // last cumulative value just below prop (0.99999976 < 1), the last row with a positive
-        // proportion is picked instead of returning 0.
-        if (isInterpolateCDF == false)
+        for (int i = 0; i < nDataPoint; i++)
         {
-            bool found = false;
-            for (int i = 0; i <= nDataPoint - 1; i++)
+            if (cdfData[i, 1] - prop >= 0 && pdfData[i, 1] > 0)
             {
-                if (cdfData[i, 1] - prop >= 0 && pdfData[i, 1] > 0)
-                {
-                    value = cdfData[i, 0];
-                    found = true;
-                    break;
-                }
-
+                return cdfData[i, 0];
             }
-            for (int i = nDataPoint - 1; found == false && i >= 0; i--)
-            {
-                if (pdfData[i, 1] > 0)
-                {
-                    value = cdfData[i, 0];
-                    found = true;
-                }
-            }
-
         }
-
-        // Continueous CDF Sampling
-        if (isInterpolateCDF == true)
+        for (int i = nDataPoint - 1; i >= 0; i--)
         {
-            for (int i = 0; i <= nDataPoint - 1; i++)
+            if (pdfData[i, 1] > 0)
             {
-                if (cdfData[i, 1] - prop >= 0)
-                {
-                    value = cdfData[i - 1, 0] + (cdfData[i, 0] - cdfData[i - 1, 0]) * (prop - cdfData[i - 1, 1]) / (cdfData[i, 1] - cdfData[i - 1, 1]);
-                    break;
-                }
-
+                return cdfData[i, 0];
             }
-
         }
-
-        return value;
+        return 0;
     }
     //===================================================================
 
-    //===================================================================
-    // Remove Value and Renormalize
-    public void removePdfValue(int indexToRemove)
-    {
-
-        int nDataPoints = pdfData.GetLength(0);
-        float[,] newPdfData = new float[nDataPoints - 1, 2];
-
-        int newIndex = 0;
-        float totalPDF = 0;
-        for (int i = 0; i < nDataPoints; i++)
-        {
-            if (i != indexToRemove) {
-                newPdfData[newIndex, 0] = pdfData[i, 0];
-                newPdfData[newIndex, 1] = pdfData[i, 1];
-                totalPDF += pdfData[i, 1];
-                newIndex += 1;
-            }
-        }
-
-        for (int i = 0; i < nDataPoints-1; i++)
-        {
-            //newPdfData[i, 0] = newPdfData[i, 0];
-            newPdfData[i, 1] = newPdfData[i, 1]/totalPDF;
-        }
-
-
-        pdfData = newPdfData;
-
-        if (nDataPoints != 0){
-            cdfData = Pdf2Cdf();
-            GetMaxMinValue(out minimumValue, out maximumValue);
-        }
-
-    }
     //===================================================================
 
     // Normalize PDF
@@ -369,19 +296,6 @@ public class Distribution{
         pdfData = newPdfData;
     }
 
-    //===================================================================
-    // Print Table
-    public void printPDForCDF(float[,] table)
-    {
-        int nDataPoints = table.GetLength(0);
-
-        for (int i = 0; i < nDataPoints; i++)
-        {
-            Debug.Log("Line " + i + ": " + table[i, 0] + ", " + table[i, 1]);
-        }
-
-    }
-    //===================================================================
 
 
 }

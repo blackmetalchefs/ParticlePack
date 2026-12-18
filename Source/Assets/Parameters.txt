@@ -1,4 +1,4 @@
-Notes = Hello World: A simple example with mono-sized spherical particles
+Notes = Default file (the Hello World example): mono-sized spheres poured into a box, saved to the Output folder automatically
 -----------------------------------------------
 - Container Parameters
 Container Type = Box
@@ -70,9 +70,13 @@ Bed 1 Grain 1 Secondary Color = [198.7241 255 0 0]
 Bed 1 Grain 1 Scale = [1 1 1]
 -----------------------------------------------
 - Deposition Parameters
+Automatic Deposition = True
+Deposition Rate Per Sec = 10
+Save Rock Automatically = True
+Exit Automatically = False
+-----------------------------------------------
+- Saving Parameters
 Save Data File = True
 Save Rock File = True
 Save Grains File = True
-Save Rock Automatically = False
-Exit Automatically = False
 -----------------------------------------------
