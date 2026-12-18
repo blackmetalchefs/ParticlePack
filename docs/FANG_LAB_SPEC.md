@@ -18,9 +18,16 @@ Particula.exe -batchmode -nographics -logFile <log> [-params <file>] [-project <
 - `-project <folder>`: overrides `Project Folder Path`. The PSD folder and the save folder are
   inside it.
 - `-seed <n>`: overrides `Random Seed`.
-- An option given without its value is exit 2.
-- `-project` works with or without a trailing path separator. Every path inside the project is
-  joined to it, so nothing is ever read or written beside the project folder.
+- An option given without its value, or followed by another option, is exit 2.
+- `-project` works with or without a trailing path separator.
+- Nothing is read or written beside the project folder. `Save Folder Name` and `PDF Folder Name`
+  must each resolve, as full paths after `.` and `..`, to a folder strictly inside the project
+  folder and not through a symbolic link or junction; each PSD name must resolve to a file inside
+  the PSD folder; the save folder may not be or contain the PSD folder or the parameter file.
+  Anything else is exit 2 before anything is created or deleted.
+- The build ships `<exe>_Data/Parameters.txt` (the Hello World example, which saves by itself) and
+  a `PDFs` folder next to the program, so it runs when started without options;
+  `Project Folder Path = ./` is the working directory.
 - The program must behave the same with and without `-batchmode -nographics`.
 
 ## 2. Exit codes
@@ -30,11 +37,16 @@ Particula.exe -batchmode -nographics -logFile <log> [-params <file>] [-project <
 | 0 | Ran to the end and saved every file the parameters asked for |
 | 2 | Parameter file or command-line problem: file missing, duplicate key, unknown key, value that does not parse or is out of range (`Grain Count Goal` below 1, a negative proportion, proportions that sum to 0, `Estimated Porosity` outside [0, 1), a negative `Max Run Time`), a bed or grain section that `Number of Beds` / `Number of Grains` promises but the file lacks |
 | 3 | PSD file problem: file missing, a row that does not parse, a diameter of 0 or less with a positive proportion, a negative proportion, no row with a positive proportion |
-| 4 | Any other error during the run |
+| 4 | Any other error during the run. The save folder is created or emptied at the start, before any grain is made; a folder that cannot be used is exit 4 at once |
 | 5 | `Max Run Time` reached before the save finished (reached after a complete save is exit 0) |
 
 The program never stays open after an error. Before a non-zero exit it logs one line
 `PARTICULA ERROR code=<n> msg="<what and where>"`.
+
+Also exit 2: `Deposition Rate Per Sec`, `Time Scale` or `Fixed Delta Time` of 0 or less; a grain
+size of 0 or less after `PDF Multiplier` and `PDF Offset`; a Cylinder whose `Container Scale` x and
+z differ (an elliptical container: use a round cylinder or a Box); a `Grain Count Goal` that rounds
+to 0 grains; and, without a window, `Automatic Deposition = False`.
 
 Without a window (`-batchmode`) nobody can press a key, so two 1.3 settings change meaning there:
 `Save Rock Automatically = False` is exit 2 (nothing would be saved), and
@@ -55,10 +67,12 @@ PARTICULA ERROR code=<n> msg="<text>"
 PARTICULA DONE code=0
 ```
 
-`x y z` in LOST lines use the Results.dat convention (z is up). A lost grain is removed from the
-pack and is never written to Results.dat. Just before every save, any grain whose centre is
-outside the space grains can occupy (below the floor, outside the inner wall, or resting on top of
-the wall) is counted as lost with its route.
+`x y z` in LOST lines are in the container's rest frame, as Results.dat positions are (z is up):
+the point where the grain's centre left the space grains can occupy, carried back with the
+container to its rest pose. A lost grain is removed from the pack and is never written to
+Results.dat. Just before every save, any grain whose centre is outside the space grains can occupy
+(below the floor, or outside the inner wall or its continuation above the rim, taken along the
+container's own axis) is counted as lost with its route.
 
 ## 4. Parameter file
 
@@ -67,6 +81,7 @@ mark at the start of the file is accepted. Rules that are new:
 
 - A key that appears twice is an error (exit 2) naming both line numbers.
 - A key the program does not know is an error (exit 2).
+- Lines are split on newline only; a carriage return before it is dropped.
 - A setting with named choices (`Container Type`, `Friction Combine`, ...) accepts only one of the
   names; a number or a comma list is exit 2.
 - Every new key below is optional. A file without them runs with the defaults.
@@ -88,9 +103,9 @@ mark at the start of the file is accepted. Rules that are new:
 |---|---|---|---|
 | Tap Count | integer | 0 | Vertical taps after the first settle |
 | Tap Height | number | 1.0 | Lift per tap, in simulation units (about one coarse-grain diameter). The container is lifted, falls freely from this height and stops dead at its rest height |
-| Tap Rate | number | 0.8 | Taps per simulated second. A tap needs the lift, the fall time sqrt(2 x height / g) and a rest, so a rate too fast for the height is exit 2 |
+| Tap Rate | number | 0.8 | Taps per simulated second. A tap needs the lift, the fall time sqrt(2 x height / g) and a rest, so a rate too fast for the height is exit 2 when taps are asked for |
 | Shake After Deposition | boolean | False | Sideways shake after the first settle: a sine along x with amplitude `Shaking Fraction` times the container's inner width |
-| Shake Frequency | number | 5 | Cycles per simulated second of that sine. `Fixed Delta Time` above 1 / (8 x frequency) is exit 2 |
+| Shake Frequency | number | 5 | Cycles per simulated second of that sine. `Fixed Delta Time` above 1 / (8 x frequency) is exit 2 when a shake is asked for |
 | Shake Duration | number | 0 | Simulated seconds of sideways shake |
 | Lid During Agitation | boolean | True | Close the lid while tapping or shaking |
 
@@ -122,6 +137,7 @@ agitation), save. The container is back at its rest position and rotation before
   "version": "1.4-fl",
   "seed": 12345,
   "container": {"type": "Cylinder", "inner_diameter": 2.5, "height": 10.0, "floor_z": 0.0},
+  "grain_count_goal": 6000,
   "requested_grains": 6000,
   "saved_grains": 6000,
   "lost_grains": 0,
@@ -129,14 +145,18 @@ agitation), save. The container is back at its rest position and rotation before
   "overfilled": false,
   "phases": [{"name": "deposit", "t_start": 0.0, "t_end": 61.2}],
   "settled": true,
+  "test_options": [],
   "parameters": {"Grain Count Goal": "6000"}
 }
 ```
 
 For a Box container `container` holds `"type": "Box"`, `"size": [x, y, z]` and `floor_z`.
-A Cylinder also carries `"inner_diameters": [x, y]`; when the two differ (an elliptical container)
-`inner_diameter` is `null`. The file never holds NaN or Infinity: a value that cannot be computed
-is `null`.
+A Cylinder also carries `"inner_diameters": [x, y]`, two equal numbers (an elliptical cylinder is
+refused at start). The file never holds NaN or Infinity: a value that cannot be computed is `null`.
+`grain_count_goal` is the parameter; `requested_grains` is the number of grains after each bed's
+and group's share is rounded to whole grains (a log line says so when they differ).
+`test_options` lists each test option in force with its value (for example
+`["-containmentOff", "-wallDiag 0.5"]`); it is `[]` in a normal run.
 `inner_diameter`, `height` and `floor_z` are in simulation units and describe the space grains
 can occupy. `lost` counts lost grains by the boundary they left through. `overfilled` is true when a
 grain at rest has its centre above the rim: the pack is kept (the wall continues above the rim)
@@ -154,6 +174,11 @@ engine failed to stop. The side wall now receives the `Container ... Friction` a
 settings (in 1.3 only the floor did), and the wall continues above the rim so nothing leaves over
 the top. A non-sphere grain is treated as a sphere that lies inside it.
 
+Below the rim the floor, wall and lid move with the container and pass on its velocity. Above the
+rim the wall's continuation only holds grains in: in a step where the container turns it gives
+them no velocity, so a tilting container cannot throw grains up. A bed hidden by
+`Disappear After Deposition` keeps its place in the container, as a cemented bed does.
+
 Test options, refused with exit 2 unless `-testOptions` is also given: `-containmentOff` (the
 unfixed behaviour, so the lost-grain log can be tested on real exits), `-launchGrain vx,vy,vz,h`
 (fire grains at a surface) and `-wallDiag <seconds>` (log kinetic energy and correction counts).
@@ -170,19 +195,23 @@ New: a UTF-8 byte order mark, blank lines and Windows line endings are accepted.
 proportion exactly 0 is legal whatever its diameter and is dropped on reading (the files shipped
 with 1.3 pad their tables with such rows). Exit 3, with the file name and line number, for a row
 that does not parse, a row with a negative proportion, and a row with a diameter of 0 or less and a
-positive proportion. A line starting with `-` is a comment unless a digit or `.` follows the `-`;
-then it is a row under the same rules.
+positive proportion. Each line is trimmed first. A line starting with `-` is a comment unless a
+digit or `.` follows the `-`; then it is a row under the same rules. With
+`Use Volume Proportion = True` the proportions are converted to number shares using the diameters
+as written in the file; then `PDF Multiplier` multiplies and `PDF Offset` is added.
 
 ## 8. Python tools (`Tools/particula/`)
 
 | Module | Holds |
 |---|---|
 | `params.py` | Read, edit and write parameter files; find duplicate keys |
-| `runner.py` | Run the program with a time limit; parse `PARTICULA` log lines; return exit code, events and output paths |
-| `results.py` | Read Results.dat and RunInfo.json; container geometry (from RunInfo, or inferred for 1.3 output) |
+| `runner.py` | Run the program with a time limit; parse `PARTICULA` log lines; return exit code, events and output paths. Before a run it deletes Results.dat, Results_poured.dat and RunInfo.json from the save folder; `saved` is true only for exit 0 with Results.dat present; `poured_saved` reports Results_poured.dat |
+| `results.py` | Read Results.dat and RunInfo.json; container geometry (from RunInfo, or inferred for 1.3 output). Loading a pack adds notes for `overfilled`, `settled: false`, lost grains, and for a poured pack; a null container field in RunInfo.json is an error naming the field |
 | `density.py` | Packing fraction: whole pack, height slices, core region away from the walls |
 | `psd.py` | Build PSD files from sieve-cut weight fractions and measured diameters; unit conversion |
 
 Tests are in `Tools/tests/` and run with `python -m pytest Tools/tests`. Tests that need a built
 program read its path from the environment variable `PARTICULA_EXE` and are skipped without it.
+Tests that open a window are skipped when `PARTICULA_NO_WINDOW=1`, or on Linux without `DISPLAY` or
+`WAYLAND_DISPLAY`. `Tools/requirements.txt` lists the Python requirements.
 No lab measurement data goes in this repository: tests use made-up data.

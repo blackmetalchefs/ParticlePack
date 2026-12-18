@@ -216,15 +216,9 @@ def test_enum_name_in_any_case_is_accepted(exe, tmp_path):
 
 # -- MINOR 7: elliptical cylinder -----------------------------------------------------------------
 
-def test_elliptical_cylinder_has_no_single_diameter(exe, tmp_path):
-    p = small(100, **{"Container Scale": [8, 20, 4], "Modify Scale Automatically": False})
-    r = run(exe, p, str(tmp_path / "ellipse"), psd=MONO, timeout=240)
-    assert not r.timed_out and r.exit_code == 0, r.log_text()[-2000:]
-    c = json.load(open(r.run_info_path))["container"]
-    assert c["inner_diameter"] is None
-    dx, dy = c["inner_diameters"]
-    assert abs(dx / dy - 2) < 1e-4
-
+def test_round_cylinder_reports_two_equal_diameters(exe, tmp_path):
+    # an elliptical cylinder is refused at start (test_release_checks.py); a round one reports its
+    # diameter twice in inner_diameters
     r = run(exe, small(100), str(tmp_path / "round"), psd=MONO, timeout=240)
     assert not r.timed_out and r.exit_code == 0, r.log_text()[-2000:]
     c = json.load(open(r.run_info_path))["container"]
