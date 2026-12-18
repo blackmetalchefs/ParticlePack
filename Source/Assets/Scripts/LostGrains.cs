@@ -4,23 +4,23 @@ using System.Globalization;
 
 // Lost grains (docs/FANG_LAB_SPEC.md, sections 3 and 5).
 //
-// The space grains can occupy is the container's inside, extended straight up above the rim (grains
-// are spawned above it). A grain leaves that space when its centre crosses the side wall, the floor,
+// The space grains can occupy is the container's inside, extended above the rim along the container's
+// axis (grains are spawned above it): the column the containment pass holds grains in. A grain leaves that space when its centre crosses the side wall, the floor,
 // or the line of the wall above the rim ("top"). Crossing is not yet loss: a grain that pokes into the
 // wall and comes back is kept. The grain is lost once its centre has stayed past the container's outer
 // surface (outside the wall below the rim, or below the underside of the bottom) for ConfirmSteps
 // physics steps over at least ConfirmFrames frames, or when it reaches y < -20. Above the rim a grain is
 // never lost through the side: it is lost when it falls past the outer wall below the rim, or at the
-// save. Then it is logged once, with the point where it first left, taken out of the pack and
-// destroyed, so a lost grain is never in Results.dat.
+// save. Then it is logged once, with the point where it first left (in the container's rest frame,
+// as Results.dat), taken out of the pack and destroyed, so a lost grain is never in Results.dat.
 //
 // One watcher checks every grain once per physics step, in the container's own frame, so a moving or
 // shaken container is handled. Hidden grains (a bed that disappeared, a grain that disappeared at the
 // bottom) are not checked: an inactive Rigidbody reports position (0, 0, 0).
 //
 // Just before a save, FinalPass() loses every grain whose centre is outside the space grains can occupy
-// at that moment (below the floor, outside the inner wall, or on or beyond the rim), so the saved pack
-// holds only grains inside the container or falling into it.
+// at that moment (below the floor, or outside the inner wall or its column above the rim), so the saved
+// pack holds only grains inside the container or falling into it.
 public class LostGrains : MonoBehaviour
 {
     public const float DestroyBelowY = -20f;   // world y below which a grain is gone for good (1.3 rule)
@@ -42,7 +42,7 @@ public class LostGrains : MonoBehaviour
         public State state;
         public Vector3 previousLocal;      // container frame, last step
         // Where and how the grain first left, kept until it comes back or is lost
-        public Vector3 exitWorld;
+        public Vector3 exitLocal;        // container frame, before its scale
         public string exitRoute;
         public string exitPhase;
         // Consecutive steps, and the frames they span, with the centre past the outer surface
@@ -91,7 +91,7 @@ public class LostGrains : MonoBehaviour
         if (t.state != State.Out)
         {
             // Never seen leaving (it was below the floor before its first check): route unknown
-            t.exitWorld = grain.transform.position;
+            t.exitLocal = watcher.FindContainer() ? watcher.ToLocal(grain.transform.position) : grain.transform.position;
             t.exitRoute = "unknown";
             t.exitPhase = RunState.Phase;
         }
@@ -127,7 +127,8 @@ public class LostGrains : MonoBehaviour
         return true;
     }
 
-    // Outside the side wall's inner face (cylinder: ellipse in the local frame)
+    // Outside the side wall's inner face, carried on along the container's axis above the rim (a
+    // Cylinder's Container Scale has x = z, so the circle in this frame is the round wall)
     bool PastInnerSide(Vector3 p)
     {
         if (isCylinder) return p.x * p.x + p.z * p.z > innerRadius * innerRadius;
@@ -173,7 +174,7 @@ public class LostGrains : MonoBehaviour
                     if (outside)
                     {
                         // Created outside the space grains can occupy
-                        t.exitWorld = world; t.exitRoute = "unknown"; t.exitPhase = RunState.Phase;
+                        t.exitLocal = local; t.exitRoute = "unknown"; t.exitPhase = RunState.Phase;
                         t.state = State.Out;
                     }
                     else t.state = State.Inside;
@@ -236,7 +237,7 @@ public class LostGrains : MonoBehaviour
             crossing = to;
             t.exitRoute = "unknown";
         }
-        t.exitWorld = container.TransformPoint(crossing);
+        t.exitLocal = crossing;
         t.exitPhase = RunState.Phase;
     }
 
@@ -251,7 +252,9 @@ public class LostGrains : MonoBehaviour
             default: unknown++; break;
         }
         GameObject g = t.grain.gameObject;
-        Vector3 p = t.exitWorld;
+        // In the container's rest frame, as Results.dat: the point where the centre left, carried back
+        // with the container to its rest pose
+        Vector3 p = ContainerFrame.RestPoint(t.exitLocal, watcher.container != null ? watcher.container.localScale : Vector3.one);
         Debug.Log("PARTICULA LOST name=" + g.name
                   + " d=" + Num(g.transform.localScale.x)
                   + " x=" + Num(p.x) + " y=" + Num(p.z) + " z=" + Num(p.y)
@@ -268,9 +271,16 @@ public class LostGrains : MonoBehaviour
     // lost (below the floor: floor; outside the inner wall below the rim: wall; outside the inner wall
     // above the rim, which includes grains resting on top of the wall: top). Grains inside the container,
     // or above it and inside the line of the wall, stay; so do hidden grains.
+    // Inside means what it means to the containment pass and to Results.dat: in the container's own
+    // frame, with the wall carried on above the rim along the container's axis (tilted with it). The
+    // containment pass runs first, for grains made since the last physics step; it has held every
+    // other grain in that column, so with containment on only a grain the engine holds outside (none
+    // has been seen) is removed here. Results.dat is written in the container's rest frame, the same
+    // column stood upright, so every saved grain is inside the container RunInfo.json describes.
     public static void FinalPass()
     {
         if (watcher == null || watcher.FindContainer() == false) return;
+        Containment.ContainNow();
         Matrix4x4 toLocal = watcher.container.worldToLocalMatrix;
         for (int i = tracked.Count - 1; i >= 0; i--)
         {
@@ -281,8 +291,7 @@ public class LostGrains : MonoBehaviour
             Vector3 local = toLocal.MultiplyPoint3x4(world);
             string route;
             if (local.y < 0f) route = "floor";
-            else if (local.y <= watcher.rimY) { if (watcher.PastInnerSide(local)) route = "wall"; else continue; }
-            else if (watcher.PastRimLine(world)) route = "top";
+            else if (watcher.PastInnerSide(local)) route = local.y <= watcher.rimY ? "wall" : "top";
             else continue;
             if (t.state == State.Inside && t.body.isKinematic == false)
             {
@@ -293,7 +302,7 @@ public class LostGrains : MonoBehaviour
             else if (t.state != State.Out)
             {
                 // Never checked (cemented, or new): where it is now
-                t.exitWorld = world; t.exitRoute = route; t.exitPhase = RunState.Phase;
+                t.exitLocal = local; t.exitRoute = route; t.exitPhase = RunState.Phase;
             }
             Lose(t);
             watcher.Forget(i);
@@ -311,15 +320,10 @@ public class LostGrains : MonoBehaviour
         return new Vector3(offset.x / scale.x, offset.y / scale.y, offset.z / scale.z);
     }
 
-    // Above the rim: outside the line of the wall, taken straight up (world vertical) from the rim. In a
-    // tilted container the tilted column would put grains falling well above the rim outside it.
-    bool PastRimLine(Vector3 world)
+    // A world point in the container's own frame (before its scale)
+    Vector3 ToLocal(Vector3 world)
     {
-        Vector3 offset = world - container.TransformPoint(new Vector3(0f, rimY, 0f));
-        offset.y = 0f;
-        Vector3 local = container.InverseTransformVector(offset);
-        local.y = 0f;
-        return PastInnerSide(local);
+        return container.worldToLocalMatrix.MultiplyPoint3x4(world);
     }
 
     void Forget(int i)

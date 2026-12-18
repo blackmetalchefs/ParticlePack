@@ -29,6 +29,27 @@ public static class ContainerFrame
         }
     }
 
+    // The rest pose as the container was built, noted before its first physics step (Containment.Start),
+    // for points written during the run (LOST lines) in the same frame as Results.dat
+    static bool builtNoted = false;
+    static Vector3 builtPosition = Vector3.zero;
+    static Quaternion builtRotation = Quaternion.identity;
+
+    public static void NoteBuiltPose(Vector3 position, Quaternion rotation)
+    {
+        if (builtNoted) return;
+        builtPosition = position;
+        builtRotation = rotation;
+        builtNoted = true;
+    }
+
+    // A point given in the container's own frame (before its scale), written where it is when the
+    // container stands at rest
+    public static Vector3 RestPoint(Vector3 containerLocal, Vector3 containerScale)
+    {
+        return builtRotation * Vector3.Scale(containerLocal, containerScale) + builtPosition;
+    }
+
     // Where the grain would be if the container were moved back to rest, carrying the grain with it
     public static Vector3 Position(Transform grain)
     {

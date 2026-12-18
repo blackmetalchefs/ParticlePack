@@ -1,7 +1,10 @@
-"""Grains stay inside the container (Containment.cs; validation/lost-grains.md).
+"""Grains stay inside the container (Containment.cs).
 
-In 1.3 a grain that crosses the floor or the side wall within one physics step is not stopped, and a
-shaken floor passes through buried fine grains. These runs lose grains that way in 1.3; with the
+The physics engine finds a contact only when a grain is already within the contact distance of a
+surface at the start of a step. So in 1.3 a grain that crosses the floor or the side wall within one
+physics step is not stopped (a grain of d = 0.05 falls about 0.1 per step at Fixed Delta Time 0.01),
+and a shaken floor passes through buried fine grains: an ordinary 1.3 run lost 6 to 9 % of its
+grains, nearly all fine grains through the cylinder's floor. These runs lose grains that way in 1.3; with the
 analytic containment none may leave through the floor or the wall, and nothing leaves over the top
 (the wall is extended upward without end; a pack higher than the rim is kept and reported as
 "overfilled").
