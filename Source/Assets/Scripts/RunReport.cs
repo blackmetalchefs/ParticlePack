@@ -23,6 +23,8 @@ public static class RunReport
         json.Append("  \"overfilled\": " + (Containment.Overfilled() ? "true" : "false") + ",\n");
         json.Append("  \"phases\": " + RunState.PhasesJson(RunState.SimTime) + ",\n");
         json.Append("  \"settled\": " + (RunState.Settled ? "true" : "false") + ",\n");
+        // Test options in force (Containment.cs; refused without -testOptions): [] in a normal run
+        json.Append("  \"test_options\": " + Containment.TestOptionsJson() + ",\n");
         json.Append("  \"parameters\": {");
         if (parameters != null)
         {
@@ -58,7 +60,9 @@ public static class RunReport
             float diameterX = 2f * (side.TransformPoint(new Vector3(radius, 0, 0)) - axis).magnitude;   // Results.dat x
             float diameterY = 2f * (side.TransformPoint(new Vector3(0, 0, radius)) - axis).magnitude;   // Results.dat y
             float height = side.TransformPoint(new Vector3(0, 1, 0)).y - floorY;
-            // A Container Scale with x != z gives an elliptical cylinder: no single diameter
+            // A Container Scale with x != z would give an elliptical cylinder, with no single diameter.
+            // Such a Cylinder is refused at start (exit 2), so isRound is always true here; the check
+            // stays so that RunInfo.json could never report one diameter for an ellipse.
             bool isRound = Mathf.Abs(diameterX - diameterY) <= 1e-6f * Mathf.Max(diameterX, diameterY);
             return "{\"type\": \"Cylinder\", \"inner_diameter\": " + (isRound ? Number(diameterX) : "null")
                    + ", \"inner_diameters\": [" + Number(diameterX) + ", " + Number(diameterY) + "]"

@@ -20,9 +20,21 @@ public class GrainOperations : MonoBehaviour {
 
     // Every grain is watched for leaving the container (LostGrains.cs). Awake, not Start: the grain
     // types override Start.
+    // The saved mass and volume are computed here too, when the grain is made: Start runs only before
+    // the grain's first update, and a save in the same physics step (Settle Max Time = 0 saves in the
+    // step that makes the last grain) would write that grain with Mass 0 and Volume 0. Scale and
+    // density are set on the prefab before it is copied, so they are known here. The Rigidbody's mass
+    // is still set in Start (UpdateGrainProperties), as before, so the simulation is unchanged; a
+    // Realistic grain reshapes its mesh in Start and computes both again there.
     void Awake () {
         LostGrains.Register(this);
         Containment.Register(this);     // kept inside the container's walls (Containment.cs)
+        MeshFilter meshFilter = GetComponent<MeshFilter>();
+        if (meshFilter != null && meshFilter.sharedMesh != null)
+        {
+            grainVolume = MeshOperations.VolumeOfMesh(meshFilter.sharedMesh, scale);
+            grainMass = grainDensity * grainVolume;
+        }
     }
 
 	// Update is called once per frame

@@ -22,8 +22,8 @@ public class Shaker
     Vector3 targetPosition;
     Quaternion targetRotation;
 
-    // A cemented bed moves rigidly with the container: its pose in the container's frame, noted the
-    // first time the container moves after the bed was cemented
+    // A cemented or hidden bed moves rigidly with the container: its pose in the container's frame,
+    // noted in the step it was cemented or hidden
     System.Collections.Generic.Dictionary<Bed, Pose> cementedInContainer = new System.Collections.Generic.Dictionary<Bed, Pose>();
 
     //===================================================================
@@ -152,22 +152,34 @@ public class Shaker
     //===================================================================
     // Called once per physics step, after the container has been told where to go. A cemented bed
     // keeps the pose relative to the container that it had in the step it was cemented, so it moves,
-    // tilts and comes back to rest with the container.
+    // tilts and comes back to rest with the container. A hidden bed (Disappear After Deposition) does
+    // the same from the step it was hidden: it is not simulated, but it is saved, so it must stay where
+    // it was in the container rather than where it was in the world when the 1.3 jitter had moved the
+    // container (the save writes grains in the container's rest frame).
     public void FollowCementedBeds()
     {
         Transform containerNow = container.GetComponent<Transform>();
         foreach (Bed bed in rock.beds)
         {
-            if (bed.cemented == false) { cementedInContainer.Remove(bed); continue; }
+            bool hidden = bed.bedObject.activeSelf == false;
+            if (bed.cemented == false && hidden == false) { cementedInContainer.Remove(bed); continue; }
             if (cementedInContainer.ContainsKey(bed) == false)
             {
-                // Cemented in this step: its grains lie where the container is now (before this step's move)
+                // Cemented or hidden in this step: its grains lie where the container is now (before this step's move)
                 Transform bedNow = bed.bedObject.GetComponent<Transform>();
                 Quaternion inverse = Quaternion.Inverse(containerNow.rotation);
                 cementedInContainer[bed] = new Pose(inverse * (bedNow.position - containerNow.position), inverse * bedNow.rotation);
             }
             if (targetKnown == false) { continue; }   // the container has never been moved
             Pose inContainer = cementedInContainer[bed];
+            if (hidden)
+            {
+                // Inactive: no physics, so its transform is set directly to where the container will be
+                // after this step
+                bed.bedObject.GetComponent<Transform>().SetPositionAndRotation(targetPosition + targetRotation * inContainer.position,
+                                                                               targetRotation * inContainer.rotation);
+                continue;
+            }
             Rigidbody bedBody = bed.bedObject.GetComponent<Rigidbody>();
             bedBody.MovePosition(targetPosition + targetRotation * inContainer.position);
             bedBody.MoveRotation(targetRotation * inContainer.rotation);

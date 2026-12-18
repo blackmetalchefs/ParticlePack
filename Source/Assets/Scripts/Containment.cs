@@ -7,26 +7,32 @@ using System.Globalization;
 // Analytic containment: no grain can leave the container through its wall or floor.
 //
 // Why: the container's surfaces are triangle meshes (cylinder) or boxes, and the physics engine only
-// finds a contact when the grain is already within the contact distance at the start of a step. A fine
-// grain that crosses a face within one step, or a floor that jumps into buried grains while shaking,
-// gets no force and keeps going (validation/lost-grains.md).
+// finds a contact when the grain is already within the contact distance at the start of a step. In 1.3
+// a fine grain that crossed a face within one step (a grain of d = 0.05 falls about 0.1 per step at
+// Fixed Delta Time 0.01), or one a shaken floor or wall jumped past, got no force and kept going: an
+// ordinary run lost 6 to 9 % of its grains, nearly all fine grains through the cylinder's floor.
 //
 // How: the inside of the container is a simple shape, so after every physics step each grain is tested
 // against the exact surfaces, in the container's own frame (so a moving or tilted container is handled):
 //   - floor: the plane y = floor
-//   - side: the circle of radius R (an ellipse if Container Scale x != z) or the four box faces,
-//     extended straight up without end, so grains falling above the rim cannot be thrown out sideways
+//   - side: the circle of radius R or the four box faces, extended straight up (along the container's
+//     axis) without end, so grains falling above the rim cannot be thrown out sideways. A Cylinder
+//     with Container Scale x != z is refused at start, so the circle is exact.
 //   - lid: the underside of the lid while the lid is closed, for grains that were below it
 // A grain that has gone into a surface by more than a small tolerance is put back so it just
 // touches the surface, and its velocity relative to the surface gets one contact impulse: the normal
 // part is stopped (or reversed by the bounciness, as the engine does above Bounce Threshold) and the
 // sliding part is reduced by Coulomb friction (static, then dynamic), using the container's friction
-// and bounciness combined with the grain's as the engine combines them.
+// and bounciness combined with the grain's as the engine combines them. Below the rim the surfaces
+// are real and their velocity is the container's; above the rim the column is no real wall and gives
+// no velocity: it holds grains in but never pushes them (see Impulse).
 //
 // The engine's own colliders stay: they still carry every ordinary contact (resting, sliding, rolling),
-// solved together with the grain-grain contacts. This correction only acts when the engine has let a
-// grain go deeper than the tolerance (fast grains, a moving container), so a resting pack is never
-// touched by it. The tolerance is 10 % of the grain radius, at most 0.002.
+// solved together with the grain-grain contacts. This correction acts only on a grain the engine has
+// let go deeper than the tolerance (fast grains, a moving container); a grain the engine holds within
+// it is not touched, and the engine holds a resting pack well within it, so a resting pack is left to
+// the engine (-wallDiag counts every correction, which lets a test check this). The tolerance is 10 %
+// of the grain radius, at most 0.002.
 //
 // The grain is treated as a sphere about its centre. For a sphere that is the grain itself. For other
 // shapes (Realistic, Cube, DeformedCube, a stretched sphere) it is a sphere that lies inside the grain:
@@ -61,7 +67,7 @@ public class Containment : MonoBehaviour
     bool isCylinder;
     float floorY, rimY;
     Vector2 axis;                         // cylinder axis (x, z)
-    float radiusX, radiusZ;               // cylinder semi-axes
+    float radius;                         // cylinder inner radius
     float minX, maxX, minZ, maxZ;         // box inner faces
     ContainerOperations ops;
     Rigidbody containerBody;
@@ -92,6 +98,7 @@ public class Containment : MonoBehaviour
         active = this;
         ops = GetComponent<ContainerOperations>();
         containerBody = GetComponent<Rigidbody>();
+        ContainerFrame.NoteBuiltPose(transform.position, transform.rotation);   // for the LOST lines
         if (ReadOptions() == false) return;   // a refused test option: the run is stopping
         ReadGeometry();
         prevPos = containerBody.position;
@@ -120,10 +127,10 @@ public class Containment : MonoBehaviour
             Transform side = c.Find("Side");
             Vector3 a = c.InverseTransformPoint(side.position);
             axis = new Vector2(a.x * s.x, a.z * s.z);
-            // The side mesh's inner face is at InnerDiameter/2 in the side's own frame
+            // The side mesh's inner face is at InnerDiameter/2 in the side's own frame. Container Scale
+            // x and z are equal (a Cylinder with x != z is refused at start), so one radius describes it.
             float r = cylinder.InnerDiameter / 2f;
-            radiusX = (c.InverseTransformPoint(side.TransformPoint(new Vector3(r, 0, 0))) - a).magnitude * s.x;
-            radiusZ = (c.InverseTransformPoint(side.TransformPoint(new Vector3(0, 0, r))) - a).magnitude * s.z;
+            radius = (c.InverseTransformPoint(side.TransformPoint(new Vector3(r, 0, 0))) - a).magnitude * s.x;
             rimY = c.InverseTransformPoint(side.TransformPoint(new Vector3(0, 1, 0))).y * s.y;
         }
         else
@@ -148,8 +155,16 @@ public class Containment : MonoBehaviour
     // circle of radius R (their corners stand at most R (1 / cos(pi / N) - 1) outside it: 1.2e-4 R);
     // a box container gets its four walls carried up.
     // Height above the rim: twice the container's height plus 20; the correction covers anything higher.
+    // Thickness: the engine pushes a grain that overlaps a box out through the nearer face, so a grain
+    // that gets more than half the thickness into a box in one step is pushed out of the far side;
+    // the correction, which holds the column without end, then puts it back. So the thickness decides
+    // how often the correction has to act, never whether a grain stays in. At least 0.2: half of it,
+    // 0.1, is what a grain moving sideways at 10 units/s crosses in a step of 0.01 s, faster than
+    // grains move sideways in the spawn column. In a wide container (radius, or narrower box width,
+    // above 2) 0.1 x that size, since a grain rolling off a wider heap above the rim can be faster.
     public const int WallAboveLayer = 2;     // built-in "Ignore Raycast"
     const int RingSides = 200;
+    GameObject wallAbove;
 
     void BuildWallAbove()
     {
@@ -159,19 +174,20 @@ public class Containment : MonoBehaviour
         GameObject holder = new GameObject("WallAbove");
         holder.layer = WallAboveLayer;
         holder.transform.SetParent(transform, false);
+        wallAbove = holder;   // part of the container's body until the container first turns (Contain)
         PhysicMaterial material = ops.buildPhysicsMaterial(ops.containerDynamicFriction, ops.containerStaticFriction,
             ops.containerBounciness, ops.containerFrictionCombine, ops.containerBounceCombine);
 
         if (isCylinder)
         {
-            float R = Mathf.Min(radiusX, radiusZ);
+            float R = radius;
             float thick = Mathf.Max(0.1f * R, 0.2f);
             float width = 2f * R * Mathf.Tan(Mathf.PI / RingSides) * 1.1f;   // 10 % overlap between neighbours
             for (int k = 0; k < RingSides; k++)
             {
                 float theta = 2f * Mathf.PI * k / RingSides;
-                Vector3 centre = new Vector3(axis.x + (radiusX + thick / 2f) * Mathf.Cos(theta), yMid,
-                                             axis.y + (radiusZ + thick / 2f) * Mathf.Sin(theta));
+                Vector3 centre = new Vector3(axis.x + (R + thick / 2f) * Mathf.Cos(theta), yMid,
+                                             axis.y + (R + thick / 2f) * Mathf.Sin(theta));
                 // Rotating about y by -theta turns the box's x axis to point outward at angle theta
                 AddWallBox(holder.transform, centre, new Vector3(thick, above, width), Quaternion.Euler(0, -theta * Mathf.Rad2Deg, 0), s, material);
             }
@@ -268,6 +284,36 @@ public class Containment : MonoBehaviour
                && !float.IsNaN(value) && !float.IsInfinity(value);
     }
 
+    // RunInfo.json "test_options": each test option in force, with its value, as a JSON list
+    // (["-containmentOff", "-wallDiag 0.5"]); [] in a normal run. Without -testOptions none is in force
+    // (the run stopped with exit 2 and saved nothing).
+    public static string TestOptionsJson()
+    {
+        string[] args = Environment.GetCommandLineArgs();
+        if (Array.IndexOf(args, "-testOptions") < 0) return "[]";
+        List<string> active = new List<string>();
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (a == "-containmentOff") active.Add(a);
+            else if ((a == "-wallDiag" || a == "-launchGrain") && i + 1 < args.Length) active.Add(a + " " + args[i + 1]);
+        }
+        System.Text.StringBuilder json = new System.Text.StringBuilder("[");
+        for (int i = 0; i < active.Count; i++)
+        {
+            if (i > 0) json.Append(", ");
+            json.Append('"');
+            foreach (char ch in active[i])
+            {
+                if (ch == '"' || ch == '\\') json.Append('\\').Append(ch);
+                else if (ch < ' ') json.Append("\\u").Append(((int)ch).ToString("x4"));
+                else json.Append(ch);
+            }
+            json.Append('"');
+        }
+        return json.Append(']').ToString();
+    }
+
     // For the container scripts, which build the walls before this component exists
     public static bool ContainmentOffRequested()
     {
@@ -287,12 +333,38 @@ public class Containment : MonoBehaviour
     }
 
     //===================================================================
+    // Called by LostGrains.FinalPass just before a save. The pass after each physics step has already
+    // held every grain that went through a step; this puts in the grains made since the last step
+    // (the last grain, when Settle Max Time = 0 saves in the step that makes it), which the spawn
+    // search places above the rim along the world vertical, outside the column of a tilted container.
+    // The container has not moved since the last pass, so the walls' velocity is zero here.
+    public static void ContainNow()
+    {
+        if (active != null && active.containmentOff == false && active.containerBody != null) active.Contain();
+    }
+
+    //===================================================================
     void Contain()
     {
         Vector3 pos = containerBody.position;
         Quaternion rot = containerBody.rotation;
         Quaternion inv = Quaternion.Inverse(rot);
         float dt = Time.fixedDeltaTime;
+        bool turned = SameRotation(rot, prevRot) == false;
+
+        // The first time the container turns (Shake Rotationally, or M in a window), the boxes above the
+        // rim become a kinematic body of their own, carried along by the container's transform. The
+        // engine then moves them by setting their pose each step, so they hold grains in but give them
+        // no velocity (see Impulse); as part of the container's body they would sweep grains at the
+        // container's angular speed times their height, up to 3 x height + 20 above the floor. While the
+        // container only moves without turning (taps, the sideways shake, Shake Transversely) every point
+        // of it moves alike, at a real wall's speed, and the boxes stay on the container's body, so those
+        // runs are as they were before this rule, to the last bit.
+        if (turned && wallAbove != null && wallAbove.GetComponent<Rigidbody>() == null)
+        {
+            Rigidbody body = wallAbove.AddComponent<Rigidbody>();
+            body.isKinematic = true;
+        }
 
         // Lid: closed or not, and where its underside is now (read also while open, so that a grain
         // above the lid when it closes stays above it)
@@ -335,18 +407,20 @@ public class Containment : MonoBehaviour
 
             if (isCylinder)
             {
-                float a = Mathf.Max(radiusX - r, 0f), c = Mathf.Max(radiusZ - r, 0f);
+                // Centre must stay inside the circle of radius R - r: the wall moved in by r
+                // (written as s = distance / (R - r), as before the circle was the only case, so that
+                // results stay the same to the last bit)
+                float a = Mathf.Max(radius - r, 0f);
                 float dx = q.x - axis.x, dz = q.z - axis.y;
-                if (a <= 0f || c <= 0f) { qc.x = axis.x; qc.z = axis.y; hitWall = true; wallNormal = new Vector3(dx, 0, dz).normalized; }
+                if (a <= 0f) { qc.x = axis.x; qc.z = axis.y; hitWall = true; wallNormal = new Vector3(dx, 0, dz).normalized; }
                 else
                 {
-                    // Centre must stay inside the ellipse (a, c): the wall moved in by r. Exact for a circle.
-                    float s = Mathf.Sqrt(dx * dx / (a * a) + dz * dz / (c * c));
-                    if (s > 1f && (s - 1f) * Mathf.Min(a, c) > tol)
+                    float s = Mathf.Sqrt(dx * dx / (a * a) + dz * dz / (a * a));
+                    if (s > 1f && (s - 1f) * a > tol)
                     {
                         qc.x = axis.x + dx / s;
                         qc.z = axis.y + dz / s;
-                        wallNormal = new Vector3(dx / (a * a), 0, dz / (c * c)).normalized;
+                        wallNormal = new Vector3(dx / (a * a), 0, dz / (a * a)).normalized;
                         hitWall = true;
                     }
                 }
@@ -385,14 +459,36 @@ public class Containment : MonoBehaviour
 
     //===================================================================
     // One contact impulse against a surface with outward normal n (world), for a grain whose centre is
-    // at qc (container frame). The surface moves with the container: its velocity at the contact point
-    // comes from the container's pose now and one step ago.
+    // at qc (container frame). Below the rim the surface is real and moves with the container: its
+    // velocity comes from the container's pose now and one step ago, taken at the grain's centre (the
+    // offset to the contact point moves with the container too, so it changes nothing). Above the rim
+    // the column is not a real wall: in a step where the container turns it has no velocity, so the
+    // grain is held in, never pushed (in a step where it only moves, see below).
+    //
+    // Why: a container that turns moves a point of its frame at (angular speed) x (distance from the
+    // turning point), so a column turning with it would "move" faster the higher one looks. Shake
+    // Rotationally sets a new random tilt in a single step, a large angular speed (at Shaking Rotation
+    // Fraction 0.05, up to 9 degrees about each axis in 0.01 s), and a grain above the rim given the
+    // column's velocity went up, was given more the next time, and ended up to 1e11 units high
+    // (Cylinder [3 3 3], 400 grains of d = 0.3, seed 12). A real container has nothing above the rim
+    // that could push a grain. So the fastest a grain can be sent is by the real wall, at the rim:
+    // with this rule that run's fastest grain moves at 94 units/s at fraction 0.05 and 199 at 0.1,
+    // where the same run without any containment (-containmentOff) reaches 90 and 201. The engine's
+    // boxes above the rim follow the same rule from the container's first turn on (Contain; in that
+    // one step they still move with the container). Taps, the sideways shake and Shake Transversely do
+    // not turn the container, so the rule does not touch them.
     void Impulse(Item it, Vector3 n, Vector3 qc, Vector3 pos, Quaternion rot, float dt, ref Vector3 v, ref Vector3 w)
     {
         float r = it.radius;
-        Vector3 contactNow = pos + rot * qc;                       // the contact moves with the container;
-        Vector3 contactBefore = prevPos + prevRot * qc;            // centre is used, offset is the same
-        Vector3 u = dt > 0f ? (contactNow - contactBefore) / dt : Vector3.zero;
+        Vector3 u = Vector3.zero;
+        if (dt > 0f && (qc.y <= rimY || SameRotation(rot, prevRot)))
+        {
+            Vector3 contactNow = pos + rot * qc;
+            Vector3 contactBefore = prevPos + prevRot * qc;
+            u = (contactNow - contactBefore) / dt;
+        }
+        // (In a step where the container does not turn, every point of it, the column above the rim
+        // too, moves at the same velocity, a real wall's; the column keeps it, as before this rule.)
 
         Vector3 rel = v - u;
         float vn = Vector3.Dot(rel, n);
@@ -422,6 +518,11 @@ public class Containment : MonoBehaviour
             if (it.isSphere) w -= 2.5f * j / r * Vector3.Cross(n, dir);
         }
         v = u + rel;
+    }
+
+    static bool SameRotation(Quaternion a, Quaternion b)
+    {
+        return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;   // exact: Quaternion == is approximate
     }
 
     // PhysX rule: when the two materials ask for different combine modes, the higher of
@@ -526,8 +627,15 @@ public class Containment : MonoBehaviour
 
     //===================================================================
     // RunInfo.json "overfilled": the pack stands higher than the container, that is some grain at rest
-    // (slower than 0.5 units/s, and not one just spawned and not yet falling) has its centre above the
-    // rim. Grains above the rim are kept, not lost.
+    // has its centre above the rim. Grains above the rim are kept, not lost.
+    // At rest: slower than 0.5 units/s. A settled pack moves far slower (Settle Speed Threshold, 0.02 by
+    // default), while a falling grain passes 0.5 units/s after 0.05 s of free fall (g = 9.81), so only
+    // a grain at rest, or one at the top of a bounce, counts. Not one younger than 0.5 s: grains are made
+    // at rest 2 to 5 units above the rim, and a grain made in the last steps before a save with
+    // Settle Max Time = 0 has not started to fall; 0.5 s is ten times the 0.05 s it needs to pass
+    // 0.5 units/s, so a grain whose first fall a grain below it slowed for a moment is not counted either.
+    const float AtRestSpeed = 0.5f;
+    const float JustMadeAge = 0.5f;
     public static bool Overfilled()
     {
         if (active == null) return false;
@@ -544,8 +652,8 @@ public class Containment : MonoBehaviour
             // Hidden grains and cemented (kinematic) grains are not standing on the pack
             if (it.grain == null || it.grain.gameObject.activeInHierarchy == false || it.body.isKinematic) continue;
             Vector3 q = inv * (it.body.position - pos);
-            bool justSpawned = it.bornAt < 0f || Time.time - it.bornAt < 0.5f;
-            if (q.y > rimY && !justSpawned && it.body.velocity.magnitude < 0.5f) n++;
+            bool justSpawned = it.bornAt < 0f || Time.time - it.bornAt < JustMadeAge;
+            if (q.y > rimY && !justSpawned && it.body.velocity.magnitude < AtRestSpeed) n++;
         }
         return n;
     }
@@ -554,7 +662,7 @@ public class Containment : MonoBehaviour
     // -wallDiag <seconds>: one line every so many simulated seconds with the pack's kinetic energy
     void Diagnostic()
     {
-        double ke = 0, keRot = 0; float vmax = 0; int n = 0, sleeping = 0;
+        double ke = 0, keRot = 0; float vmax = 0, vmaxY = 0; int n = 0, sleeping = 0;
         foreach (Item it in items)
         {
             if (it.grain == null || it.body.isKinematic || it.grain.gameObject.activeInHierarchy == false) continue;
@@ -564,13 +672,14 @@ public class Containment : MonoBehaviour
             Vector3 wl = Quaternion.Inverse(b.rotation * b.inertiaTensorRotation) * b.angularVelocity;
             Vector3 I = b.inertiaTensor;
             keRot += 0.5 * (I.x * wl.x * wl.x + I.y * wl.y * wl.y + I.z * wl.z * wl.z);
+            if (v.magnitude > vmax) { vmaxY = (Quaternion.Inverse(containerBody.rotation) * (b.position - containerBody.position)).y; }
             vmax = Mathf.Max(vmax, v.magnitude);
             if (b.IsSleeping()) sleeping++;
             n++;
         }
         Debug.Log("WALLDIAG t=" + Num(Time.time) + " phase=" + RunState.Phase + " grains=" + n + " sleeping=" + sleeping
                   + " ke=" + ke.ToString("R", CultureInfo.InvariantCulture) + " ke_rot=" + keRot.ToString("R", CultureInfo.InvariantCulture)
-                  + " vmax=" + Num(vmax) + " above_rim=" + CountAboveRim()
+                  + " vmax=" + Num(vmax) + " vmax_y=" + Num(vmaxY) + " above_rim=" + CountAboveRim()
                   + " fix_floor=" + fixFloor + " fix_wall=" + fixWall + " fix_lid=" + fixLid);
     }
 
