@@ -25,6 +25,12 @@ Particula.exe -batchmode -nographics -logFile <log> [-params <file>] [-project <
   folder and not through a symbolic link or junction; each PSD name must resolve to a file inside
   the PSD folder; the save folder may not be or contain the PSD folder or the parameter file.
   Anything else is exit 2 before anything is created or deleted.
+- A name part, other than `.` and `..`, that ends in a dot or a space or holds `~` and a digit is
+  exit 2 on every system, and so on Windows is a `:` that does not follow a drive letter (Windows
+  resolves such names to a different folder than the one written). The save folder may not be or
+  hold the project folder, the PSD folder, the parameter file or the program's own folders,
+  compared as paths and by what they open on disk. The project folder must exist and may not be a
+  drive root or `/`.
 - The build ships `<exe>_Data/Parameters.txt` (the Hello World example, which saves by itself) and
   a `PDFs` folder next to the program, so it runs when started without options;
   `Project Folder Path = ./` is the working directory.
@@ -37,7 +43,7 @@ Particula.exe -batchmode -nographics -logFile <log> [-params <file>] [-project <
 | 0 | Ran to the end and saved every file the parameters asked for |
 | 2 | Parameter file or command-line problem: file missing, duplicate key, unknown key, value that does not parse or is out of range (`Grain Count Goal` below 1, a negative proportion, proportions that sum to 0, `Estimated Porosity` outside [0, 1), a negative `Max Run Time`), a bed or grain section that `Number of Beds` / `Number of Grains` promises but the file lacks |
 | 3 | PSD file problem: file missing, a row that does not parse, a diameter of 0 or less with a positive proportion, a negative proportion, no row with a positive proportion |
-| 4 | Any other error during the run. The save folder is created or emptied at the start, before any grain is made; a folder that cannot be used is exit 4 at once |
+| 4 | Any other error during the run. The save folder is created or emptied only after every check has passed (parameters, start-up checks and every PSD file) and before any grain is made; a folder that cannot be used, or that holds a symbolic link or junction, is exit 4 at once with nothing deleted. A run ending in exit 2 or 3 changes nothing on disk |
 | 5 | `Max Run Time` reached before the save finished (reached after a complete save is exit 0) |
 
 The program never stays open after an error. Before a non-zero exit it logs one line
@@ -205,7 +211,7 @@ as written in the file; then `PDF Multiplier` multiplies and `PDF Offset` is add
 | Module | Holds |
 |---|---|
 | `params.py` | Read, edit and write parameter files; find duplicate keys |
-| `runner.py` | Run the program with a time limit; parse `PARTICULA` log lines; return exit code, events and output paths. Before a run it deletes Results.dat, Results_poured.dat and RunInfo.json from the save folder; `saved` is true only for exit 0 with Results.dat present; `poured_saved` reports Results_poured.dat |
+| `runner.py` | Run the program with a time limit; parse `PARTICULA` log lines; return exit code, events and output paths. Before a run it deletes Results.dat, Results_poured.dat and RunInfo.json from the save folder; `saved` is true only for exit 0 with Results.dat present; `poured_saved` reports Results_poured.dat. Before writing or deleting anything it resolves the save folder, the PSD folder and the PSD files and raises ValueError unless each is strictly inside the work folder |
 | `results.py` | Read Results.dat and RunInfo.json; container geometry (from RunInfo, or inferred for 1.3 output). Loading a pack adds notes for `overfilled`, `settled: false`, lost grains, and for a poured pack; a null container field in RunInfo.json is an error naming the field |
 | `density.py` | Packing fraction: whole pack, height slices, core region away from the walls |
 | `psd.py` | Build PSD files from sieve-cut weight fractions and measured diameters; unit conversion |
