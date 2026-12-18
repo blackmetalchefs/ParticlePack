@@ -5,7 +5,10 @@
 
     p = Params.template().update({"Grain Count Goal": 200})
     r = run(exe, p, workdir, psd={"Mono": [(1.0, 1.0)]}, timeout=180)
-    r.exit_code, r.timed_out, r.results_path, r.events("LOST")
+    r.exit_code, r.timed_out, r.saved, r.results_path, r.events("LOST")
+
+Before a run starts, the output files of an earlier run in the same save folder (Results.dat,
+Results_poured.dat, RunInfo.json) are deleted, so every file found afterwards is this run's.
 
 Two builds are supported (docs/FANG_LAB_SPEC.md):
 - the lab build takes `-params` and `-project`, so nothing is written next to the program;
@@ -22,7 +25,9 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 
-from .params import Params
+from .params import Params, fmt_number
+
+OUTPUT_FILES = ("Results.dat", "Results_poured.dat", "RunInfo.json")
 
 EVENT = re.compile(r"^PARTICULA (\w+)\s*(.*)$")
 
@@ -46,8 +51,18 @@ class RunResult:
         return os.path.join(self.save_folder, "RunInfo.json")
 
     @property
+    def poured_path(self) -> str:
+        return os.path.join(self.save_folder, "Results_poured.dat")
+
+    @property
     def saved(self) -> bool:
-        return os.path.isfile(self.results_path)
+        """True when the run ended with exit code 0 and wrote Results.dat."""
+        return self.exit_code == 0 and os.path.isfile(self.results_path)
+
+    @property
+    def poured_saved(self) -> bool:
+        """True when this run wrote Results_poured.dat (it can, validly, after exit 5)."""
+        return os.path.isfile(self.poured_path)
 
     def events(self, kind: str) -> list[dict]:
         return [fields for k, fields in self.log_events if k == kind]
@@ -85,7 +100,7 @@ def write_psd(folder: str, name: str, rows) -> str:
     path = os.path.join(folder, name + ".txt")
     with open(path, "w", encoding="utf-8", newline="\n") as fh:
         for d, p in rows:
-            fh.write(f"{d!r},{p!r}\n")
+            fh.write(f"{fmt_number(d)},{fmt_number(p)}\n")
     return path
 
 
@@ -107,8 +122,9 @@ def run(exe: str, params: Params | str, workdir: str, *, psd: dict | None = None
         write_psd(pdf_folder, name, rows)
     save_folder = os.path.join(workdir, p.get("Save Folder Name", "Output1"))
     log_path = os.path.join(workdir, "run.log")
-    if os.path.exists(log_path):
-        os.remove(log_path)
+    for stale in [log_path] + [os.path.join(save_folder, f) for f in OUTPUT_FILES]:
+        if os.path.exists(stale):
+            os.remove(stale)
 
     args = [exe, "-batchmode", "-nographics", "-logFile", log_path]
     if legacy:

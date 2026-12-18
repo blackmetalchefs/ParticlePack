@@ -68,10 +68,16 @@ def test_seed_zero_differs_between_runs_started_together(exe, tmp_path):
         args = [exe, "-batchmode", "-nographics", "-logFile", str(w / "run.log"), "-params", p, "-project", str(w) + os.sep]
         procs.append((w, subprocess.Popen(args, cwd=str(w))))
     seeds = []
-    for w, proc in procs:
-        assert proc.wait(timeout=ERROR_TIMEOUT) == 3
-        events = parse_events((w / "run.log").read_text(encoding="utf-8", errors="replace"))
-        seeds.append(dict(events)["START"]["seed"])
+    try:
+        for w, proc in procs:
+            assert proc.wait(timeout=ERROR_TIMEOUT) == 3
+            events = parse_events((w / "run.log").read_text(encoding="utf-8", errors="replace"))
+            seeds.append(dict(events)["START"]["seed"])
+    finally:
+        for _, proc in procs:            # a run still open after a failure or a timeout
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
     assert len(set(seeds)) == len(seeds), seeds
 
 
@@ -246,11 +252,13 @@ def test_negative_max_run_time_is_exit_2(exe, tmp_path):
     assert code == 2 and "Max Run Time" in msg
 
 
-def test_max_run_time_after_a_complete_save_is_exit_0(exe, tmp_path):
-    # Windowed (a window opens briefly): only there can a run save and then keep going
+def test_max_run_time_after_a_complete_save_is_exit_0(exe, window, tmp_path):
+    # Windowed: only there can a run save and then keep going. A 100-grain pack saves about 8 s
+    # after the start on an idle PC; the 90 s cap leaves a wide margin for a PC running other
+    # simulations (the window then stays open until the cap).
     write_psd_bytes(str(tmp_path), b"1.0,1.0\n")
-    p = small(100, **{"Exit Automatically": False, "Max Run Time": 25}).save(str(tmp_path / "Parameters.txt"))
-    code, events, text = call(exe, str(tmp_path), ["-params", p, "-project", str(tmp_path) + os.sep])
+    p = small(100, **{"Exit Automatically": False, "Max Run Time": 90}).save(str(tmp_path / "Parameters.txt"))
+    code, events, text = call(exe, str(tmp_path), ["-params", p, "-project", str(tmp_path) + os.sep], timeout=300)
     assert code == 0, text[-2000:]
     kinds = [k for k, _ in events]
     assert "SAVED" in kinds and kinds[-1] == "DONE"

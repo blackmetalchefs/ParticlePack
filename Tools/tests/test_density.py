@@ -245,11 +245,13 @@ def test_slab_profile_steps_and_stops_below_the_top():
 
 def test_six_thousand_grains_analyse_in_seconds():
     p = random_pack(n=6000, seed=1, radius=1.25)
-    t = time.perf_counter()
+    # CPU time of this process, not wall-clock time, so other programs on the PC do not count.
+    # About 0.15 s on an idle PC.
+    t = time.process_time()
     dn.whole_pack(p)
     dn.slab_profile(p, 0.5)
     dn.core_region(p, 0.3, 0.3, 0.3)
-    assert time.perf_counter() - t < 5.0
+    assert time.process_time() - t < 5.0
 
 
 def test_cli_prints_table_and_json(tmp_path, capsys):

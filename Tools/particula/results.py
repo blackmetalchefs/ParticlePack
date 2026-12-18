@@ -17,6 +17,11 @@ Container geometry comes from, in order:
    program's default container is a Box, so for 1.3 output give the container whenever
    you know it.
 
+Notes (`pack.notes`) also report what RunInfo.json says about the run: an overfilled pack (grains
+at rest above the rim: treat its top with care), a run that did not settle before saving, and
+grains lost during the run. A poured pack (Results_poured.dat) is noted as such, because the
+RunInfo.json beside it describes the final save, not the poured one.
+
 Grains must be spheres (ScaleX = ScaleY = ScaleZ within 1e-6 relative). Pass
 `allow_nonspheres=True` to treat other grains as spheres of equal volume.
 """
@@ -164,18 +169,73 @@ def read_run_info(path: str) -> dict | None:
         return json.load(fh)
 
 
+def _info_number(value, field: str, *, required: bool = True) -> float | None:
+    """A finite number from RunInfo.json, else ValueError naming the field (the program writes
+    null for a value it could not compute)."""
+    if value is None:
+        if not required:
+            return None
+        raise ValueError(f"RunInfo.json: {field} is null (the program could not compute it); "
+                         "pass the container instead (container= and diameter= or size=)")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"RunInfo.json: {field} must be a number, not {value!r}")
+    v = float(value)
+    if not np.isfinite(v):
+        raise ValueError(f"RunInfo.json: {field} is not finite")
+    return v
+
+
 def container_from_run_info(info: dict) -> Container:
-    c = info["container"]
+    c = info.get("container")
+    if not isinstance(c, dict):
+        raise ValueError(f"RunInfo.json: container must be an object, not {c!r}")
     kind = c.get("type", "Cylinder")
+    floor = _info_number(c.get("floor_z", 0.0), "container.floor_z")
     if kind == "Box":
-        size = tuple(float(v) for v in c["size"])
-        return Container("Box", None, float(c.get("floor_z", 0.0)), size[2], size, source="runinfo")
+        raw = c.get("size")
+        if not isinstance(raw, list) or len(raw) != 3:
+            raise ValueError(f"RunInfo.json: container.size must be a list of 3 numbers, not {raw!r}")
+        size = tuple(_info_number(v, f"container.size[{i}]") for i, v in enumerate(raw))
+        return Container("Box", None, floor, size[2], size, source="runinfo")
+    if kind != "Cylinder":
+        raise ValueError(f"RunInfo.json: unknown container.type {kind!r}")
     if c.get("inner_diameter") is None:
         # the program writes null for an elliptical cylinder (x and z scale differ)
-        raise ValueError("RunInfo.json: the cylinder is elliptical (inner_diameters "
-                         f"{c.get('inner_diameters')}); this analysis needs a round cylinder or a box")
-    return Container("Cylinder", float(c["inner_diameter"]) / 2.0, float(c.get("floor_z", 0.0)),
-                     None if c.get("height") is None else float(c["height"]), source="runinfo")
+        raise ValueError("RunInfo.json: container.inner_diameter is null: the cylinder is "
+                         f"elliptical (inner_diameters {c.get('inner_diameters')}) or its size "
+                         "could not be computed; this analysis needs a round cylinder or a box")
+    return Container("Cylinder", _info_number(c["inner_diameter"], "container.inner_diameter") / 2.0,
+                     floor, _info_number(c.get("height"), "container.height", required=False),
+                     source="runinfo")
+
+
+def run_info_notes(info: dict | None, poured: bool = False) -> list[str]:
+    """Warnings about the run from RunInfo.json: overfilled, not settled, lost grains, and for a
+    poured pack that the file describes the final save. Missing or null fields add nothing."""
+    if not info:
+        return []
+    out = []
+    if poured:
+        out.append("this is the poured pack (Results_poured.dat); RunInfo.json describes the final "
+                   "save, so its settled, lost and phases entries are not about this pack")
+    if info.get("overfilled") is True:
+        out.append("RunInfo.json: overfilled: grains at rest have their centres above the rim; "
+                   "treat the top of the pack with care (use a lower top or the core region)")
+    if info.get("settled") is False:
+        out.append("RunInfo.json: settled is false: grains were still moving when the pack was "
+                   "saved (Settle Max Time ran out, or was 0)")
+    lost = info.get("lost_grains")
+    if isinstance(lost, (int, float)) and not isinstance(lost, bool) and lost > 0:
+        req = info.get("requested_grains")
+        of = f" of {req} requested" if isinstance(req, int) and not isinstance(req, bool) else ""
+        by = info.get("lost")
+        route = ""
+        if isinstance(by, dict):
+            parts = [f"{k} {v}" for k, v in by.items() if isinstance(v, int) and v > 0]
+            route = f" ({', '.join(parts)})" if parts else ""
+        out.append(f"RunInfo.json: {int(lost)} grains{of} were lost during the run{route} and "
+                   "are not in the pack")
+    return out
 
 
 def container_from_params(path: str) -> tuple[Container | None, str]:
@@ -286,6 +346,10 @@ def load_pack(path: str, diameter: float | None = None, run_info: str | None = N
         notes.append(f"{n_odd} non-spherical grains treated as spheres of equal volume")
     info_path = run_info or os.path.join(os.path.dirname(os.path.abspath(path)), "RunInfo.json")
     info = read_run_info(info_path)
+    if info is not None and not isinstance(info, dict):
+        raise ValueError(f"{info_path}: not a JSON object")
+    poured = os.path.basename(path).lower() == "results_poured.dat"
+    notes.extend(run_info_notes(info, poured))
     x = df["PositionX"].to_numpy(float)
     y = df["PositionY"].to_numpy(float)
     z = df["PositionZ"].to_numpy(float)

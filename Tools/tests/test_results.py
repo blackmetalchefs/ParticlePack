@@ -258,3 +258,75 @@ def test_elliptical_cylinder_in_run_info_is_refused():
                           "height": 20.0, "floor_z": 0.0}}
     with pytest.raises(ValueError, match="elliptical"):
         container_from_run_info(info)
+
+
+# --- RunInfo.json warnings and nulls (release review A3, A5, A8) ------------------------------
+CYL = {"type": "Cylinder", "inner_diameter": 4.0, "inner_diameters": [4.0, 4.0], "height": 10.0,
+       "floor_z": 0.0}
+
+
+def write_info(folder, **fields):
+    info = {"version": "1.4-fl", "container": dict(CYL), "requested_grains": 10, "saved_grains": 10,
+            "lost_grains": 0, "lost": {"wall": 0, "floor": 0, "top": 0, "unknown": 0},
+            "overfilled": False, "settled": True}
+    info.update(fields)
+    (folder / "RunInfo.json").write_text(json.dumps(info))
+
+
+def test_clean_run_info_adds_no_note(tmp_path):
+    write_results(tmp_path, [(0, 0, 0.5, 1.0)])
+    write_info(tmp_path)
+    assert load_pack(str(tmp_path)).notes == []
+
+
+def test_overfilled_unsettled_and_lost_grains_are_noted(tmp_path):
+    write_results(tmp_path, [(0, 0, 0.5, 1.0)])
+    write_info(tmp_path, overfilled=True, settled=False, requested_grains=13, lost_grains=3,
+               lost={"wall": 0, "floor": 2, "top": 1, "unknown": 0})
+    notes = load_pack(str(tmp_path)).notes
+    assert len(notes) == 3
+    assert any("overfilled" in n and "top of the pack" in n for n in notes)
+    assert any("settled is false" in n for n in notes)
+    assert any("3 grains of 13 requested were lost" in n and "floor 2, top 1" in n for n in notes)
+
+
+def test_density_cli_prints_the_notes_and_puts_them_in_json(tmp_path, capsys):
+    write_results(tmp_path, [(0, 0, 0.5, 1.0), (0, 0, 1.5, 1.0)])
+    write_info(tmp_path, overfilled=True, settled=False, lost_grains=2)
+    assert dn.main([str(tmp_path), "--top", "2"]) == 0
+    out = capsys.readouterr().out
+    assert "note: RunInfo.json: overfilled" in out and "note: RunInfo.json: settled is false" in out
+    assert dn.main([str(tmp_path), "--top", "2", "--json"]) == 0
+    notes = json.loads(capsys.readouterr().out)["notes"]
+    assert sum(n.startswith("RunInfo.json: ") for n in notes) == 3
+
+
+def test_poured_pack_says_its_run_info_describes_the_final_save(tmp_path):
+    write_results(tmp_path, [(0, 0, 0.5, 1.0)])
+    (tmp_path / "Results.dat").rename(tmp_path / "Results_poured.dat")
+    write_info(tmp_path)
+    notes = load_pack(str(tmp_path / "Results_poured.dat")).notes
+    assert len(notes) == 1 and "poured pack" in notes[0] and "final save" in notes[0]
+
+
+@pytest.mark.parametrize("container, field", [
+    ({**CYL, "floor_z": None}, "floor_z"),
+    ({"type": "Box", "size": [3, None, 5], "floor_z": 0.0}, "size[1]"),
+    ({"type": "Box", "size": [3, 4, 5], "floor_z": None}, "floor_z"),
+    ({**CYL, "inner_diameter": None, "inner_diameters": [None, None]}, "inner_diameter"),
+])
+def test_null_in_run_info_is_a_value_error_naming_the_field(tmp_path, container, field):
+    write_results(tmp_path, [(0, 0, 0.5, 1.0)])
+    write_info(tmp_path, container=container)
+    with pytest.raises(ValueError, match=field.replace("[", r"\[").replace("]", r"\]")):
+        load_pack(str(tmp_path))
+
+
+def test_null_in_run_info_is_an_error_line_from_the_density_cli(tmp_path, capsys):
+    write_results(tmp_path, [(0, 0, 0.5, 1.0)])
+    write_info(tmp_path, container={**CYL, "floor_z": None})
+    with pytest.raises(SystemExit) as exc:
+        dn.main([str(tmp_path)])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "floor_z is null" in err and "Traceback" not in err

@@ -1,0 +1,12 @@
+# Python tools in Tools/particula and their tests (Python 3.9 or newer).
+# Install with: python -m pip install -r Tools/requirements.txt
+#
+# The lower bounds are the oldest versions the test suite has been run with, not proven minimums.
+# The tests have passed with numpy 1.26.4 and 2.1.3, pandas 2.2.3 and pytest 8.3.4 on Python 3.12.
+
+# run time
+numpy>=1.26
+pandas>=2.2
+
+# tests only
+pytest>=8.3

@@ -1,52 +1,251 @@
-
-Particula - Particle Pack Generator
+Particula - Particle Pack Generator (fork, version 1.4-fl)
 =====
 
 <div align="center">
-    <img width=800 src="https://github.com/MosGeo/ParticlePack/blob/master/ReadmeFiles/TopImage.png" alt="TopImage" title="Image of particle pack"</img>
+    <img width=800 src="ReadmeFiles/TopImage.png" alt="TopImage" title="Image of particle pack">
 </div>
+
+## What this fork changes
+
+This repository is a fork of [MosGeo/ParticlePack](https://github.com/MosGeo/ParticlePack)
+version 1.3, by Mustafa Al Ibrahim and co-authors, released under the BSD 3-Clause licence (see
+`LICENSE` and `NOTICE.md`). This fork is version **1.4-fl**. It is not made or endorsed by the
+original author. Report problems with this fork on the fork's issue page,
+https://github.com/blackmetalchefs/ParticlePack/issues, not to the original author.
+
+The fork turns Particula into a program you can run from a script, many times, without a window,
+and adds Python tools that read its output. The aim is to predict how a powder packs (poured and
+tapped packing fraction) from its particle size distribution. The full reference for everything
+below is [`docs/FANG_LAB_SPEC.md`](docs/FANG_LAB_SPEC.md); this section is the overview.
+
+### Grains stay in the container
+
+In version 1.3 an ordinary run lost 6 to 9 % of its grains, nearly all of them fine grains that
+passed through the floor of the cylinder in a single physics step, and many more when the container
+was shaken. In this fork, after every physics step each grain is checked against the container's
+inner floor, wall and (closed) lid and put back if it has gone through; the side wall now also gets
+the container's friction and bounciness settings, and it continues above the rim so nothing escapes
+over the top. Any grain that still ends up outside is logged with the boundary it left through and
+counted in `RunInfo.json`.
+
+### Runs settle before saving, and taps and shaking are run from the parameter file
+
+1.3 saved the pack as soon as the last grain was made, while grains were still moving. The fork
+waits until the pack has settled (no grain has moved faster than a threshold, on average, over a
+hold window) and only then saves. Taps (a tap-density tester: lift, free fall, stop) and a
+sideways shake are set in the parameter file and run without anyone pressing a key.
+
+Run order: **deposit, settle, tap** (if `Tap Count` > 0), **shake** (if asked), **settle2** (only
+after taps or a shake), **save**. The container is back at its rest position before settle2.
+
+### Command line
+
+```
+Particula.exe -batchmode -nographics -logFile run.log -params MyRun.txt -project C:/runs/run1/ -seed 12345
+./Particula.x86_64 -batchmode -nographics -logFile run.log -params MyRun.txt -project /home/me/runs/run1/
+```
+
+| Option | Meaning |
+|---|---|
+| `-batchmode -nographics` | Run without a window (Unity options). The run is the same with or without a window. |
+| `-logFile <file>` | Where the log goes (Unity option). The tools read the lines starting with `PARTICULA`. |
+| `-params <file>` | The parameter file. Without it the program reads `<program name>_Data/Parameters.txt`, as 1.3 did. |
+| `-project <folder>` | Replaces `Project Folder Path`. The PSD folder and the save folder are inside it. |
+| `-seed <n>` | Replaces `Random Seed`. |
+
+An option given without its value is an error (exit code 2).
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Ran to the end and saved every file the parameters asked for |
+| 2 | Problem with the parameter file or the command line (missing file, duplicate or unknown key, a value that does not parse or is out of range, a bed or grain section the file promises but lacks) |
+| 3 | Problem with a PSD file (missing, a row that does not parse, a negative proportion, a diameter of 0 or less with a positive proportion, no row with a positive proportion) |
+| 4 | Any other error during the run |
+| 5 | `Max Run Time` reached before the save finished |
+
+Before any non-zero exit the log has one line `PARTICULA ERROR code=<n> msg="..."` saying what and
+where. The program never stays open after an error.
+
+### Parameter files are checked strictly
+
+The file format is the same as in 1.3 (`Key = Value` lines; lines starting with `-` are comments),
+but mistakes that 1.3 ignored are now errors (exit code 2):
+
+- a key that appears twice (both line numbers are given), or a key the program does not know;
+- a setting with named choices (`Container Type`, `Deposition Type`, `Friction Combine`, ...)
+  takes only one of its names, in any letter case; a number or a list of names is refused;
+- colours need four numbers, `[R G B A]` from 0 to 255; whole-number settings need a whole number;
+- `Grain Count Goal` below 1, a negative proportion, proportions that add up to 0,
+  `Estimated Porosity` outside [0, 1) and a negative `Max Run Time` are refused.
+
+Without a window nobody can press a key, so two 1.3 settings change meaning there:
+`Save Rock Automatically = False` is an error (nothing would ever be saved), and
+`Exit Automatically = False` is treated as `True` (with one log line saying so). With a window both
+behave as in 1.3.
+
+Note also: 1.3 read `Exact Vertical Creation` and `Disappear At Bottom` the wrong way round
+(each key set the other's behaviour); the fork reads each key as named.
+
+### New settings
+
+All are optional; a 1.3 file without them runs with these defaults.
+
+| Key | Default | Meaning |
+|---|---|---|
+| Random Seed | 0 | 0 picks a seed and logs it; any other value repeats grain sizes, order and spawn points |
+| Settle Max Time | 30 | Longest wait for settling, in simulated seconds. 0 saves at once, as 1.3 did |
+| Settle Speed Threshold | 0.02 | Settled when no grain has moved faster than this, on average, over one hold window (units per simulated second) |
+| Settle Hold Time | 1 | Length of that window, in simulated seconds (above 0) |
+| Max Run Time | 0 | Wall-clock limit in seconds; 0 means none. Reaching it before the save is exit code 5 |
+| Save Poured State | False | Also save the pack after the first settle, before taps or shaking |
+| Tap Count | 0 | Number of taps after the first settle |
+| Tap Height | 1.0 | Lift per tap, in simulation units |
+| Tap Rate | 0.8 | Taps per simulated second (too fast for the height is exit code 2) |
+| Shake After Deposition | False | A sideways shake after the first settle (amplitude: `Shaking Fraction` times the container's inner width) |
+| Shake Frequency | 5 | Cycles per simulated second |
+| Shake Duration | 0 | Simulated seconds of shaking |
+| Lid During Agitation | True | Close the lid while tapping or shaking |
+
+`Deposition Rate Per Sec` is capped at one grain per `Fixed Delta Time` x `Time Scale` of
+simulated time, which is the rate 1.3 really reached (20 grains per second with `Fixed Delta Time
+= 0.01` and `Time Scale = 5`). The 1.3 keys `Shake Transversely` and `Shake Rotationally` still
+shake during deposition, but now around the rest position (in 1.3 the container drifted away), and
+they stop when deposition ends.
+
+### Output files (in the save folder)
+
+- `Results.dat`: same columns as 1.3, one grain per line. Positions are now in the container's
+  rest frame (1.3 wrote world coordinates, which were off if the pack was saved while the container
+  was moved or tilted). `PositionZ` is up; for spheres `ScaleX` is the diameter.
+- `Results_poured.dat`: the pack after the first settle, when `Save Poured State = True`.
+- `RunInfo.json` (new, written with every save): version, seed, the container's inner size, grains
+  requested, saved and lost (by route), whether the pack settled, whether it is **overfilled**
+  (grains at rest with their centres above the rim; treat the top of such a pack with care), the
+  phases with their simulated times, and the parameters used.
+- `MeshData.stl`: unchanged, when `Save Rock File = True`.
+
+### PSD (size distribution) files
+
+As in 1.3, a PSD file is text with one `diameter,proportion` row per line, in
+`<project>/<PDF Folder Name>/<name>.txt`. Diameters are in simulation units. With
+`Use Volume Proportion = False` a proportion is a share of the number of grains; with `True` it is
+a share of volume. New rules: a UTF-8 byte order mark, blank lines and Windows line endings are
+accepted; each line is trimmed, and a line starting with `-` is a comment unless a digit or `.`
+follows the `-`; a row with proportion exactly 0 is skipped whatever its diameter. A row that does
+not parse, a negative proportion, or a diameter of 0 or less with a positive proportion stops the
+run with exit code 3, naming the file and line.
+
+### Python tools
+
+`Tools/particula/` holds Python tools that run the program and read its output:
+
+| Module | What it does |
+|---|---|
+| `params.py` | Read, edit and write parameter files, keeping their layout |
+| `runner.py` | Run the program with a time limit and return the exit code, the `PARTICULA` log lines and the output paths |
+| `results.py` | Read `Results.dat`, `Results_poured.dat` and `RunInfo.json`; container geometry; notes about overfilled, unsettled or lost grains |
+| `density.py` | Packing fraction of a sphere pack: whole pack, height slices, and a core region away from the walls |
+| `psd.py` | Build PSD files from sieve-cut weight fractions and measured diameters or laser-diffraction data; compare a saved pack with its PSD |
+
+They need Python 3.9 or newer, with **numpy** and **pandas** (and **pytest** for the tests):
+
+```
+python -m pip install -r Tools/requirements.txt
+cd Tools
+python -m particula.density ../runs/run1/Output1 --json
+python -m particula.psd make cuts.json --unit-um 45 --out PDFs/Mix.txt
+python -m particula.psd compare Output1/Results.dat PDFs/Mix.txt --requested 6000
+```
+
+Each module's opening comment explains its method and options. The density command prints notes
+from `RunInfo.json` (overfilled, not settled, grains lost) above its table and in `--json` output.
+
+Tests, from the repository root:
+
+```
+python -m pytest Tools/tests -q                                      # tool tests only, seconds
+PARTICULA_EXE=/path/to/Particula.x86_64 python -m pytest Tools/tests  # also runs the program (over 20 minutes)
+```
+
+Tests that run the program are skipped unless `PARTICULA_EXE` names a built program. Two tests open
+a window; they are skipped on Linux without a display and wherever `PARTICULA_NO_WINDOW=1` is set.
+
+### Building
+
+Open `Source/` in Unity **2020.3.48f1**, or build from the command line with the script in
+`Source/Assets/Editor/BuildScript.cs`:
+
+```
+Unity -batchmode -quit -projectPath Source -executeMethod BuildScript.BuildWindows -buildOut out/win
+Unity -batchmode -quit -projectPath Source -executeMethod BuildScript.BuildLinux -buildOut out/linux
+```
+
+The script builds the scene `Assets/Scenes/Main3D.unity` with the Mono scripting backend (no C++
+toolchain needed) into `Particula.exe` (Windows, 64-bit) or `Particula.x86_64` (Linux, 64-bit). The
+Linux build needs Unity's "Linux Build Support (Mono)" module. Nothing has to be switched on in the
+editor: the built program reads `-params`, or `<program name>_Data/Parameters.txt` without it.
+
+### What has been validated, and what has not
+
+The test suite checks that grains are not lost (also under taps and shaking, and when fired at the
+walls), that packs settle before they are saved, that the same seed repeats the grain sizes and
+their order, that a run with a window agrees with the same run without one, and that the parameter and PSD rules and exit codes work as described. It does
+not show that the packing fractions are right as absolute tap densities. Packing fractions from
+these runs depend strongly on the container's width compared with the grains and on the number of
+grains, and the tap motion is a simplified model of a tap-density tester; predicted values have not
+been validated against measured tap densities. Treat them as comparisons between runs set up the
+same way, not as predictions of a measured value.
+
+---
+
+The rest of this page is the original description of Particula, corrected where it no longer
+holds for this fork.
 
 The software simulates the formation of three-dimensional packings of spherical and non-spherical (regular and irregular) particles with prescribed size distributions. An efficient approach to create multiple realizations of non-spherical irregularly shaped particles using coherent noise modification of the spherical particle surface is introduced. The simulator generates loose and dense granular packings by shaking. Complex depositional styles (fining upward, coarsening upward, random) are possible. Furthermore, multiple beds can be simulated to produce geologically realistic grading.
 
 
 <div align="center">
-    <img width=800 src="https://github.com/MosGeo/ParticlePack/blob/master/ReadmeFiles/Grading.png" alt="Grading" title="Image of grading particle pack"</img>
+    <img width=800 src="ReadmeFiles/Grading.png" alt="Grading" title="Image of grading particle pack">
 </div>
 
 ## Download and run
-You can download and run the software here: [Release 1.3](https://github.com/MosGeo/ParticlePack/releases/tag/v1.3)
+This fork has no download of its own on the original project's release page: the
+[Release 1.3](https://github.com/MosGeo/ParticlePack/releases/tag/v1.3) there is the original
+program, without the changes above. Get this fork's program from the fork's
+[releases page](https://github.com/blackmetalchefs/ParticlePack/releases) when one is published
+there, or build it (see Building above).
 
 ## How does it work
 Discrete element method is used to pour generated particles into a container. Shaking can be applied to produce denser packs.
 
 <div align="center">
-    <img width=800 src="https://github.com/MosGeo/ParticlePack/blob/master/ReadmeFiles/Process.png" alt="Process" title="Particle Generation Process"</img>
+    <img width=800 src="ReadmeFiles/Process.png" alt="Process" title="Particle Generation Process">
 </div>
 
 ## Requirements
 
-The compiled software was tested on multiple Windows 10 machines. To compile the source code, [Unity3D](https://unity3d.com/) is required. Version 2020.2 is currently recommended. Hardware requirements depend on the desired number of particles in the packings generated. A typical laptop specification would be suitable for 5000-10000 particles.
-
-## Compiling
-When compiling using Unity3D make sure that the setting "Auto Load Config File" is turned on in the WorldBuilder object (you can find it in the inspector panel). The compiled version will look automatically for the configuration file name defined in the "Config file name".
+The fork builds for Windows and Linux (64-bit). To build from source, [Unity](https://unity.com/) version 2020.3.48f1 is required. Hardware requirements depend on the desired number of particles in the packings generated. A typical laptop specification would be suitable for 5000-10000 particles.
 
 ## Getting started
 
-The compiled version uses a parameter file to define the simulation parameters. It can run on a Windows machine. The source code can be ran inside Unity and the same parameters can be modified in the platform. The source code can be compiled on Windows, Mac, or Linux. Please check the [Wiki Page](https://github.com/MosGeo/ParticlePack/wiki) for detailed information.
+The program uses a parameter file to define the simulation parameters; `Getting Started.txt` lists them, and `Source/Assets/Parameters_01_HelloWorld.txt` to `Parameters_06_Complex.txt` are examples. The source code can also be run inside the Unity editor, where the same parameters can be changed. The original project's [Wiki Page](https://github.com/MosGeo/ParticlePack/wiki) describes version 1.3; where it differs from this page, this page describes the fork.
 
 ## Post processing
-To create a binary image from the output, Matlab code is provided in the "Post Processing" folder. The mesh folder is also saved as an output so it can be directly used as an input for FEM solvers or be processed for 3D printing.
+To create a binary image from the output, Matlab code is provided in the "Post Processing" folder. The mesh folder is also saved as an output so it can be directly used as an input for FEM solvers or be processed for 3D printing. For packing fractions of sphere packs, see the Python tools above.
 
 <div align="center">
-    <img width=500 src="https://github.com/MosGeo/ParticlePack/blob/master/ReadmeFiles/BinaryImage.png" alt="BinaryImage" title="Binary image of a particle pack"</img>
+    <img width=500 src="ReadmeFiles/BinaryImage.png" alt="BinaryImage" title="Binary image of a particle pack">
 </div>
 
-## Are you using this package? Want to provide feedback?
-If you are using this package. I would love to hear from you on how you use and what sort of modification that you would like to be seen. You can either create an Issue on Github or send me an email directly at Mustafa.Geoscientist@outlook.com
+## Feedback
+
+For this fork, open an issue on the fork's issue page: https://github.com/blackmetalchefs/ParticlePack/issues. Questions about the original Particula 1.3 belong on the original project's page, https://github.com/MosGeo/ParticlePack.
 
 ## Referencing
 
-Al Ibrahim, M. A., Kerimov, A., Mukerji, T., and Mavko, G., 2019, Particula: A simulator tool for computational rock physics of granular media: Geophysics, v. 84, no. 3, . F85–F95. [Link](https://library.seg.org/doi/abs/10.1190/geo2018-0481.1)
+If you use Particula, cite the original paper:
+
+Al Ibrahim, M. A., Kerimov, A., Mukerji, T., and Mavko, G., 2019, Particula: A simulator tool for computational rock physics of granular media: Geophysics, v. 84, no. 3, p. F85–F95. [Link](https://library.seg.org/doi/abs/10.1190/geo2018-0481.1)
 
 ## Published research studies using Particula
 
@@ -56,11 +255,10 @@ Al Ibrahim, M. A., Kerimov, A., Mukerji, T., and Mavko, G., 2018, Digital rocks 
 
 Kerimov, A., Mavko, G., Mukerji, T., and Al Ibrahim, M. A., 2018, Mechanical trapping of particles in granular media: Physical Review E, v. 97, no. 2, 19 p. [Link](https://journals.aps.org/pre/abstract/10.1103/PhysRevE.97.022907)
 
-## Acknowledgments
+## Acknowledgments (from the original authors)
 
 We would like to thank the Stanford Rock Physics & Borehole Geophysics Project, Stanford Center for Reservoir Forecasting, and Saudi Aramco for their support and valuables discussions. We would also like to thank the Dean of School of Earth, Energy, and Environmental Sciences at Stanford University, Prof. Steve Graham, for funding.
 
 <div align="center">
-    <img width=1000 src="https://github.com/MosGeo/ParticlePack/blob/master/ReadmeFiles/PolyExample2.png" alt="Example of Grain Pack" title="Polydesperse Realistic Example"</img>
+    <img width=1000 src="ReadmeFiles/PolyExample2.png" alt="Example of Grain Pack" title="Polydesperse Realistic Example">
 </div>
-

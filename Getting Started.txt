@@ -1,7 +1,10 @@
-Getting Started with Particula
+Getting Started with Particula (fork, version 1.4-fl)
+
+This is the guide for version 1.4-fl, a fork of Particula 1.3 (MosGeo/ParticlePack). The changes
+the fork makes are summarised in README.md; docs/FANG_LAB_SPEC.md is the full reference.
 
 1. Introduction
-2. Running the executable
+2. Running the program
 3. Modifying and compiling the source code
 4. Parameter files
 5. Keyboard shortcuts
@@ -15,122 +18,194 @@ Getting Started with Particula
 1. Introduction:
 
 
-The software simulates the formation of three-dimensional packings of spherical and non-spherical (regular and irregular) particles with prescribed size distributions. An efficient approach to create multiple realizations of non-spherical irregularly shaped particles using coherent noise modification of the spherical particle surface is introduced. The simulator generates loose and dense granular packings of prescribed shape and size distributions.Most users can use the executable to generate grain packs without the need to deal with the source code. The source code can be used to modify the algorithms used and extend the capabilities of Particula. Hardware requirements depend on the desired number of particles in the packings generated. A typical laptop specification would be suitable for 5000-10000 particles.
+The software simulates the formation of three-dimensional packings of spherical and non-spherical (regular and irregular) particles with prescribed size distributions. An efficient approach to create multiple realizations of non-spherical irregularly shaped particles using coherent noise modification of the spherical particle surface is introduced. The simulator generates loose and dense granular packings of prescribed shape and size distributions. Most users can use the built program to generate grain packs without the need to deal with the source code. The source code can be used to modify the algorithms used and extend the capabilities of Particula. Hardware requirements depend on the desired number of particles in the packings generated. A typical laptop specification would be suitable for 5000-10000 particles.
 
 ========================================================================================
 
-2. Running the executable:
+2. Running the program:
 
-Download the executable from the release tab in GitHub. The executable can be ran using “Particula.exe” in the “Executable” folder. The parameter file can be modified for the simulation is located in the “Particula_Data” folder. The parameters are defined below. Keyboard shortcut can be used to interactively control the simulation. The shortcuts are defined below. PDF files can be added or modified to define the grain size distribution. They are located in the "PDFs" folder. We suggest the use of NotePad++ to modify the parameter file and the PDF files.
+The program is "Particula.exe" on Windows and "Particula.x86_64" on Linux. Get it from this fork's releases page (https://github.com/blackmetalchefs/ParticlePack/releases) when one is published, or build it (section 3). The release of version 1.3 on the original project's page is the original program, without this fork's changes.
+
+With a window: start the program. It reads the parameter file "Parameters.txt" in the "Particula_Data" folder next to the program (on Linux too, next to "Particula.x86_64"). Keyboard shortcuts (section 5) control the simulation while it runs.
+
+Without a window (for scripts and batches of runs):
+
+    Particula.exe -batchmode -nographics -logFile run.log -params MyRun.txt -project C:/runs/run1/ -seed 12345
+
+  -params <file>     the parameter file to read (default: Particula_Data/Parameters.txt)
+  -project <folder>  replaces "Project Folder Path"; the PSD folder and the save folder are inside it
+  -seed <n>          replaces "Random Seed"
+
+The program then exits by itself with an exit code: 0 finished and saved; 2 parameter file or command-line problem; 3 PSD file problem; 4 any other error; 5 "Max Run Time" reached before the save. On an error the log holds one line "PARTICULA ERROR code=<n> msg=..." saying what went wrong and where. The Python tools in Tools/particula run the program this way and read its output (see README.md).
+
+Size distributions (PSD files, called PDFs in the parameter names) are text files in the "PDF Folder Name" folder inside the project folder, one "diameter,proportion" row per line, diameters in simulation units. Each line is trimmed; a line starting with "-" is a comment unless a digit or "." follows the "-". Blank lines, a byte order mark and Windows line endings are accepted, and rows with proportion 0 are skipped. With "Use Volume Proportion = False" a proportion is a share of the number of grains; with "True" a share of volume. A relative "Project Folder Path" such as "./" is taken from the folder the program is started in. Any text editor can be used to modify the parameter file and the PSD files.
 
 ========================================================================================
 
 3. Modifying and compiling the source code:
 
-The code has to be compiled in Unity. We recommend downloading version 2020.2 (https://unity3d.com/). Installation of Unity is straight forward. No optional modules are required. Along with familiarity with C#, which is the scripting language in unity, it is highly recommended that you have some familiarly of the basics of Unity before modifying the code. We recommend going through the Roll a Ball and Space Shooter tutorials.
+The code has to be compiled in Unity, version 2020.3.48f1 (https://unity.com/). No optional modules are needed for a Windows build; a Linux build needs the "Linux Build Support (Mono)" module. Open the "Source" folder as a Unity project, or build from the command line:
+
+    Unity -batchmode -quit -projectPath Source -executeMethod BuildScript.BuildWindows -buildOut out/win
+    Unity -batchmode -quit -projectPath Source -executeMethod BuildScript.BuildLinux -buildOut out/linux
+
+The build script (Source/Assets/Editor/BuildScript.cs) uses the Mono scripting backend. Nothing has to be switched on in the editor first: the built program reads the file given with -params, or Particula_Data/Parameters.txt without it. Along with familiarity with C#, the scripting language in Unity, it is highly recommended that you know the basics of Unity before modifying the code; Unity's beginner tutorials are a good start.
 
 ========================================================================================
 
-Parameter files:
+4. Parameter files:
 
-If the executable is used, a parameter file is used to provide the input to the simulator. A parameter file is already included with the executable as an example. Below is an explanation of the parameters in the file.
+A parameter file gives the input to the simulator. Example files are in Source/Assets (Parameters_01_HelloWorld.txt to Parameters_06_Complex.txt; the examples are set up for use with a window). Below is an explanation of the parameters in the file.
+
+The format is "Key = Value", one per line; lines starting with "-" are comments. The file is checked strictly: a key that appears twice, a key the program does not know, or a value that does not fit its type stops the program with exit code 2 and a message naming the key and line. Value types:
+- Number: a decimal number with "." as the decimal point (0.5, .5, 1e-3).
+- Whole number: no decimal point (20, not 20.0 or 0.6).
+- Boolean: True or False.
+- 3D vector: three numbers in brackets, [5 5 5].
+- Color: four numbers from 0 to 255 in brackets, red, green, blue and alpha (opacity): [255 128 0 255].
+- Named choice: exactly one of the names listed, in any letter case.
+
+ -------------------------------------------- Project --------------------------------------------
+| Parameter                  | Explanation                                      | Value type       | Example         |
+| ---------------------------|:-------------------------------------------------|:-----------------|:----------------|
+| Notes                      | Free text describing the run                     | Text             | First test      |
 
  -------------------------------------------- Container Parameters --------------------------------------------
 | Parameter                  | Explanation                                      | Value type       | Example         |
 | ---------------------------|:-------------------------------------------------|:-----------------|:----------------|
-| Container Type             | Geometry description                             | Box/Cylinder     | Box             |
-| Container Scale            | Size in x, y, and z                              | 3D Vector        | [5 5 5]         |
-| Container Dynamic Friction | Dynamic friction (0: no friction)                | Scaler           | 0.6             |
-| Container Static Friction  | Static friction (0: no friction)                 | Scaler           | 0.6             |
-| Container Bounciness       | Coefficient of restitution (0: in elastic)       | Scaler (fraction)| 0.3             |
+| Container Type             | Geometry                                         | Box or Cylinder  | Cylinder        |
+| Container Scale            | Size in x, y (up) and z                          | 3D vector        | [5 5 5]         |
+| Container Dynamic Friction | Dynamic friction (0: no friction)                | Number           | 0.6             |
+| Container Static Friction  | Static friction (0: no friction)                 | Number           | 0.6             |
+| Container Bounciness       | Coefficient of restitution (0: inelastic)        | Number (0 to 1)  | 0.3             |
 | Modify Scale Automatically | Resize the container based on the grain volume   | Boolean          | True            |
-| Estimated Porosity         | Estimated porosity used in automatic rescaling   | Scaler (fraction)| 0.45            |
-| Buffer Length              | Edge to exclude in the deposition                | Scaler (fraction)| 0.1             |
-| Background Color           | Color of the background of the software          | Vector           | [255 255 255]   |
+| Estimated Porosity         | Estimated porosity used in automatic rescaling   | Number, 0 to <1  | 0.55            |
+| Buffer Length              | Edge to exclude in the deposition                | Number (fraction)| 0.1             |
+| Background Color           | Color of the background                          | Color            | [255 255 255 255] |
+
+With Modify Scale Automatically = True the container is sized from the grain volume and Estimated Porosity. A porosity below what the pack really reaches makes the container too small and the pack stands above the rim ("overfilled" in RunInfo.json); 0.55 avoids that for poured spheres.
 
 -------------------------------------------- Simulation Parameters --------------------------------------------
 | Parameter                       | Explanation                                         | Value type       | Example    |
 | --------------------------------|:----------------------------------------------------|:-----------------|:-----------|
-| Fixed Delta Time                | Delta time for PDE solver                           | Scaler           | 0.01       |
-| Solver Iteratoin Count          | Maximum number of iteration for solver              | Scaler (integer) | 20         |
-| Velocity Solver Iteration Count | Maximum number of iteration for velocity solver     | Scaler           | 0.6        |
-| Sleep Threshold                 | Minimum energy for a grain to be included in solver | Scaler           | 0.6        |
-| Bounce Threshold                | Minimum velocity for grains to bounce of each other | Scaler           | 20         |
-| Time Scale                      | Increase simulation speed (does not effect solver)  | Scaler           | 3          |
-| Target Frame Rate               | Target frame rate                                   | Scaler (integer) | 30         |
-| Contact Offset                  | Grains distance collision is activiated             | Scaler           | 0.01       |
+| Fixed Delta Time                | Time step of the physics solver (simulated seconds) | Number           | 0.01       |
+| Solver Iteration Count          | Maximum number of iterations for the solver         | Whole number     | 20         |
+| Velocity Solver Iteration Count | Maximum number of iterations for velocity solver    | Whole number     | 10         |
+| Sleep Threshold                 | Minimum energy for a grain to be included in solver | Number           | 0.5        |
+| Bounce Threshold                | Minimum velocity for grains to bounce off each other| Number           | 20         |
+| Time Scale                      | Increase simulation speed (does not affect solver)  | Number           | 5          |
+| Target Frame Rate               | Target frame rate                                   | Whole number     | 30         |
+| Contact Offset                  | Distance at which collision is activated            | Number           | 0.01       |
 
 -------------------------------------------- Shaking Parameters --------------------------------------------
 | Parameter                       | Explanation                                         | Value type       | Example    |
 | --------------------------------|:----------------------------------------------------|:-----------------|:-----------|
-| Shake Transversely               | Activate/deactivate transverse shaking             | Boolean          | False      |
-| Shake Rotationally              | Activate/deactivate rotational shaking              | Boolean          | False      |
+| Shake Transversely              | Random sideways shaking during deposition           | Boolean          | False      |
+| Shake Rotationally              | Random tilting during deposition                    | Boolean          | False      |
 | Stabilize Camera                | Stabilize camera while shaking                      | Boolean          | True       |
-| Shaking Fraction                | Fraction with respect to radius (higher: more shake)| Scaler (fraction)| 0.001      |
-| Shaking Rotation Fraction       | Fraction with respect to Angle (higher: more shake) | Scaler (fraction)| 0.001      |
+| Shaking Fraction                | Fraction with respect to radius (higher: more shake)| Number (fraction)| 0.001      |
+| Shaking Rotation Fraction       | Fraction with respect to angle (higher: more shake) | Number (fraction)| 0.001      |
+
+Shake Transversely and Shake Rotationally stop when deposition ends; the container returns to rest and the pack settles before it is saved. For shaking after deposition use Shake After Deposition (Agitation Parameters).
 
 -------------------------------------------- Folders Parameters --------------------------------------------
 | Parameter                       | Explanation                                         | Value type       | Example    |
 | --------------------------------|:----------------------------------------------------|:-----------------|:-----------|
-| Project Folder Path             | Folder path for PDFs and Output folder will be      | String           | ./         |
-| PDF Folder Name                 | PDF Folder name  (inside the project folder)        | String           | PDFs       |
-| Save Folder Name                | Folder name (inside the project folder)             | String           | Sim1       |
+| Project Folder Path             | Folder holding the PSD folder and the save folder   | Text             | ./         |
+| PDF Folder Name                 | PSD folder name (inside the project folder)         | Text             | PDFs       |
+| Save Folder Name                | Save folder name (inside the project folder)        | Text             | Sim1       |
 | Create New Folder Automatically | Whether to create the save folder automatically     | Boolean          | True       |
-| Override Output Folder          | Whether to override the save folder if full         | Boolean          | True       |
+| Override Output Folder          | Whether to empty the save folder if it has files    | Boolean          | True       |
 
 -------------------------------------------- Particle Groups --------------------------------------------
 | Parameter                       | Explanation                                         | Value type       | Example    |
 | --------------------------------|:----------------------------------------------------|:-----------------|:-----------|
-| Use Volume Proportion           | Whether the PDFs define # of particles or volume    | Boolean          | False      |
-| Grain Count Goal                | Total number of grains in the simulation            | Integer          | 1000       |
-| Number of Beds                  | Number of beds simulated                            | Integer          | 1          |
+| Use Volume Proportion           | Proportions are shares of volume (True) or of number of grains (False) | Boolean | False |
+| Grain Count Goal                | Total number of grains in the simulation (1 or more)| Whole number     | 1000       |
+| Number of Beds                  | Number of beds simulated (1 or more)                | Whole number     | 1          |
 
 -------------------------------------------- Bed x --------------------------------------------
 | Parameter                        | Explanation                                         | Value type       | Example    |
 | ---------------------------------|:----------------------------------------------------|:-----------------|:-----------|
-| Bed x Name                       | Name                                                | String           | Bed 1      |
-| Bed x Proportion                 | Proportion of all beds                              | Scaler (fraction)| 0.5        |
-| Bed x Wait After Deposition      | Wait after depostion to let grains settle           | Scaler           | 10         |
-| Bed x Cement After Deposition    | Stop grains from movement after depostion           | Boolean          | False      |
-| Bed x Disappear After Deposition | Grains disappear after depostion (still saved)      | Boolean          | False      |
+| Bed x Name                       | Name                                                | Text             | Bed 1      |
+| Bed x Proportion                 | Proportion of all beds (not negative)               | Number           | 0.5        |
+| Bed x Wait After Deposition      | Simulated seconds to wait before the next bed       | Whole number     | 10         |
+| Bed x Cement After Deposition    | Stop grains from moving after deposition            | Boolean          | False      |
+| Bed x Disappear After Deposition | Grains disappear after deposition (still saved)     | Boolean          | False      |
+| Bed x Number of Grains           | Number of grain groups in this bed (1 or more)      | Whole number     | 1          |
 
 -------------------------------------------- Bed x Grain y --------------------------------------------
 | Parameter                             | Explanation                                 | Value type       | Example       |
 |---------------------------------------|:--------------------------------------------|:-----------------|:--------------|
-| Bed x Grain y Name                    | Name                                        | String           | Bed 1         |
-| Bed x Grain y Type                    | Grain type                                  | Sphere/Realistic | Sphere        |
-| Bed x Grain y Parameters              | Parameters related to realistic grains      | String           | (see below)   |
-| Bed x Grain y PDF                     | PDF file name used for this grain group     | String           | Mono          |
-| Bed x Grain y PDF Multiplier          | Quick operation on PDF grain size: multiply | Scaler           | 1             |
-| Bed x Grain y PDF Offset              | Quick operation on PDF grain size: add      | Scaler           | 0             |
-| Bed x Grain y Exact Vertical Creation | Grains created at exactly the same heights? | Boolean          | False         |
+| Bed x Grain y Name                    | Name                                        | Text             | Group_1       |
+| Bed x Grain y Type                    | Grain shape                                 | Sphere, Realistic, Cube or DeformedCube | Sphere |
+| Bed x Grain y Parameters              | Shape settings for Realistic and DeformedCube grains | Text (see below) | (see below) |
+| Bed x Grain y PDF                     | PSD file name (without .txt)                | Text             | Mono          |
+| Bed x Grain y PDF Multiplier          | Quick operation on PSD grain size: multiply | Number           | 1             |
+| Bed x Grain y PDF Offset              | Quick operation on PSD grain size: add      | Number           | 0             |
+| Bed x Grain y Density                 | Grain density                               | Number           | 2650          |
+| Bed x Grain y Exact Vertical Creation | Grains created at exactly the same height   | Boolean          | False         |
 | Bed x Grain y Disappear At Bottom     | Grains disappear if they hit the bottom     | Boolean          | False         |
-| Bed x Grain y Proportion              | Proportion of all grain group in this bed   | Scaler (fraction)| 0.6           |
-| Bed x Grain y Deposition Type         | Fining Upward, Coarsening upward, or Random | (FU, CU, Random) | Fining Upward |
-| Bed x Grain y Dynamic Friction        | Dynamic friction (0: no friction)           | Scaler           | 0.6           |
-| Bed x Grain y Static Friction         | Static friction (0: no friction)            | Scaler           | 0.6           |
-| Bed x Grain y Bounciness              | Coefficient of restitution (0: in elastic)  | Scaler           | 0.2           |
-| Bed x Grain y Friction Combine        | Average, Minimum, Maximum, Multiply         | (Selection)      | Average       |
-| Bed x Grain y Bounce Combine          | Average, Minimum, Maximum, Multiply         | (Selection)      | Average       |
-| Bed x Grain y Color Type              | Size, Base, Secondary, Random               | (Selection)      | Size          |
-| Bed x Grain y Base Color              | First color in RGB (0-255)                  | Vector           | [255 128 0]   |
-| Bed x Grain y Secondary Color         | Coefficient of restitution (0: in elastic)  | Vector           | [255 128 0]   |
+| Bed x Grain y Proportion              | Proportion of this grain group in the bed   | Number           | 0.6           |
+| Bed x Grain y Deposition Type         | Order of sizes during deposition            | Random, FiningUpward or CoarseningUpward | FiningUpward |
+| Bed x Grain y Dynamic Friction        | Dynamic friction (0: no friction)           | Number           | 0.6           |
+| Bed x Grain y Static Friction         | Static friction (0: no friction)            | Number           | 0.6           |
+| Bed x Grain y Bounciness              | Coefficient of restitution (0: inelastic)   | Number           | 0.2           |
+| Bed x Grain y Friction Combine        | How two frictions combine                   | Average, Minimum, Maximum or Multiply | Average |
+| Bed x Grain y Bounce Combine          | How two bouncinesses combine                | Average, Minimum, Maximum or Multiply | Average |
+| Bed x Grain y Color Type              | How grains are colored                      | Base, Secondary, Size or Random | Size |
+| Bed x Grain y Base Color              | First color                                 | Color            | [255 128 0 255] |
+| Bed x Grain y Secondary Color         | Second color                                | Color            | [0 128 255 255] |
+| Bed x Grain y Scale                   | Stretch of the grain shape in x, y and z    | 3D vector        | [1 1 1]       |
 
+The PSD file of a grain group is read, its proportions are normalised, then (with Use Volume Proportion = True) converted from volume shares to number shares, then every diameter is multiplied by PDF Multiplier and PDF Offset is added.
+
+Parameters for Realistic and DeformedCube grains: a comma-separated list, for example
+    Amplitude = .2, Frequency = 1, Lacunarity = .2, OctaveCount = 6, Persistence = .5, ResizeType = ByVolume
+Amplitude, Frequency, Lacunarity, OctaveCount and Persistence each take a number or a range [min max] from which each grain draws a value. ResizeType is ByVolume, ByRadiusIn or ByRadiusOut. An optional seventh entry, Seed = <whole number>, fixes the shape noise. Sphere and Cube grains need no parameters (the line can stay as it is).
 
 -------------------------------------------- Deposition Parameters --------------------------------------------
 | Parameter                       | Explanation                                         | Value type       | Example    |
 | --------------------------------|:----------------------------------------------------|:-----------------|:-----------|
 | Automatic Deposition            | Deposit grains automatically                        | Boolean          | True       |
-| Deposition Rate Per Sec         | Number of grains created per seconds                | Scaler           | 10         |
-| Save Rock Automatically         | Save the data automatically after deposition        | Boolean          | False      |
-| Save Data File                  | Save meta data when saving is activated             | Boolean          | True       |
-| Save Rock File                  | Save mesh data for the whole grain pack             | Boolean          | True       |
-| Save Grains File                | Save separate mesh data for each grain              | Boolean          | True       |
-| Exit Automatically              | Exit the program after simulation is completed?     | Boolean          | False      |
+| Deposition Rate Per Sec         | Grains created per simulated second (see note)      | Number           | 20         |
+| Save Rock Automatically         | Save the data automatically after deposition        | Boolean          | True       |
+| Save Data File                  | Save grain data (Results.dat)                       | Boolean          | True       |
+| Save Rock File                  | Save mesh data for the whole grain pack             | Boolean          | False      |
+| Save Grains File                | Save separate mesh data for each grain              | Boolean          | False      |
+| Exit Automatically              | Exit the program after the simulation is completed  | Boolean          | True       |
+
+Deposition Rate Per Sec is capped at one grain per Fixed Delta Time x Time Scale of simulated time (20 per second with 0.01 and 5).
+Without a window (-batchmode), Save Rock Automatically = False is an error and Exit Automatically = False is treated as True.
+
+-------------------------------------------- Run Parameters (new in 1.4-fl, all optional) --------------------------------------------
+| Parameter                 | Explanation                                                        | Value type   | Default |
+| --------------------------|:-------------------------------------------------------------------|:-------------|:--------|
+| Random Seed               | 0 picks a seed and logs it; another value repeats the run's sizes, order and spawn points | Whole number | 0 |
+| Settle Max Time           | Longest wait for settling, simulated seconds (0: save at once, as 1.3) | Number   | 30      |
+| Settle Speed Threshold    | Settled when no grain moved faster than this on average over the hold window | Number | 0.02 |
+| Settle Hold Time          | Length of the hold window, simulated seconds (above 0)            | Number       | 1       |
+| Max Run Time              | Wall-clock limit in seconds, 0 for none; reaching it is exit code 5 | Number     | 0       |
+| Save Poured State         | Also save the pack after the first settle (Results_poured.dat)    | Boolean      | False   |
+
+-------------------------------------------- Agitation Parameters (new in 1.4-fl, all optional) --------------------------------------------
+| Parameter                 | Explanation                                                        | Value type   | Default |
+| --------------------------|:-------------------------------------------------------------------|:-------------|:--------|
+| Tap Count                 | Number of taps after the first settle                              | Whole number | 0       |
+| Tap Height                | Lift per tap, simulation units; the container falls freely back    | Number       | 1.0     |
+| Tap Rate                  | Taps per simulated second (too fast for the height is an error)    | Number       | 0.8     |
+| Shake After Deposition    | Sideways shake after the first settle                              | Boolean      | False   |
+| Shake Frequency           | Shake cycles per simulated second                                  | Number       | 5       |
+| Shake Duration            | Simulated seconds of sideways shake                                | Number       | 0       |
+| Lid During Agitation      | Close the lid while tapping or shaking                             | Boolean      | True    |
+
+Run order: deposit, settle, tap (if Tap Count > 0), shake (if asked), settle again (only after taps or a shake), save.
+
+Output, in the save folder: Results.dat (one line per grain: name, position with z up, rotation, scale, mass, density, volume, surface area; positions in the container's rest frame), Results_poured.dat (with Save Poured State = True), MeshData.stl (with Save Rock File = True) and RunInfo.json (seed, container size, grains requested, saved and lost, whether the pack settled or is overfilled, phase times, parameters).
 
 ========================================================================================
 
-5. Keyboard shortcuts:
+5. Keyboard shortcuts (with a window):
 
 ---------------------  View ---------------------
 | Shortcut              | Functionality          | Notes |
@@ -139,7 +214,8 @@ If the executable is used, a parameter file is used to provide the input to the 
 | w,s,a,d               | Move point of view     |       |
 | Up,Down,Left,Right    | Rotate point of view   |       |
 | PageUp, PageDown      | Zoom in/out            |       |
-| p			| Switch background color|       |
+| Left Shift (hold)     | Move and rotate faster |       |
+| p                     | Switch background color|       |
 | o                     | Hide/show container    |       |
 
 --------------------- Deposition ---------------------
@@ -147,10 +223,12 @@ If the executable is used, a parameter file is used to provide the input to the 
 | ------------- |:-------------------------------|:----- |
 | R             | On/off Automatic deposition    |       |
 | E             | One step deposition            |       |
+| Q (hold)      | Deposit while held             |       |
 | L             | Lid on/off                     |       |
 | Home/End      | Lid up/down                    |       |
 | Z             | Cement                         |       |
 | X             | Uncement                       |       |
+| G             | Gravity off/on                 |       |
 
 --------------------- Shaking ---------------------
 | Shortcut      | Functionality                  | Notes |
@@ -163,36 +241,45 @@ If the executable is used, a parameter file is used to provide the input to the 
 | B             | Decrease rotational shaking    |       |
 | C             | Stabilize camera (visual only) |       |
 
---------------------- Saving ---------------------
+--------------------- Simulation ---------------------
 | Shortcut      | Functionality                  | Notes |
 | ------------- |:-------------------------------|:----- |
-| F5            | Save particle pack             |       | 
+| = / -         | Time Scale up/down by 0.2      |       |
+| Y / T         | Fixed Delta Time up/down by 0.001 |    |
 
-The save functionality will only save the selected data to export. Options are 1) grain metadata, 2) grain pack mesh data, and 3) grain mesh data.  
+--------------------- Saving and quitting ---------------------
+| Shortcut      | Functionality                  | Notes |
+| ------------- |:-------------------------------|:----- |
+| F5            | Save particle pack             |       |
+| Esc, F1       | Quit                           |       |
+
+The save functionality will only save the selected data to export. Options are 1) grain metadata, 2) grain pack mesh data, and 3) grain mesh data.
 
 ========================================================================================
 
 6. Tips and tricks:
 
-Faster simulation? There is a tradeoff between performance and accuracy. Because this software is designed mainly for creating grain packs, you can sacrifice some accuracy to grain performance. This can be done by a number of ways.
+Faster simulation? There is a tradeoff between performance and accuracy. Because this software is designed mainly for creating grain packs, you can sacrifice some accuracy for performance, for example with a larger Fixed Delta Time or fewer solver iterations.
 
-I am noticing that the grain pack does not stabilize at the end of the simulation. What can I do? First make sure that shaking is not activated. If it is not, the issue can be mitigated by increase the accuracy of the simulation by one or more of the following:
+The pack does not settle (RunInfo.json says "settled": false)? First make sure that shaking is not still running. If it is not, give the pack more time (Settle Max Time) or increase the accuracy of the simulation by one or more of the following:
 - Increase the contact offset.
-- Decrese the fixed delta time.
+- Decrease the fixed delta time.
 - Increase the sleep threshold.
 - Increase the bounce threshold.
 - Increase the solver iteration count.
 - Increase the velocity solver iteration count.
 
+The pack stands above the rim (RunInfo.json says "overfilled": true)? With Modify Scale Automatically = True, raise Estimated Porosity; otherwise make the container taller or use fewer grains.
+
 ========================================================================================
 
 7. Contact
 
-If you are using this package. I would love to hear from you on how you use and what sort of modification that you would like to be seen. You can either create an Issue on Github or send me an email directly at Mustafa.Geoscientist@outlook.com
+For this fork, open an issue at https://github.com/blackmetalchefs/ParticlePack/issues. The original Particula 1.3 is at https://github.com/MosGeo/ParticlePack.
 
 ========================================================================================
 
-8. Acknowledgments
+8. Acknowledgments (from the original authors)
 
 We would like to thank the Stanford Rock Physics & Borehole Geophysics Project, Stanford Center for Reservoir Forecasting, and Saudi Aramco for their support and valuables discussions. We would also like to thank the Dean of School of Earth, Energy, and Environmental Sciences at Stanford University, Prof. Steve Graham, for funding.
 
@@ -200,39 +287,7 @@ We would like to thank the Stanford Rock Physics & Borehole Geophysics Project, 
 
 9. License
 
-BSD 3-Clause License
+BSD 3-Clause License. The full text is in the file LICENSE; NOTICE.md lists the terms of this fork's changes and the third-party components.
 
 Copyright (c) 2018, Mustafa Al Ibrahim
-
 All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-
-modification, are permitted provided that the following conditions are met:
-
-* Redistributions of source code must retain the above copyright notice, this
-
-  list of conditions and the following disclaimer.
-
-* Redistributions in binary form must reproduce the above copyright notice,
-
-  this list of conditions and the following disclaimer in the documentation
-
-  and/or other materials provided with the distribution.
-
-* Neither the name of the copyright holder nor the names of its
-
-  contributors may be used to endorse or promote products derived from
-
-  this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

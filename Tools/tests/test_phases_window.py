@@ -4,7 +4,8 @@
 
 Everything that moves grains or the container runs once per physics step, so the frame rate
 (30 per second in batch mode, the screen's rate in a window) does not change the run. The
-windowed run opens a small window for about half a minute; it needs a desktop session.
+windowed run opens a small window for about half a minute; it needs a desktop session and is
+skipped without a display or with PARTICULA_NO_WINDOW=1 (conftest.no_window_reason).
 """
 import json
 import os
@@ -54,7 +55,7 @@ def fraction(folder):
     return dn.whole_pack(load_pack(os.path.join(folder, "Results.dat"), quiet=True).inside()).fraction
 
 
-def test_window_and_batch_runs_agree(exe, tmp_path):
+def test_window_and_batch_runs_agree(exe, window, tmp_path):
     p = tapped()
     batch = run(exe, p, str(tmp_path / "batch"), psd=MONO, timeout=TIMEOUT, seed=31)
     assert not batch.timed_out and batch.exit_code == 0, batch.log_text()[-3000:]

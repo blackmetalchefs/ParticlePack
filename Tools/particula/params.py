@@ -2,9 +2,13 @@
 
 A parameter file is `Key = Value` lines; lines starting with `-` and blank lines are comments.
 The file's lines and their order are kept, so an edited file differs only where it was edited.
+Lines are split on newline only (a carriage return before it is dropped), as the program does, so
+a value holding another line-break character (form feed, U+2028, ...) survives a load and save.
+Numbers are written as plain decimals, also numpy scalars (`0.1`, never `np.float64(0.1)`).
 """
 from __future__ import annotations
 
+import numbers
 import os
 from typing import Iterator
 
@@ -18,8 +22,8 @@ class Params:
     # -- reading ---------------------------------------------------------
     @classmethod
     def load(cls, path: str) -> "Params":
-        with open(path, encoding="utf-8-sig") as fh:
-            return cls(fh.read().splitlines())
+        with open(path, encoding="utf-8-sig", newline="") as fh:
+            return cls(split_lines(fh.read()))
 
     @classmethod
     def template(cls) -> "Params":
@@ -88,11 +92,41 @@ class Params:
         return path
 
 
+def split_lines(text: str) -> list[str]:
+    """Lines of `text` split on newline only, a trailing carriage return removed from each (the
+    program's rule). A final newline does not start an extra line."""
+    if text == "":
+        return []
+    if text.endswith("\n"):
+        text = text[:-1]
+    return [ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n")]
+
+
+def _is_bool(value) -> bool:
+    # bool, numpy.bool_ (not a numbers.Number), or a 0-d array of booleans
+    return isinstance(value, bool) or getattr(getattr(value, "dtype", None), "kind", None) == "b"
+
+
+def fmt_number(value) -> str:
+    """A number as the program reads it: `True`/`False` for booleans, a plain integer for
+    integers, `repr(float(x))` for other reals. Subclasses (numpy scalars) are converted first,
+    so their own repr (`np.float64(0.1)`) never reaches a file."""
+    if _is_bool(value):
+        return "True" if bool(value) else "False"
+    if isinstance(value, numbers.Integral):
+        return str(int(value))
+    if isinstance(value, numbers.Real):
+        return repr(float(value))
+    raise TypeError(f"not a number: {value!r}")
+
+
 def _fmt(value) -> str:
-    if isinstance(value, bool):
-        return "True" if value else "False"
+    if _is_bool(value) or isinstance(value, numbers.Real):
+        return fmt_number(value)
+    if hasattr(value, "tolist") and not isinstance(value, (str, bytes)):
+        value = value.tolist()          # numpy array
+        if not isinstance(value, list):
+            return _fmt(value)
     if isinstance(value, (list, tuple)):
         return "[" + " ".join(_fmt(v) for v in value) + "]"
-    if isinstance(value, float):
-        return repr(value)
     return str(value)

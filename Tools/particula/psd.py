@@ -36,8 +36,8 @@ Writing
 order mark and a final newline, with proportions normalised to sum 1 and zero rows dropped.
 Reason: the 1.3 program's normalizePDF skips the LAST array row, and its reader turns the text
 after the final newline into a (0, 0) row, so a file that ends with a newline and sums to 1 is
-read as written. `read_psd` accepts a UTF-8 byte order mark, blank lines, CRLF and lines starting
-with `-` (comments, as the program does).
+read as written. `read_psd` accepts a UTF-8 byte order mark, blank lines, CRLF and comment lines:
+after trimming, a line starting with `-` not followed by a digit or `.` (as the program does).
 
 JSON input for `python -m particula.psd make`
 ---------------------------------------------
@@ -80,6 +80,8 @@ Command line (run from Tools/)
     python -m particula.psd make input.json --unit-um 45 --out PDFs/Mix.txt
     python -m particula.psd describe PDFs/Mix.txt --unit-um 45
     python -m particula.psd compare Output1/Results.dat PDFs/Mix.txt --requested 6000
+        [--multiplier M] [--offset A] [--volume-proportion]   # the grain's PDF Multiplier,
+                                    # PDF Offset and the run's Use Volume Proportion = True
 """
 from __future__ import annotations
 
@@ -384,23 +386,25 @@ def from_json(spec: dict, unit_um: float | None = None, base_dir: str = ".") -> 
 # ---------------------------------------------------------------------------------------------
 # Reading and writing
 def _lines(path):
-    with open(path, encoding="utf-8-sig") as fh:
-        return fh.read().splitlines()
+    """The file's lines, split on newline only, as the program splits them."""
+    from .params import split_lines
+    with open(path, encoding="utf-8-sig", newline="") as fh:
+        return split_lines(fh.read())
 
 
 def read_psd(path: str, unit_um: float | None = None) -> PSD:
     """Read a PSD file the way the program does, with the lab build's additions.
 
-    A byte order mark, CRLF and blank (or whitespace-only) lines are accepted. A line is a
-    comment only when its first character is `-` (an indented " - note" is an error, as in the
-    program). Numbers must be plain decimals: no `_`, nan or inf. A row with proportion exactly 0
+    A byte order mark, CRLF and blank (or whitespace-only) lines are accepted. Each line is
+    trimmed first, as in the program, so an indented " - note" is a comment too. Numbers must be plain decimals: no `_`, nan or inf. A row with proportion exactly 0
     is legal whatever its diameter and is dropped (the files shipped with 1.3 pad their tables
     with `0,0` and `-0.01,0` rows). A negative proportion, or a diameter <= 0 with a positive
     proportion, is an error. A line starting with `-` is a comment unless a digit or `.` follows;
     then it is a row under the same rules. Every error names the file and line number."""
     d, p = [], []
     for n, line in enumerate(_lines(path), 1):
-        if not line.strip():
+        line = line.strip()
+        if not line:
             continue
         if line.startswith("-") and not (len(line) > 1 and (line[1].isdigit() or line[1] == ".")):
             continue
@@ -536,26 +540,51 @@ def size_class_edges(psd: PSD, max_classes: int = 12) -> np.ndarray:
     return e
 
 
+def sampled_rows(psd: PSD, *, multiplier: float = 1.0, offset: float = 0.0,
+                 volume_proportion: bool = False) -> PSD:
+    """The rows the program samples for one grain group, as number shares.
+
+    The program (Distribution.cs) normalises the file's proportions; with
+    `Use Volume Proportion = True` it reads them as volume shares and converts them to number
+    shares, p_j / d_j**3 renormalised, using the diameters as written in the file; then it
+    multiplies every diameter by `PDF Multiplier` and adds `PDF Offset`, in that order. So the
+    conversion does not see the multiplier or the offset.
+    """
+    multiplier = _real(multiplier, "multiplier", positive=True)
+    offset = _real(offset, "offset")
+    q = psd.normalised()
+    share = q.proportions
+    if volume_proportion:
+        share = share / q.diameters ** 3
+        share = share / share.sum()
+    d = q.diameters * multiplier + offset
+    if np.any(d <= 0):
+        raise ValueError(f"PDF Offset {offset:g} makes a diameter {d.min():g} (0 or less)")
+    return PSD(d, share, q.unit_um)
+
+
 def compare_pack(saved_diameters, psd: PSD, requested: int, *, edges=None,
-                 max_classes: int = 12, multiplier: float = 1.0) -> dict:
+                 max_classes: int = 12, multiplier: float = 1.0, offset: float = 0.0,
+                 volume_proportion: bool = False) -> dict:
     """Expected and saved grain counts by size class.
 
     expected = requested * number share of the class; sd = sqrt(requested * P * (1 - P)), the
     sampling spread of the class count under random deposition (multinomial draw of `requested`
     grains); shortfall = expected - saved; z = shortfall / sd. A class whose z is well above 2 to
-    3 lost more grains than sampling explains. multiplier: the grain's `PDF Multiplier`.
+    3 lost more grains than sampling explains. multiplier, offset: the grain's `PDF Multiplier`
+    and `PDF Offset`; volume_proportion: `Use Volume Proportion` (see sampled_rows). Only one
+    grain group is compared: with several groups or beds, pass each group's saved grains.
     saved_diameters: array, or the path of a Results.dat.
     """
     if isinstance(saved_diameters, (str, os.PathLike)):
         saved_diameters = read_results_diameters(saved_diameters)
     s = _reals(saved_diameters, "saved diameters")
     requested = int(_real(requested, "requested", positive=True))
-    multiplier = _real(multiplier, "multiplier", positive=True)
     if isinstance(max_classes, bool) or not isinstance(max_classes, (int, np.integer)) or max_classes < 1:
         raise ValueError(f"max_classes must be a whole number of at least 1, not {max_classes!r}")
-    q = psd.normalised()
-    d = q.diameters * multiplier
-    scaled = PSD(d, q.proportions, q.unit_um)
+    scaled = sampled_rows(psd, multiplier=multiplier, offset=offset,
+                          volume_proportion=volume_proportion)
+    d = scaled.diameters
     e = np.asarray(edges, dtype=float) if edges is not None else size_class_edges(scaled, max_classes)
     cls_psd = np.clip(np.searchsorted(e, d, side="right") - 1, 0, len(e) - 2)
     cls_saved = np.clip(np.searchsorted(e, s, side="right") - 1, 0, len(e) - 2)
@@ -563,7 +592,7 @@ def compare_pack(saved_diameters, psd: PSD, requested: int, *, edges=None,
     near = np.abs(s[:, None] / ud[None, :] - 1).min(axis=1) if len(s) else np.array([])
     table = []
     for k in range(len(e) - 1):
-        P = float(q.proportions[cls_psd == k].sum())
+        P = float(scaled.proportions[cls_psd == k].sum())
         n_saved = int(np.sum(cls_saved == k))
         if P == 0 and n_saved == 0:
             continue
@@ -620,7 +649,10 @@ def main(argv=None) -> int:
     c.add_argument("file")
     c.add_argument("--requested", type=int, required=True)
     c.add_argument("--unit-um", type=float)
-    c.add_argument("--multiplier", type=float, default=1.0)
+    c.add_argument("--multiplier", type=float, default=1.0, help="the grain's PDF Multiplier")
+    c.add_argument("--offset", type=float, default=0.0, help="the grain's PDF Offset")
+    c.add_argument("--volume-proportion", action="store_true",
+                   help="the run had Use Volume Proportion = True (file rows are volume shares)")
     c.add_argument("--classes", type=int, default=12)
     a = ap.parse_args(argv)
     try:
@@ -637,7 +669,8 @@ def main(argv=None) -> int:
         else:
             psd = read_psd(a.file, a.unit_um)
             res = compare_pack(a.results, psd, a.requested, max_classes=a.classes,
-                               multiplier=a.multiplier)
+                               multiplier=a.multiplier, offset=a.offset,
+                               volume_proportion=a.volume_proportion)
             print(format_compare(res, a.unit_um))
     except (ValueError, TypeError, OSError, KeyError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)

@@ -4,6 +4,9 @@ Every test here fails on the 1.3 build: it has no -params/-project/-seed and wri
 Grains that fall out of the container are a known 1.3 problem, so saved < requested is allowed.
 """
 import os
+import shutil
+
+import pytest
 
 from particula.params import Params
 from particula.runner import run
@@ -26,7 +29,7 @@ def grains(result):
 
 def test_params_and_project_options_and_log_lines(exe, tmp_path):
     # Project Folder Path points nowhere: only -project makes the PSD and save folders resolve
-    p = small(150, **{"Project Folder Path": "Z:/no/such/folder/"})
+    p = small(150, **{"Project Folder Path": str(tmp_path / "no" / "such" / "folder") + "/"})
     r = run(exe, p, str(tmp_path), psd={"Mono": [(1.0, 1.0)]}, timeout=240, seed=5)
     assert not r.timed_out and r.exit_code == 0, r.log_text()[-2000:]
     assert r.saved
@@ -44,20 +47,27 @@ def test_params_and_project_options_and_log_lines(exe, tmp_path):
     assert r.events("DONE") == [{"code": "0"}]
 
 
-def test_without_params_reads_data_folder_parameters(exe, tmp_path):
-    # legacy=True: the file goes to <exe>_Data/Parameters.txt and no -params is passed.
-    # That file belongs to the build under test, so put the original back afterwards.
-    data_file = os.path.join(os.path.splitext(exe)[0] + "_Data", "Parameters.txt")
-    original = open(data_file, "rb").read() if os.path.exists(data_file) else None
+def copy_of_build(exe, dest):
+    """Copy the folder holding the program to dest and return the copy's program path. Skips the
+    test when the folder is too large to copy or the copy fails, so the build under test is never
+    written into."""
+    folder = os.path.dirname(os.path.abspath(exe))
+    size = sum(os.path.getsize(os.path.join(d, f)) for d, _, files in os.walk(folder) for f in files)
+    if size > 2 * 1024 ** 3:
+        pytest.skip(f"the build folder {folder} holds {size / 1024 ** 3:.1f} GB; not copied")
     try:
-        r = run(exe, small(120), str(tmp_path), psd={"Mono": [(1.0, 1.0)]}, timeout=240, legacy=True)
-    finally:
-        if original is None:
-            if os.path.exists(data_file):
-                os.remove(data_file)
-        else:
-            with open(data_file, "wb") as fh:
-                fh.write(original)
+        shutil.copytree(folder, dest)
+    except OSError as exc:
+        pytest.skip(f"could not copy the build folder {folder}: {exc}")
+    return os.path.join(dest, os.path.basename(exe))
+
+
+def test_without_params_reads_data_folder_parameters(exe, tmp_path):
+    # legacy=True: the file goes to <exe name without extension>_Data/Parameters.txt (the same
+    # rule for Particula.exe and Particula.x86_64) and no -params is passed. The runner writes that
+    # file into the build, so the test runs a copy of the build, never the build under test.
+    copy = copy_of_build(exe, str(tmp_path / "build"))
+    r = run(copy, small(120), str(tmp_path / "work"), psd={"Mono": [(1.0, 1.0)]}, timeout=240, legacy=True)
     assert not r.timed_out and r.exit_code == 0, r.log_text()[-2000:]
     start = r.events("START")[0]
     assert start["params"].replace("\\", "/").endswith("_Data/Parameters.txt")

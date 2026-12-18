@@ -277,7 +277,7 @@ def test_mean_number_is_weighted():
 
 
 @pytest.mark.parametrize("text,msg", [
-    (" - indented note\n1,1\n", "line 1"),
+    ("  -2,0.5\n1,1\n", "line 1: diameter"),     # indented, and '-' then a digit: a row
     ("1_0,0.5\n", "line 1"),
     ("1,1\n0,0.5\n", "line 2: diameter"),
     ("1,1\n-2,0.5\n", "line 2: diameter"),
@@ -345,3 +345,56 @@ def test_weights_typed_as_rounded_percentages_are_rescaled():
     assert sum(rounded.proportions) == pytest.approx(1.0, rel=TOL)
     with pytest.raises(ValueError, match="sum to"):
         P.from_cuts([P.Cut(0.33, [1.0]), P.Cut(0.33, [2.0]), P.Cut(0.33, [4.0])], 1)
+
+
+# --- release review A4: an indented comment, as the program reads it ---------------------------
+def test_indented_comment_is_a_comment_as_in_the_program(tmp_path):
+    # the program trims each line, then a leading '-' not followed by a digit or '.' is a comment
+    f = tmp_path / "p.txt"
+    f.write_text(" - indented note\n\t-tab note\n  1,1\n")
+    assert P.read_psd(str(f)).rows == [(1.0, 1.0)]
+
+
+# --- release review A7: PDF Offset and Use Volume Proportion ---------------------------------
+def test_sampled_rows_apply_volume_conversion_then_multiplier_then_offset():
+    # File rows d = 1 and 2 with proportions 0.5, 0.5. As volume shares the number shares are
+    # 0.5/1 : 0.5/8 = 8/9 : 1/9, from the FILE diameters. Then d * 2 + 0.5 = 2.5 and 4.5.
+    # (Converting with the final diameters would give 4.5^3 : 2.5^3 = 0.854 : 0.146 instead.)
+    rows = P.sampled_rows(P.PSD([1.0, 2.0], [0.5, 0.5]), multiplier=2.0, offset=0.5,
+                          volume_proportion=True)
+    assert list(rows.diameters) == [2.5, 4.5]
+    assert rows.proportions == pytest.approx([8 / 9, 1 / 9], rel=TOL)
+
+
+def test_compare_pack_with_offset_and_volume_proportion():
+    # 90 requested; shares 8/9 and 1/9 -> expected 80 and 10, sd sqrt(90 * 8/9 * 1/9) = sqrt(80/9).
+    # Saved 80 grains of 2.5 and 7 of 4.5 -> shortfalls 0 and 3; no saved diameter is off a row.
+    psd = P.PSD([1.0, 2.0], [0.5, 0.5])
+    saved = np.array([2.5] * 80 + [4.5] * 7)
+    res = P.compare_pack(saved, psd, 90, multiplier=2.0, offset=0.5, volume_proportion=True)
+    small, large = res["classes"]
+    assert (small["expected"], small["saved"]) == (pytest.approx(80, rel=TOL), 80)
+    assert (large["expected"], large["saved"]) == (pytest.approx(10, rel=TOL), 7)
+    assert large["sd"] == pytest.approx(math.sqrt(80 / 9), rel=TOL)
+    assert res["unmatched"] == 0
+    # number proportions, no offset: expected 45 and 45, and every saved grain is off a row
+    plain = P.compare_pack(saved, psd, 90)
+    assert [c["expected"] for c in plain["classes"]] == [45.0, 45.0]
+    assert plain["unmatched"] == 87
+
+
+def test_offset_that_makes_a_diameter_zero_is_refused():
+    with pytest.raises(ValueError, match="PDF Offset"):
+        P.compare_pack(np.array([1.0]), P.PSD([1.0, 2.0], [1, 1]), 2, offset=-1.0)
+
+
+def test_cli_compare_takes_offset_and_volume_proportion(tmp_path, capsys):
+    psd_file = P.write_psd(str(tmp_path / "p.txt"), [(1.0, 0.5), (2.0, 0.5)])
+    res = tmp_path / "Results.dat"
+    res.write_text("Name ScaleX\n" + "".join(f"B1-G1-I{i} {d}\n" for i, d in
+                                              enumerate([2.5] * 80 + [4.5] * 10)))
+    assert P.main(["compare", str(res), psd_file, "--requested", "90", "--multiplier", "2",
+                   "--offset", "0.5", "--volume-proportion"]) == 0
+    out = capsys.readouterr().out
+    assert "saved diameters not within 0.1% of a PSD row: 0" in out
+    assert " 80.0 " in out and " 10.0 " in out

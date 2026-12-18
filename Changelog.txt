@@ -29,3 +29,36 @@ Addition:
 - Added Cube grains. No parameters are needed.
 - Added DeformedCube grains. The parameters for these are similar to the realistic grains.
 ===================================================================================================
+Version 1.3
+
+Changes:
+- Deal with non-US number formats (from the upstream release title; see the MosGeo/ParticlePack v1.3 release).
+========================================================================================================
+Version 1.4-fl (fork of MosGeo/ParticlePack 1.3; not released by the original author)
+
+Breaking changes:
+- Parameter files are checked strictly. A key that appears twice, a key the program does not know, a value that does not parse (a decimal for a whole-number setting, a colour with fewer than four numbers, a number or list for a named choice) and out-of-range values stop the run with exit code 2.
+- Named choices take exactly one name, in any letter case: Container Type (Box, Cylinder), Type (Sphere, Realistic, Cube, DeformedCube), Deposition Type (Random, FiningUpward, CoarseningUpward), Friction/Bounce Combine (Average, Minimum, Maximum, Multiply), Color Type (Base, Secondary, Size, Random).
+- Without a window (-batchmode), Save Rock Automatically = False is an error and Exit Automatically = False is treated as True.
+- Exact Vertical Creation and Disappear At Bottom were read the wrong way round in 1.3; each now sets its own behaviour.
+- PSD files: a row that does not parse, a negative proportion, or a positive proportion with a diameter of 0 or less is an error (exit code 3) naming the file and line. The last row of a file is now normalised with the others.
+- The pack is left to settle before it is saved (Settle Max Time, default 30 simulated seconds; 0 gives the 1.3 behaviour).
+- Results.dat positions are in the container's rest frame (1.3 wrote world coordinates).
+- Shake Transversely / Shake Rotationally shake around the rest position and stop when deposition ends.
+- Deposition Rate Per Sec is capped at one grain per Fixed Delta Time x Time Scale of simulated time, the rate 1.3 really reached.
+
+Fixes:
+- Grains no longer leak through the container. 1.3 lost 6 to 9 % of the grains of an ordinary run, mostly fine grains passing through the cylinder floor in one physics step, and more with shaking. Every grain is now kept inside the floor, wall and closed lid; the side wall gets the container's friction and bounciness and continues above the rim.
+- A shaken container no longer drifts away from its rest position.
+- Random Seed = 0 gives different seeds to runs started at the same moment.
+
+Additions:
+- Command line: -params, -project, -seed; exit codes 0, 2, 3, 4, 5; PARTICULA log lines (START, PHASE, LOST, SAVED, ERROR, DONE).
+- New optional keys: Random Seed, Settle Max Time, Settle Speed Threshold, Settle Hold Time, Max Run Time, Save Poured State, Tap Count, Tap Height, Tap Rate, Shake After Deposition, Shake Frequency, Shake Duration, Lid During Agitation.
+- Run order: deposit, settle, tap, shake, settle again, save.
+- New output: RunInfo.json (seed, container size, grains requested, saved and lost by route, settled, overfilled, phases, parameters) and Results_poured.dat.
+- PSD files accept a byte order mark, blank lines and Windows line endings; rows with proportion 0 are skipped.
+- Command-line builds for Windows and Linux (Source/Assets/Editor/BuildScript.cs, Unity 2020.3.48f1, Mono).
+- Python tools in Tools/particula (parameter files, running the program, reading results, packing fraction, PSD files from sieve cuts) with tests in Tools/tests.
+- docs/FANG_LAB_SPEC.md: the full reference for the changes above.
+========================================================================================================

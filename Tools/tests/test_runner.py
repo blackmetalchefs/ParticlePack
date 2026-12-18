@@ -1,0 +1,46 @@
+"""particula.runner without the program: a stand-in executable (this Python, which refuses the
+program's options and exits 2) shows what the runner reports for a failed run."""
+import os
+import sys
+
+from particula.params import Params
+from particula.runner import OUTPUT_FILES, RunResult, run
+
+
+def test_failed_run_in_a_reused_folder_is_not_reported_as_saved(tmp_path):
+    # Release review A1: an earlier run's pack in the same save folder was reported as this
+    # run's (saved True, results_path pointing at the old pack).
+    out = tmp_path / "Output1"
+    out.mkdir()
+    for name in OUTPUT_FILES:
+        (out / name).write_text("from an earlier run")
+    r = run(sys.executable, Params.template(), str(tmp_path), timeout=60)
+    assert r.exit_code not in (None, 0)
+    assert not r.saved and not r.poured_saved
+    assert [n for n in OUTPUT_FILES if (out / n).exists()] == []
+
+
+def test_saved_needs_exit_code_0(tmp_path):
+    (tmp_path / "Results.dat").write_text("x")
+    (tmp_path / "Results_poured.dat").write_text("x")
+    for code, saved in ((0, True), (3, False), (5, False), (None, False)):
+        r = RunResult(code, code is None, 1.0, str(tmp_path), str(tmp_path), "")
+        assert r.saved is saved
+        assert r.poured_saved                       # a poured pack is valid even after exit 5
+    assert RunResult(0, False, 1.0, str(tmp_path), str(tmp_path / "none"), "").saved is False
+
+
+def test_window_tests_skip_without_a_display(monkeypatch):
+    from conftest import no_window_reason
+    for name in ("DISPLAY", "WAYLAND_DISPLAY", "PARTICULA_NO_WINDOW"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert "no display" in no_window_reason()
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    assert no_window_reason() is None
+    monkeypatch.setenv("PARTICULA_NO_WINDOW", "1")
+    assert no_window_reason() == "PARTICULA_NO_WINDOW=1"
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert no_window_reason() == "PARTICULA_NO_WINDOW=1"
+    monkeypatch.delenv("PARTICULA_NO_WINDOW")
+    assert no_window_reason() is None
