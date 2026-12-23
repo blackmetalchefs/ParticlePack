@@ -221,3 +221,58 @@ program read its path from the environment variable `PARTICULA_EXE` and are skip
 Tests that open a window are skipped when `PARTICULA_NO_WINDOW=1`, or on Linux without `DISPLAY` or
 `WAYLAND_DISPLAY`. `Tools/requirements.txt` lists the Python requirements.
 No lab measurement data goes in this repository: tests use made-up data.
+
+## 9. In progress: tap-density physics, powder cards, irregular grains
+
+This section fixes the NAMES that three pieces of work in progress share, so they fit together.
+Behaviour described here is a target until the work is merged; the sections above describe what
+the program does today.
+
+### 9.1 Contact Parameters (new section of the parameter file)
+
+Version 1.3's physics has sliding friction and bounciness only. Real powder pours looser than
+that model does, because grains also resist rolling and fine grains stick to each other.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| Rolling Resistance | number | 0 | Coefficient of rolling resistance between touching grains and between a grain and the container: a torque opposing rolling, of size coefficient x reduced radius x normal force. 0 gives the 1.3 behaviour |
+| Cohesion | number | 0 | Attraction between two touching grains: pull-off force divided by their reduced radius R1 R2 / (R1 + R2), in simulation force per simulation length (grain against a flat wall: reduced radius = R). 0 gives the 1.3 behaviour |
+| Cohesion Range | number | 0.02 | Gap between two grain surfaces, in simulation units, over which the attraction falls to zero |
+
+Because weight grows with size cubed and the attraction with size, the same `Cohesion` makes fine
+grains sticky and leaves coarse grains free-flowing: the ratio of the two (the Bond number) is what
+the value sets. The Python tools convert a physical value to simulation units (section 9.4).
+
+### 9.2 Tapping to a plateau (additions to Agitation Parameters)
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| Tap Until Plateau | boolean | False | Keep tapping until the packing fraction stops rising; `Tap Count` is then the most taps allowed |
+| Tap Plateau Change | number | 0.002 | The plateau is reached when the packing fraction has risen by less than this fraction of itself over the last `Tap Plateau Window` taps |
+| Tap Plateau Window | integer | 10 | Number of taps the change is measured over |
+
+During tapping the program logs `PARTICULA TAP n=<taps so far> height=<pack height> fraction=<packing fraction>`
+at least once every `Tap Plateau Window` taps and writes `TapCurve.csv` (columns `tap,height,fraction`)
+in the save folder. RunInfo.json gains `poured_fraction`, `final_fraction`, `taps_done` and
+`tap_plateau_reached`. The fractions are whole-container values computed by the program from grain
+volumes and the pack height; the Python tools remain the reference for packing fractions.
+
+### 9.3 Grain types
+
+`Bed x Grain y Type` today accepts `Sphere`, `Realistic` (a sphere deformed by noise, convex),
+`Cube` and `DeformedCube`. Planned: `Polyhedron` (an angular convex grain, for fractured or milled
+powder) and `Clump` (several overlapping spheres moving as one grain, for satellites, agglomerates
+and dented shapes). Shape settings go in `Bed x Grain y Parameters` as `Name = value` pairs, as the
+Realistic type's do. Whatever the type, the PSD diameter is the diameter of the sphere of equal
+volume, and Results.dat's `Volume` column is the grain's true volume, so packing fractions can be
+computed for any type.
+
+### 9.4 Python tools
+
+| Module | Holds |
+|---|---|
+| `card.py` | A powder card: one text file naming the powders, their weight shares, the material density and what to run. Builds the PSD and parameter files, runs the seeds, returns the results |
+| `importers.py` | Read size data as instruments and people produce it: laser-diffraction exports, sieve weights, lists of measured diameters |
+| `library.py` | A folder of powders, each stored once with its size data and density, used by name in cards |
+| `report.py` | The tap-density report of a card: poured and tapped density in g/cm3 and as fractions, Hausner ratio, the tap curve, spread over seeds, and warnings |
+| `physical.py` | Convert physical values (microns, kg/m3, a Hamaker constant or surface energy) to simulation units and back |
