@@ -294,6 +294,14 @@ public class Containment : MonoBehaviour
         return Array.IndexOf(args, "-testOptions") >= 0 && Array.IndexOf(args, "-containmentOff") >= 0;
     }
 
+    // The lid mesh's lowest point in the lid's own frame (the mesh never changes: read once)
+    float lidMeshUnder = float.NaN;
+    float LidMeshUnder()
+    {
+        if (float.IsNaN(lidMeshUnder)) lidMeshUnder = ops.Lid.GetComponent<MeshFilter>().sharedMesh.bounds.min.y;
+        return lidMeshUnder;
+    }
+
     //===================================================================
     IEnumerator AfterEachStep()
     {
@@ -301,7 +309,14 @@ public class Containment : MonoBehaviour
         while (true)
         {
             yield return wait;
-            Contain();
+            if (FrameCost.On)
+            {
+                long c0 = FrameCost.Now();
+                if (FrameCost.lastFixedEnd != 0) { FrameCost.physics += c0 - FrameCost.lastFixedEnd; }
+                Contain();
+                FrameCost.contain += FrameCost.Now() - c0;
+            }
+            else { Contain(); }
         }
     }
 
@@ -322,7 +337,7 @@ public class Containment : MonoBehaviour
         if (c.ops.Lid != null)
         {
             Transform lid = c.ops.Lid.transform;
-            float under = lid.GetComponent<MeshFilter>().sharedMesh.bounds.min.y;
+            float under = c.LidMeshUnder();
             lidUnder = c.transform.InverseTransformPoint(lid.TransformPoint(new Vector3(0, under, 0))).y * c.transform.lossyScale.y;
         }
         return true;
@@ -369,7 +384,7 @@ public class Containment : MonoBehaviour
         if (ops.Lid != null)
         {
             Transform lid = ops.Lid.transform;
-            float under = lid.GetComponent<MeshFilter>().sharedMesh.bounds.min.y;
+            float under = LidMeshUnder();
             lidY = transform.InverseTransformPoint(lid.TransformPoint(new Vector3(0, under, 0))).y * transform.lossyScale.y;
         }
 

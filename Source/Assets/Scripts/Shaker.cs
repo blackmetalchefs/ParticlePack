@@ -12,6 +12,7 @@ public class Shaker
 {
     public GameObject container;
     public Rock rock;
+    Rigidbody body;                 // the container's, once it has one (Place)
 
 
     System.Random jitterRandom = new System.Random(1);
@@ -131,11 +132,16 @@ public class Shaker
 
     //===================================================================
     // Move the container to a new pose at the end of this physics step (cemented beds follow in
-    // FollowCementedBeds)
+    // FollowCementedBeds). Nothing moves until the container has its Rigidbody: it builds its walls and
+    // body in its own Start, which can come after the first physics steps (one grain shaken, or a jump
+    // every step at Time Scale 1 or below). Every call before that threw a NullReferenceException, so a
+    // run that worked before moves exactly as before.
     void Place(Vector3 position, Quaternion rotation)
     {
-        container.GetComponent<Rigidbody>().MovePosition(position);
-        container.GetComponent<Rigidbody>().MoveRotation(rotation);
+        if (body == null) { body = container.GetComponent<Rigidbody>(); }
+        if (body == null) { return; }
+        body.MovePosition(position);
+        body.MoveRotation(rotation);
         targetPosition = position;
         targetRotation = rotation;
         targetKnown = true;

@@ -151,12 +151,18 @@ def write_psd(folder: str, name: str, rows) -> str:
 
 def run(exe: str, params: Params | str, workdir: str, *, psd: dict | None = None,
         timeout: float = 600, legacy: bool = False, seed: int | None = None,
-        extra_args: list[str] | None = None) -> RunResult:
+        extra_args: list[str] | None = None, workers: int | None = 1) -> RunResult:
     """Run the program once in `workdir` and wait for it.
 
     params: a Params object, or the path of a parameter file.
     psd: {name: [(diameter, proportion), ...]} files to write into the PSD folder first.
     timeout: wall-clock seconds; at the limit the process is killed and timed_out is True.
+    workers: job worker threads of the Unity player (its -job-worker-count option); None leaves the
+        choice to the program. The player starts one worker per logical core, and runs sharing a
+        machine then fight over the cores: one worker per run is several times faster and gives the
+        same files. The program limits itself to one without a window, but threads the player made
+        before that keep running, so the option at start-up is faster still. An explicit
+        -job-worker-count in extra_args wins.
     """
     exe = os.path.abspath(exe)
     p = params if isinstance(params, Params) else Params.load(params)
@@ -188,6 +194,8 @@ def run(exe: str, params: Params | str, workdir: str, *, psd: dict | None = None
         if seed is not None:
             args += ["-seed", str(seed)]
     args += extra_args or []
+    if workers is not None and "-job-worker-count" not in args:
+        args += ["-job-worker-count", str(int(workers))]
 
     start = time.monotonic()
     proc = subprocess.Popen(args, cwd=workdir)

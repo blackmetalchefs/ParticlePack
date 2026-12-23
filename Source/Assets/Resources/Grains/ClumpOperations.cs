@@ -13,12 +13,16 @@ public class ClumpOperations : ShapedGrain
 
     void Start()
     {
+        SetBody();
+    }
+
+    protected override void ApplyBody()
+    {
         UpdateGrainProperties();
         Rigidbody rb = GetComponent<Rigidbody>();
         rb.centerOfMass = Vector3.zero;
         float s = MadeScale().x;
         rb.inertiaTensor = unitInertia * (rb.mass * s * s);
         rb.inertiaTensorRotation = inertiaRotation;
-        ReportBody();
     }
 }

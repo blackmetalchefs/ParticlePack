@@ -90,16 +90,8 @@ public class ContainerOperations : MonoBehaviour {
     }
     //===================================================================
 
-    void OnCollisionEnter(Collision collision)
-    {
-        if (collision.contacts[0].thisCollider.tag == "ContainerBottom")
-        {
-            if (collision.gameObject.GetComponent<GrainOperations>().disappearAtBottom == true)
-            {
-                collision.gameObject.SetActive(false);
-            }
-        }
-   }
+    // Disappear At Bottom: DisappearAtBottom.cs, added to the container only when a grain group has it
+    // (a collision callback here would make the engine report every grain's contact with the container)
 
 
     // Overides

@@ -26,6 +26,7 @@ public class BuildWorld : MonoBehaviour {
     PhysicMaterialCombine containerBounceCombine = PhysicMaterialCombine.Average;
 
     GameObject Container;
+    bool containerBuilt = false;
     GameObject userCamera;
     public Color backgroundColor = Color.black;
     bool isContainerVisible = true;
@@ -175,13 +176,19 @@ public class BuildWorld : MonoBehaviour {
 
 
         Application.runInBackground = true;
-        Application.targetFrameRate = TargetFrameRate;
 
         // Load configuration file (always when -params is given)
         if (autoLoadConfigFile == true || GetCommandLineValue("-params") != null)
         {
             LoadConfigurationFile();
         }
+        // The file's Target Frame Rate, in a window (batch mode: no cap, below). The engine ignores the
+        // cap while vSync is on, and the project's quality settings turn vSync on, so it goes off here.
+        // 1.3 and the builds before this one set the cap before the file was read and left vSync on:
+        // a window ran at the screen's refresh rate (about 56 frames per second measured here),
+        // a batch run at the scene's 30, whatever the file said.
+        QualitySettings.vSyncCount = 0;
+        Application.targetFrameRate = TargetFrameRate;
 
         // Command-line options override the file
         string projectArgument = GetCommandLineValue("-project");
@@ -198,6 +205,11 @@ public class BuildWorld : MonoBehaviour {
         // Batch mode has nobody to press F5 or close the window
         if (Application.isBatchMode == true)
         {
+            // Nobody watches the frames either: no frame-rate cap and no vSync, so the run goes as fast
+            // as the machine allows (each frame still Time Scale physics steps: OnValidate)
+            Application.targetFrameRate = -1;
+            QualitySettings.vSyncCount = 0;
+            Debug.Log("Batch mode: Target Frame Rate = " + TargetFrameRate.ToString(CultureInfo.InvariantCulture) + " is not applied (no frame-rate cap, no vSync)");
             if (saveRockAutomatically == false)
             {
                 throw new ParameterException("Save Rock Automatically = False: in batch mode nothing would be saved");
@@ -293,6 +305,14 @@ public class BuildWorld : MonoBehaviour {
         ContainerPrefab.GetComponent<ContainerOperations>().containerFrictionCombine = containerFrictionCombine;
         ContainerPrefab.GetComponent<ContainerOperations>().containerBounceCombine = containerBounceCombine;
         Container = Instantiate(ContainerPrefab);
+        // Disappear At Bottom: the container's collision callback, only when a group has the key on (a
+        // callback makes the engine report every contact with the container, in every step)
+        bool disappearAtBottom = false;
+        for (int b = 0; b < beds.Length; b++)
+        {
+            for (int g = 0; g < beds[b].grains.Length; g++) { if (beds[b].grains[g].disappearAtBottom) { disappearAtBottom = true; } }
+        }
+        if (disappearAtBottom) { Container.AddComponent<DisappearAtBottom>(); }
         containerRestPosition = Container.GetComponent<Transform>().position;
         containerRestRotation = Container.GetComponent<Transform>().rotation;
 
@@ -332,9 +352,17 @@ public class BuildWorld : MonoBehaviour {
     // Everything that moves grains or the container happens in FixedUpdate.
     void Update () {
         if (finished == true) { return; }
+        long c0 = 0;
+        if (FrameCost.On)
+        {
+            c0 = FrameCost.Now();
+            if (FrameCost.lastFrame != 0) { FrameCost.frameTicks += c0 - FrameCost.lastFrame; FrameCost.frames++; }
+            FrameCost.lastFrame = c0;
+        }
         try
         {
             UpdateRun();
+            if (FrameCost.On) { FrameCost.buildUpdate += FrameCost.Now() - c0; }
         }
         catch (Exception e)
         {
@@ -399,9 +427,11 @@ public class BuildWorld : MonoBehaviour {
     // FixedUpdate is called once per physics step, just before the step is simulated
     void FixedUpdate () {
         if (finished == true || rock == null) { return; }
+        long c0 = FrameCost.On ? FrameCost.Now() : 0;
         try
         {
             StepRun();
+            if (FrameCost.On) { long c1 = FrameCost.Now(); FrameCost.buildStep += c1 - c0; FrameCost.steps++; FrameCost.lastFixedEnd = c1; }
         }
         catch (Exception e)
         {
@@ -522,6 +552,14 @@ public class BuildWorld : MonoBehaviour {
     // Positions are compared only at the end of each window, so the cost per step stays low.
     bool StepSettle()
     {
+        // The container builds its walls in its own Start, which can come after the first physics step:
+        // a run whose deposition ends in that step (one grain) waits for the walls before it settles and
+        // saves (the save measures them). Every other run already has them here.
+        if (!containerBuilt)
+        {
+            if (Container.transform.Find("Bottom") == null) { return false; }
+            containerBuilt = true;
+        }
         bool speedRuleMet = false;
         if (windowGrains == null)
         {
@@ -541,6 +579,7 @@ public class BuildWorld : MonoBehaviour {
 
         if (RunState.Phase == "settle")
         {
+            RunState.PouredSettled = speedRuleMet;
             EndPhase();
             // The poured pack's height and fraction (PackMeasure.cs): tap 0 of the tap curve. Measured
             // before Results_poured.dat is saved (SavePoured measures after the lost-grain pass), so
@@ -820,6 +859,10 @@ public class BuildWorld : MonoBehaviour {
         Time.timeScale = TimeScale;
         Time.fixedDeltaTime = FixedDeltaTime;
         Time.maximumDeltaTime = Time.fixedDeltaTime;
+        // Batch mode runs frames as fast as it can (no frame-rate cap), so each frame advances the
+        // clock by exactly that cap: Time Scale physics steps per frame, as a capped frame always did.
+        // What counts frames (LostGrains' ConfirmFrames) then sees the same frames whatever the load.
+        if (Application.isBatchMode) { Time.captureDeltaTime = Time.maximumDeltaTime; }
 
         Physics.sleepThreshold = SleepThreshold;
         Physics.bounceThreshold = BounceThreshold;
@@ -966,7 +1009,7 @@ public class BuildWorld : MonoBehaviour {
         {
             string a = args[i];
             bool contactOption = Array.IndexOf(ContactPhysics.OptionNames, a) >= 0;
-            if (a != "-wallDiag" && a != "-launchGrain" && a != "-containmentOff" && contactOption == false) { continue; }
+            if (a != "-wallDiag" && a != "-launchGrain" && a != "-containmentOff" && a != "-frameCost" && contactOption == false) { continue; }
             if (allowed == false) { throw new ParameterException("command line " + a + " is a test option: add -testOptions to use it"); }
             string value = i + 1 < args.Length ? args[i + 1] : "";
             if (contactOption)
@@ -1045,30 +1088,48 @@ public class BuildWorld : MonoBehaviour {
     }
     //===================================================================
     // Contact parameters once the grain sizes are known (before the save folder is touched).
-    // Cohesion: the cohesion step ratio (ContactPhysics.StepRatio) above ContactPhysics.MaxStepRatio is
-    // exit 2, with the three ways back under it. Rolling Resistance: one line when a grain group gets
-    // none (only Sphere grains of uniform scale do).
+    // Cohesion: refused (exit 2) with a Polyhedron group; a group whose cohesion step ratio
+    // (ContactPhysics.Ratios) is above its own limit (ContactPhysics.StepRatioLimit) is exit 2, with the
+    // three ways back under it. Rolling Resistance: one line when a grain group gets none (only Sphere
+    // grains of uniform scale do).
     private void CheckContactParameters()
     {
-        string where; float size;
-        double s = ContactPhysics.StepRatio(beds, cohesion, cohesionRange, FixedDeltaTime, out where, out size);
-        RunState.CohesionStepRatio = s;
-        if (!double.IsNaN(s))
+        if (cohesion > 0)
         {
-            bool bouncy = containerBounciness > 0;
             for (int b = 0; b < beds.Length; b++)
             {
-                for (int g = 0; g < beds[b].grains.Length; g++) { if (beds[b].grains[g].bounciness > 0) { bouncy = true; } }
+                for (int g = 0; g < beds[b].grains.Length; g++)
+                {
+                    Grain grain = beds[b].grains[g];
+                    if (grain.Type != Grain.GrainType.Polyhedron || grain.grainCountGoal < 1) { continue; }
+                    throw new ParameterException("Cohesion = " + cohesion.ToString(CultureInfo.InvariantCulture) + " with Bed " + (b + 1) + " Grain " + (g + 1) + " ('" + grain.grainName
+                        + "'), a Polyhedron: cohesion between polyhedra is not supported (the pull at their corners and faces gains energy at any step ratio)."
+                        + " For cohesive angular grains use Type Clump (member spheres on one body), or set Cohesion to 0");
+                }
             }
-            float limit = ContactPhysics.StepRatioLimit(bouncy);
-            Debug.Log("Cohesion = " + cohesion.ToString(CultureInfo.InvariantCulture) + ": cohesion step ratio " + s.ToString("0.####", CultureInfo.InvariantCulture)
-                      + " (" + where + ", smallest size " + size.ToString(CultureInfo.InvariantCulture) + "), the limit is " + limit.ToString(CultureInfo.InvariantCulture));
-            if (s > limit)
+        }
+        bool bouncy = containerBounciness > 0;
+        for (int b = 0; b < beds.Length; b++)
+        {
+            for (int g = 0; g < beds[b].grains.Length; g++) { if (beds[b].grains[g].bounciness > 0) { bouncy = true; } }
+        }
+        ContactPhysics.StepRatios c = ContactPhysics.Ratios(beds, cohesion, cohesionRange, FixedDeltaTime, bouncy);
+        // The binding group's ratio and limit (the largest ratio / limit), so ratio <= limit in every accepted run
+        RunState.CohesionStepRatio = c.bind;
+        RunState.CohesionStepLimit = c.bindLimit;
+        if (!double.IsNaN(c.bind))
+        {
+            Debug.Log("Cohesion = " + cohesion.ToString(CultureInfo.InvariantCulture) + ": cohesion step ratio " + c.bind.ToString("0.####", CultureInfo.InvariantCulture)
+                      + " (" + c.bindWhere + ", smallest size " + c.bindSize.ToString(CultureInfo.InvariantCulture) + "), the limit is " + c.bindLimit.ToString(CultureInfo.InvariantCulture)
+                      + " for " + c.bindGrain.Type + " grains");
+            if (c.bind > c.bindLimit)
             {
-                double share = limit / s * (1 - 1e-4);    // a little inside, so the rounded numbers pass
+                double share = c.bindLimit / c.bind * (1 - 1e-4);    // a little inside, so the rounded numbers pass
+                float typeLimit = ContactPhysics.TypeLimit(c.bindGrain);
                 throw new ParameterException("Cohesion = " + cohesion.ToString(CultureInfo.InvariantCulture) + " is too strong for the time step: its cohesion step ratio (C R*/m) dt^2 / Cohesion Range is "
-                    + s.ToString("0.###", CultureInfo.InvariantCulture) + " for " + where + " (smallest size " + size.ToString(CultureInfo.InvariantCulture) + "), above the limit of "
-                    + limit.ToString(CultureInfo.InvariantCulture) + (bouncy ? " (the limit with a Bounciness above 0; " + ContactPhysics.MaxStepRatio.ToString(CultureInfo.InvariantCulture) + " with every Bounciness at 0)" : "")
+                    + c.bind.ToString("0.###", CultureInfo.InvariantCulture) + " for " + c.bindWhere + " (smallest size " + c.bindSize.ToString(CultureInfo.InvariantCulture) + "), above the limit of "
+                    + c.bindLimit.ToString(CultureInfo.InvariantCulture) + " for " + c.bindGrain.Type + " grains"
+                    + (bouncy && c.bindLimit < typeLimit ? " (the limit with a Bounciness above 0; " + typeLimit.ToString(CultureInfo.InvariantCulture) + " with every Bounciness at 0)" : "")
                     + ", so such grains would cross the attraction range in a step and gain energy."
                     + " Lower Cohesion to at most " + ((float)(cohesion * share)).ToString("G6", CultureInfo.InvariantCulture)
                     + ", or Fixed Delta Time to at most " + ((float)(FixedDeltaTime * Math.Sqrt(share))).ToString("G6", CultureInfo.InvariantCulture)
@@ -1195,7 +1256,9 @@ public class BuildWorld : MonoBehaviour {
         container.SetPositionAndRotation(positionNow, rotationNow);
         Physics.SyncTransforms();
         Debug.Log("PARTICULA SAVED state=" + state + " grains=" + savedGrains + " requested=" + requestedGrains
-                  + " lost=" + (requestedGrains - savedGrains) + " folder=" + Quote(saveFolder));
+                  + " lost=" + (requestedGrains - savedGrains)
+                  + (state == "poured" ? " settled=" + (RunState.PouredSettled ? "true" : "false") : "")
+                  + " folder=" + Quote(saveFolder));
     }
     //===================================================================
     // Escape or F1 in a window: quit at once (exit 0, as 1.3), saying what was saved
@@ -1212,6 +1275,7 @@ public class BuildWorld : MonoBehaviour {
     private void Finish()
     {
         finished = true;
+        if (FrameCost.On) { Debug.Log(FrameCost.Line()); }
         Debug.Log("PARTICULA DONE code=0");
         Application.Quit(0);
     }
@@ -1220,7 +1284,7 @@ public class BuildWorld : MonoBehaviour {
     {
         if (e is ParameterException) { Fail(2, e.Message); }
         else if (e is PsdException) { Fail(3, e.Message); }
-        else { Fail(4, e.GetType().Name + ": " + e.Message); }
+        else { Debug.Log("internal error, stack trace:\n" + e.StackTrace); Fail(4, e.GetType().Name + ": " + e.Message); }
     }
 
     private void Fail(int code, string message)
@@ -1233,7 +1297,7 @@ public class BuildWorld : MonoBehaviour {
 
     private void OnLogMessage(string condition, string stackTrace, LogType type)
     {
-        if (type == LogType.Exception) { Fail(4, condition); }
+        if (type == LogType.Exception) { if (!finished) Debug.Log("internal error, stack trace:\n" + stackTrace); Fail(4, condition); }
     }
 
     // A log value in double quotes, with / for every backslash so a shell-style parser reads it unchanged
@@ -1244,7 +1308,7 @@ public class BuildWorld : MonoBehaviour {
 
     // Options of this program and of Unity's player that may follow an option whose value is missing
     static readonly string[] KnownOptions = { "-params", "-project", "-seed", "-logFile", "-batchmode", "-nographics",
-                                              "-testOptions", "-containmentOff", "-launchGrain", "-wallDiag",
+                                              "-testOptions", "-containmentOff", "-launchGrain", "-wallDiag", "-frameCost",
                                               "-gravity", "-placeGrains", "-contactDiag", "-rollingDrive", "-maxStepRatio" };
 
     // The value after a command-line option, or null when the option is not given. An option

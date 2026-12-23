@@ -12,7 +12,7 @@ using System.Globalization;
 // and the containment pass left them:
 //
 // Rolling resistance (Rolling Resistance = mu_r) acts only on grains of Type Sphere with a uniform
-// scale (the ones with a sphere collider); other grain types get none, their shape already resists
+// scale (the ones with a sphere collider; a Clump, though made of sphere colliders, is not one); other grain types get none, their shape already resists
 // rolling, and a contact between a sphere and another type gets none either. The contacts come from
 // the engine itself: every such grain carries a ContactListener, and the engine reports, for each
 // touching pair of the step just simulated, its contact points and the normal impulse J its solver
@@ -62,11 +62,42 @@ using System.Globalization;
 //   - a bounciness above 0: the engine bounces back the approach speed the pull itself added in the
 //     step, so a pair at bounciness 0.8 (Bounce Threshold 0.01) flies apart from s = 0.02, and the
 //     widest gaps grow by more than the sampling error from 0.01: MaxStepRatioBouncy = 0.005.
-// Above the limit BuildWorld refuses the run (exit 2); RunInfo.json carries the ratio (cohesion_step_ratio). Every
-// grain type gets cohesion, other shapes with the radius of the sphere of equal volume (the volume
-// with the whole Scale vector, GrainVolume). Grains are found with a hierarchical grid (one level per
-// factor of two in size), so a fine grain checks a few cells and a wide size range costs little. A
-// grain that is asleep or cemented is held still (it gets no force; its partner does).
+//   - Clump (120-grain packs of 3-sphere clumps, 5-sphere chains and a core with one far satellite, 5
+//     seeds each; pairs of chains, satellites and dumbbells at rest at half the range, zero gravity,
+//     10 s, in set and in 5 random orientations): every pack settles at s = 0.05 to 0.25 (a chain pack
+//     fails in 1 of 5 at 0.5); the largest energy a pair gains is 0.27, 0.72, 1.31 and 2.26 times the
+//     well depth C R* delta / 2 at s = 0.05, 0.1, 0.25 and 0.5 (the worst a core-and-satellite pair
+//     touching at the satellites, the longest lever). The pull at a member off the line of centres
+//     turns the clump, and that turn over the explicit step is where the energy comes from. Limit 0.1,
+//     half of it in the code: MaxStepRatioClump = 0.05.
+//   - Polyhedron: refused (BuildWorld, exit 2). A pull at the closest points of two hulls gains energy at
+//     every s down to 0.05 (an irregular 20-corner pair 2 to 10 times the well depth, at any of the
+//     points of action tried: the closest points, through the centres of mass, or scaled to the
+//     effective mass at the contact), and packs of elongated grains fail to settle at s = 0.05 to 0.1.
+//     Clump grains are the cohesive angular grains.
+// Above its limit BuildWorld refuses the run (exit 2); RunInfo.json carries the binding group's ratio
+// (cohesion_step_ratio) and limit (cohesion_step_limit), the group with the largest ratio / limit, m from
+// the grain's true volume and R its equal-volume radius (Ratios).
+// The size of the force always takes R of the sphere of equal volume (grainVolume, the true volume;
+// the collider's radius for a round Sphere). The gap h and where the force acts depend on the type:
+//   - Sphere pairs, and the other mesh types (stretched Sphere, Cube, DeformedCube, Realistic): the
+//     equal-volume sphere about the centre, the force along the line of centres (as before: Sphere-only
+//     runs are unchanged to the bit).
+//   - Clump: its member spheres. With a Clump or a round grain: the closest pair of member spheres
+//     (pairs within NearTolerance of the closest share the contact: their mean midpoint). The force
+//     acts at the two closest points, equal and opposite along the line between the member centres,
+//     so it turns a clump when its line misses the centre of mass, and momentum and angular momentum
+//     are kept (Push: v += J / m, w += I^-1 (r x J) in the principal axes). Against the floor, the
+//     wall and the lid: the deepest member sphere (members within NearTolerance share it), the force at
+//     its contact point.
+// The broad phase reaches by `outer`, the farthest point of the true surface from the centre (the
+// equal-volume radius for round grains); a pair's members farther than delta from the other grain's
+// reach are skipped. Cost per clump pair per step: the world member centres of each grain once per
+// step, the member pairs in reach; no GetComponent and no allocation in the step (buffers are made
+// once per grain).
+// Grains are found with a hierarchical grid (one level per factor of two in size), so a fine grain
+// checks a few cells and a wide size range costs little. A grain that is asleep or cemented is held
+// still (it gets no force; its partner does).
 public class ContactPhysics : MonoBehaviour
 {
     public static float RollingResistance = 0f;
@@ -78,7 +109,8 @@ public class ContactPhysics : MonoBehaviour
     public const float MinRollingSpeed = 0.001f;
     // Largest cohesion step ratio a run may have (header), found by test: without bounciness, and
     // with a bounciness above 0 on any grain group or the container
-    public const float MaxStepRatio = 0.5f;
+    public const float MaxStepRatio = 0.5f;          // Sphere and the other mesh types
+    public const float MaxStepRatioClump = 0.05f;    // Clump
     public const float MaxStepRatioBouncy = 0.005f;
     // Share of the measured drive taken out in advance (ApplyRolling); test option -rollingDrive
     public static float DriveGain = 1f;
@@ -92,15 +124,29 @@ public class ContactPhysics : MonoBehaviour
         public bool isSphere;          // a sphere collider: Type Sphere with a uniform scale; the only rolling resistance grains
         public float sphereRadius;     // collider radius x scale, spheres
         public bool placed;
+        // The surface cohesion sees (header): Round, the sphere of radius `radius` about the centre (a
+        // Sphere, and the equal-volume sphere of the other mesh types); Clump, its member spheres;
+        // Poly, the convex hull of its corners
+        public int kind;
+        public ShapedGrain shaped;     // Clump, Poly
+        public Vector3[] pts;          // Clump: member centres, Poly: corners, world, at step ptsStep
+        public float[] prad;           // Clump: member radii
+        public int ptsStep = -1;
+        public float volumeSeen = -1f; // grainVolume the equal-volume radius was computed from
+        public float eqRadius;
         // This step
         public float radius, mass, inertia;
+        public float outer;            // farthest point of the true surface from pos (broad phase)
         public Vector3 pos, v, w;
+        public Quaternion rot, inertiaRot;   // Clump, Poly: body rotation; principal axes of inertia, world
+        public Vector3 com, invInertia;      // Clump, Poly: centre of mass, world; 1 / principal moments
         public bool dynamic;           // awake, active, not kinematic
         public bool kinematic;         // cemented
         public bool active;            // in the scene (hidden beds are not)
         public bool dirty;
         public int level;
     }
+    public const int Round = 0, ClumpKind = 1, PolyKind = 2;
 
     struct Contact
     {
@@ -160,16 +206,29 @@ public class ContactPhysics : MonoBehaviour
     //===================================================================
     // Cohesion step ratio (header): (C R* / m) dt^2 / delta for an equal pair of the smallest grain of
     // each grain group that makes grains, R* = R / 2, with the mass and radius the run will give that
-    // grain: mass = Density x the prefab mesh's volume x size^3 (GrainOperations sets the Rigidbody's
-    // mass so, without the Scale vector), radius = the sphere collider's radius x size for a Sphere of
-    // uniform scale, else the radius of the sphere of equal volume (mesh volume x size^3 x the Scale
-    // vector's product). A Realistic grain reshapes its mesh when made; its prefab mesh stands in.
-    // The largest over the groups, with where it is; NaN when Cohesion is 0 or no group makes grains.
-    public static double StepRatio(Bed[] beds, float cohesion, float range, float dt, out string where, out float size)
+    // grain, from the grain's true volume V as GrainOperations.TrueVolume computes it (the Rigidbody's
+    // mass is Density x V): a Sphere of uniform scale is the exact sphere of its collider (V = 4/3 pi
+    // (r0 d)^3, R = r0 d); a Polyhedron or a Clump has the volume of the sphere of its PSD diameter times
+    // the Scale vector's product (V = pi/6 d^3 |sx sy sz|); a stretched Sphere, a Cube, a DeformedCube and
+    // a Realistic grain the volume of its mesh x d^3 x |sx sy sz| (a Realistic grain reshapes its mesh
+    // when made; its prefab mesh stands in). R of all but the round Sphere is the radius of the sphere
+    // of equal volume. Each group's ratio is held to its own limit (StepRatioLimit). Ratios gives the
+    // binding group, the one with the largest ratio / limit: its ratio (bind: RunInfo
+    // cohesion_step_ratio and the start-up line) and its limit (bindLimit: RunInfo cohesion_step_limit),
+    // so an accepted run has ratio <= limit; all NaN when Cohesion is 0 or no group makes grains.
+    public class StepRatios
     {
-        where = null; size = float.NaN;
-        double worst = double.NaN;
-        if (!(cohesion > 0f) || beds == null) return worst;
+        public double bind = double.NaN;
+        public float bindSize = float.NaN, bindLimit = float.NaN;
+        public string bindWhere;
+        public Grain bindGrain;
+    }
+
+    public static StepRatios Ratios(Bed[] beds, float cohesion, float range, float dt, bool bouncy)
+    {
+        StepRatios c = new StepRatios();
+        if (!(cohesion > 0f) || beds == null) return c;
+        double over = double.NaN;
         for (int b = 0; b < beds.Length; b++)
         {
             if (beds[b] == null || beds[b].grains == null) continue;
@@ -181,42 +240,64 @@ public class ContactPhysics : MonoBehaviour
                 float d = float.PositiveInfinity;
                 for (int i = 0; i < rows.GetLength(0); i++) if (rows[i, 1] > 0 && rows[i, 0] < d) d = rows[i, 0];
                 if (!(d > 0) || float.IsInfinity(d)) continue;
-                GameObject prefab = Resources.Load<GameObject>("Grains/" + grain.Type.ToString());
-                if (prefab == null) continue;
-                MeshFilter mf = prefab.GetComponent<MeshFilter>();
-                if (mf == null || mf.sharedMesh == null) continue;
-                double unitVolume = MeshOperations.VolumeOfMesh(mf.sharedMesh, 1f);
-                double mass = grain.density * unitVolume * d * d * d;
-                Vector3 sv = grain.scale;
-                bool uniform = grain.Type == Grain.GrainType.Sphere && sv == new Vector3(1, 1, 1);
-                SphereCollider sc = prefab.GetComponent<SphereCollider>();
-                double radius;
-                if (uniform && sc != null) radius = sc.radius * d;
-                else
-                {
-                    double vol = unitVolume * d * d * d * Math.Abs((double)sv.x * sv.y * sv.z);
-                    radius = Math.Pow(3.0 * vol / (4.0 * Math.PI), 1.0 / 3.0);
-                }
+                double volume, radius;
+                if (!TrueVolumeAt(grain, d, out volume, out radius)) continue;
+                double mass = grain.density * volume;
                 if (!(mass > 0) || !(radius > 0)) continue;
                 double s = cohesion * (radius / 2.0) / mass * dt * (double)dt / range;
-                if (double.IsNaN(worst) || s > worst)
-                {
-                    worst = s;
-                    size = d;
-                    where = "Bed " + (b + 1) + " Grain " + (g + 1) + " ('" + grain.grainName + "')";
-                }
+                string where = "Bed " + (b + 1) + " Grain " + (g + 1) + " ('" + grain.grainName + "')";
+                float limit = StepRatioLimit(grain, bouncy);
+                if (double.IsNaN(over) || s / limit > over) { over = s / limit; c.bind = s; c.bindLimit = limit; c.bindSize = d; c.bindWhere = where; c.bindGrain = grain; }
             }
         }
-        return worst;
+        return c;
     }
 
-    // The limit the run is held to: MaxStepRatio, MaxStepRatioBouncy when anything can bounce, or the
-    // test option -maxStepRatio (measurements)
-    public static float StepRatioLimit(bool bouncy)
+    // A grain of the group at PSD size d, before any is made: its true volume (GrainOperations.TrueVolume
+    // and its overrides, in the same float arithmetic) and the radius cohesion gives it (the collider's
+    // for a round Sphere, else the equal-volume sphere's). False when the type's mesh cannot be read.
+    public static bool TrueVolumeAt(Grain grain, float d, out double volume, out double radius)
+    {
+        volume = 0; radius = 0;
+        Vector3 s = Vector3.Scale(new Vector3(d, d, d), grain.scale);      // Grain.createGrain: the grain's localScale
+        float product = Mathf.Abs(s.x * s.y * s.z);
+        if (grain.Type == Grain.GrainType.Polyhedron || grain.Type == Grain.GrainType.Clump)
+        {
+            volume = ShapeLibrary.UnitVolume * product;                       // ShapedGrain.TrueVolume
+        }
+        else
+        {
+            GameObject prefab = Resources.Load<GameObject>("Grains/" + grain.Type.ToString());
+            if (prefab == null) return false;
+            SphereCollider sc = prefab.GetComponent<SphereCollider>();
+            if (grain.Type == Grain.GrainType.Sphere && grain.scale == new Vector3(1, 1, 1) && sc != null)
+            {
+                float r = sc.radius * Mathf.Max(Mathf.Abs(s.x), Mathf.Max(Mathf.Abs(s.y), Mathf.Abs(s.z)));   // SphereOperations.TrueVolume
+                volume = 4f / 3f * Mathf.PI * r * r * r;
+                radius = r;
+                return volume > 0;
+            }
+            MeshFilter mf = prefab.GetComponent<MeshFilter>();
+            if (mf == null || mf.sharedMesh == null) return false;
+            volume = MeshOperations.VolumeOfMesh(mf.sharedMesh, 1f) * product;   // GrainOperations.TrueVolume
+        }
+        radius = Math.Pow(3.0 * volume / (4.0 * Math.PI), 1.0 / 3.0);
+        return volume > 0;
+    }
+
+    // The limit a grain group is held to: MaxStepRatioClump for a Clump, MaxStepRatio for the other
+    // types, at most MaxStepRatioBouncy when anything can bounce; or the test option -maxStepRatio
+    // (measurements) for every group
+    public static float StepRatioLimit(Grain grain, bool bouncy)
     {
         string v = OptionValue("-maxStepRatio");
         if (v != null) return float.Parse(v, NumberStyles.Float, CultureInfo.InvariantCulture);
-        return bouncy ? MaxStepRatioBouncy : MaxStepRatio;
+        return Mathf.Min(TypeLimit(grain), bouncy ? MaxStepRatioBouncy : float.PositiveInfinity);
+    }
+
+    public static float TypeLimit(Grain grain)
+    {
+        return grain.Type == Grain.GrainType.Clump ? MaxStepRatioClump : MaxStepRatio;
     }
 
     public static bool Active { get { return instance != null; } }
@@ -227,9 +308,10 @@ public class ContactPhysics : MonoBehaviour
     //                                tilted gravity is a tilted floor, a sideways gravity pulls grains
     //                                straight off a side wall, 0,0,0 leaves only the contact forces
     //   -placeGrains "p1;p2;..."     the k-th grain made is put, in the first step this script sees it, at
-    //                                pk = x,y,z,vx,vy,vz[,wx,wy,wz]: centre at x, z from the container's
-    //                                axis and y above the floor (container frame, y up), with that velocity
-    //                                and spin (rad/s). Grains made after the list are left alone.
+    //                                pk = x,y,z,vx,vy,vz[,wx,wy,wz[,ex,ey,ez]]: centre at x, z from the
+    //                                container's axis and y above the floor (container frame, y up), with
+    //                                that velocity and spin (rad/s), turned by Unity's Euler angles ex, ey,
+    //                                ez (degrees, container frame). Grains made after the list are left alone.
     //   -contactDiag <s>             every s simulated seconds one CONTACT line: kinetic energy (linear,
     //                                rotational), the cohesion energy, the gravitational energy, contacts;
     //                                and with 20 grains or fewer one CONTACTGRAIN line per grain
@@ -254,8 +336,8 @@ public class ContactPhysics : MonoBehaviour
             foreach (string part in parts)
             {
                 float[] p;
-                if (!Numbers(part, out p) || (p.Length != 6 && p.Length != 9))
-                    return "command line -placeGrains '" + value + "': give x,y,z,vx,vy,vz or x,y,z,vx,vy,vz,wx,wy,wz for each grain, separated by ';'";
+                if (!Numbers(part, out p) || (p.Length != 6 && p.Length != 9 && p.Length != 12))
+                    return "command line -placeGrains '" + value + "': give x,y,z,vx,vy,vz or x,y,z,vx,vy,vz,wx,wy,wz or x,y,z,vx,vy,vz,wx,wy,wz,ex,ey,ez for each grain, separated by ';'";
             }
         }
         else if (option == "-contactDiag")
@@ -397,6 +479,16 @@ public class ContactPhysics : MonoBehaviour
     //===================================================================
     void FixedUpdate()
     {
+        if (!FrameCost.On) { FixedStep(); return; }
+        long c0 = FrameCost.Now();
+        FixedStep();
+        long c1 = FrameCost.Now();
+        FrameCost.contact += c1 - c0;
+        FrameCost.lastFixedEnd = c1;
+    }
+
+    void FixedStep()
+    {
         if (containerBody == null && container != null) containerBody = container.GetComponent<Rigidbody>();   // made in the container's Start
         if (rock == null || rock.rockObject == null || containerBody == null) return;
         float dt = Time.fixedDeltaTime;
@@ -517,7 +609,17 @@ public class ContactPhysics : MonoBehaviour
         r.serial = nextSerial++;
         r.grain = grain; r.body = body; r.tr = t;
         SphereCollider sphere = t.GetComponent<SphereCollider>();
-        if (sphere != null && sphere.enabled)
+        ShapedGrain shaped = grain as ShapedGrain;
+        if (shaped != null && shaped.surfacePoints != null && shaped.surfacePoints.Length > 0)
+        {
+            // A Clump carries one SphereCollider per member sphere: it is not a sphere (no rolling
+            // resistance), and cohesion sees its members (header)
+            r.shaped = shaped;
+            r.kind = grain is ClumpOperations ? ClumpKind : PolyKind;
+            r.pts = new Vector3[shaped.surfacePoints.Length];
+            r.prad = new float[shaped.surfacePoints.Length];
+        }
+        else if (sphere != null && sphere.enabled)
         {
             Vector3 s = t.lossyScale;
             r.isSphere = true;
@@ -534,29 +636,9 @@ public class ContactPhysics : MonoBehaviour
     }
 
     // Radius of the sphere of equal volume (non-spheres: their volume can change in their first step)
-    static float EqualVolumeRadius(float volume)
+    public static float EqualVolumeRadius(float volume)
     {
         return volume > 0f ? (float)Math.Pow(3.0 * volume / (4.0 * Math.PI), 1.0 / 3.0) : 0f;
-    }
-
-    // A grain's volume with the whole Scale vector. GrainOperations.grainVolume is the mesh's volume
-    // times the grain's size cubed (GrainOperations.scale), without Bed x Grain y Scale; the true
-    // volume is the mesh's volume times the product of the three scale factors. A stretched Sphere
-    // (mesh collider) is the ellipsoid of its sphere collider's radius, as the Python tools take it.
-    public static float GrainVolume(GrainOperations g)
-    {
-        if (g == null) return 0f;
-        Vector3 s = g.transform.lossyScale;
-        double product = Math.Abs((double)s.x * s.y * s.z);
-        SphereCollider sphere = g.GetComponent<SphereCollider>();
-        if (g is SphereOperations && sphere != null)
-        {
-            double r0 = sphere.radius;
-            return (float)(4.0 / 3.0 * Math.PI * r0 * r0 * r0 * product);
-        }
-        double size = g.scale;
-        if (!(size > 0)) return g.grainVolume;
-        return (float)(g.grainVolume / (size * size * size) * product);
     }
 
     void LoadState()
@@ -567,7 +649,20 @@ public class ContactPhysics : MonoBehaviour
             r.active = r.grain != null && r.grain.gameObject.activeInHierarchy;
             r.dirty = false;
             if (!r.active) { r.dynamic = false; continue; }
-            r.radius = r.isSphere ? r.sphereRadius : EqualVolumeRadius(GrainVolume(r.grain));
+            if (r.isSphere) r.radius = r.sphereRadius;
+            else
+            {
+                float vol = r.grain.grainVolume;        // a Realistic grain's changes in its first step
+                if (vol != r.volumeSeen) { r.volumeSeen = vol; r.eqRadius = EqualVolumeRadius(vol); }
+                r.radius = r.eqRadius;
+            }
+            r.outer = r.radius;
+            // Made in this step: its mass and inertia before its Start, when cohesion or a test option
+            // will use them in this step (only then: without them the grain's first step is as before)
+            if (r.kind != Round && !r.shaped.bodySet && (Cohesion > 0f || diagEvery > 0f || placements.Count > 0)) r.shaped.SetBody();
+            // A grain of another type made in this step has its prefab's mass until its Start: with
+            // cohesion on, give it its true mass now (the value its Start sets; never with Cohesion 0)
+            if (r.kind == Round && Cohesion > 0f && r.grain.grainMass > 0f && b.mass != r.grain.grainMass) b.mass = r.grain.grainMass;
             r.mass = b.mass;
             Vector3 it = b.inertiaTensor;
             r.inertia = (it.x + it.y + it.z) / 3f;     // a sphere's three moments are equal
@@ -576,6 +671,16 @@ public class ContactPhysics : MonoBehaviour
             r.dynamic = !b.isKinematic && !b.IsSleeping() && r.mass > 0f && r.inertia > 0f;
             if (r.dynamic) { r.v = b.velocity; r.w = b.angularVelocity; }
             else { r.v = Vector3.zero; r.w = Vector3.zero; }
+            if (r.kind != Round)
+            {
+                Vector3 s = r.grain.MadeScale();
+                r.outer = r.shaped.outerRadius * Mathf.Max(Mathf.Abs(s.x), Mathf.Max(Mathf.Abs(s.y), Mathf.Abs(s.z)));
+                r.rot = b.rotation;
+                r.com = b.worldCenterOfMass;
+                r.inertiaRot = r.rot * b.inertiaTensorRotation;
+                r.invInertia = new Vector3(it.x > 0f ? 1f / it.x : 0f, it.y > 0f ? 1f / it.y : 0f, it.z > 0f ? 1f / it.z : 0f);
+                r.ptsStep = -1;
+            }
         }
     }
 
@@ -596,11 +701,24 @@ public class ContactPhysics : MonoBehaviour
             r.tr.position = world;
             r.v = crot * new Vector3(p[3], p[4], p[5]);
             r.w = p.Length >= 9 ? crot * new Vector3(p[6], p[7], p[8]) : Vector3.zero;
+            if (p.Length >= 12)
+            {
+                Quaternion turn = crot * Quaternion.Euler(p[9], p[10], p[11]);
+                r.body.rotation = turn;
+                r.tr.rotation = turn;
+            }
+            if (r.kind != Round)
+            {
+                r.rot = r.body.rotation;
+                r.com = world + r.rot * r.body.centerOfMass;
+                r.inertiaRot = r.rot * r.body.inertiaTensorRotation;
+                r.ptsStep = -1;
+            }
             r.pos = world;
             r.dirty = true;
             r.dynamic = !r.body.isKinematic && r.mass > 0f;
             r.placed = true;
-            Debug.Log("CONTACT placed " + r.grain.name + " serial=" + r.serial + " mass=" + Num(r.mass) + " radius=" + Num(r.radius)
+            Debug.Log("CONTACT placed " + r.grain.name + " serial=" + r.serial + " mass=" + Num(r.mass) + " radius=" + Num(r.radius) + " outer=" + Num(r.outer)
                       + " inertia=" + Num(r.inertia) + " drag=" + Num(r.body.drag) + " angular_drag=" + Num(r.body.angularDrag)
                       + " max_angular_velocity=" + Num(r.body.maxAngularVelocity)
                       + (cyl ? " wall_radius=" + Num(wallR) : " half_x=" + Num((box.y - box.x) / 2f) + " half_z=" + Num((box.w - box.z) / 2f))
@@ -760,8 +878,10 @@ public class ContactPhysics : MonoBehaviour
     // grain sits at the lowest level whose cell is at least 2 r + delta, so every grain within reach of
     // a grain of level L at level L or above lies in the cells its box of half-width r + (cell - delta)/2
     // + delta touches (at most 3 per axis). Each grain looks at its own level and the coarser ones; a pair
-    // on the same level is taken once.
+    // on the same level is taken once. r is the grain's outer radius (GrainRec.outer: the farthest point
+    // of its true surface from its centre; a Round grain's radius), so a long grain's tip is in reach.
     GrainRec[] gr = new GrainRec[0];
+    readonly bool[] present = new bool[32];
     int[] cellX = new int[0], cellY = new int[0], cellZ = new int[0], bucketOf = new int[0], order = new int[0], bucketStart = new int[0];
     int[] fill = new int[0];
     int buckets = 0;
@@ -788,18 +908,18 @@ public class ContactPhysics : MonoBehaviour
         {
             if (!r.active || r.radius <= 0f) continue;
             gr[n++] = r;
-            if (r.radius < rMin) rMin = r.radius;
+            if (r.outer < rMin) rMin = r.outer;
         }
         int pairs = 0;
         if (n > 1)
         {
             float cell0 = 2f * rMin + delta;
             int maxLevel = 0;
-            bool[] present = new bool[32];
+            Array.Clear(present, 0, present.Length);
             for (int i = 0; i < n; i++)
             {
                 int level = 0;
-                float need = 2f * gr[i].radius + delta;
+                float need = 2f * gr[i].outer + delta;
                 while (cell0 * (1 << level) < need && level < 30) level++;
                 gr[i].level = level;
                 present[level] = true;
@@ -830,7 +950,7 @@ public class ContactPhysics : MonoBehaviour
                 {
                     if (!present[level]) continue;
                     float cs = cell0 * (1 << level);
-                    float reach = a.radius + (cs - delta) / 2f + delta;
+                    float reach = a.outer + (cs - delta) / 2f + delta;
                     int x0 = Mathf.FloorToInt((a.pos.x - reach) / cs), x1 = Mathf.FloorToInt((a.pos.x + reach) / cs);
                     int y0 = Mathf.FloorToInt((a.pos.y - reach) / cs), y1 = Mathf.FloorToInt((a.pos.y + reach) / cs);
                     int z0 = Mathf.FloorToInt((a.pos.z - reach) / cs), z1 = Mathf.FloorToInt((a.pos.z + reach) / cs);
@@ -875,6 +995,7 @@ public class ContactPhysics : MonoBehaviour
     bool PairForce(GrainRec a, GrainRec b, float delta, float dt)
     {
         if (!a.dynamic && !b.dynamic) return false;
+        if (a.kind != Round || b.kind != Round) return ShapedPairForce(a, b, delta, dt);
         Vector3 d = b.pos - a.pos;
         float reach = a.radius + b.radius + delta;
         float d2 = d.sqrMagnitude;
@@ -901,6 +1022,7 @@ public class ContactPhysics : MonoBehaviour
         {
             GrainRec a = gr[i];
             if (!a.dynamic) continue;
+            if (a.kind != Round) { ShapedWallForces(a, delta, dt, cyl, floor, rim, axis, wallR, box, lid, lidUnder, cpos, crot, inv); continue; }
             Vector3 q = inv * (a.pos - cpos);
             float r = a.radius;
             Vector3 pull = Vector3.zero;          // container frame, force / dt-free
@@ -929,6 +1051,225 @@ public class ContactPhysics : MonoBehaviour
     }
 
     //===================================================================
+    // Cohesion of Clump grains (header): the size of the force is the Round rule's, C R* (1 - h / delta)
+    // with R* from the equal-volume radii, but the gap h and the line of action come from the member
+    // spheres, and the force acts at the closest points, so it also turns the grains. A Polyhedron keeps
+    // its corners here for -placeGrains and the diagnostics only (Cohesion with one is refused).
+
+    // This step's member centres (Clump) or corners (Poly), world; once per step, when first needed
+    static void EnsurePoints(GrainRec r)
+    {
+        if (r.ptsStep >= 0) return;
+        Vector4[] u = r.shaped.surfacePoints;
+        Vector3 s = r.grain.MadeScale();
+        float uniform = Mathf.Abs(s.x);                 // a Clump's scale is uniform (ShapeLibrary.Build)
+        for (int i = 0; i < u.Length; i++)
+        {
+            r.pts[i] = r.pos + r.rot * new Vector3(u[i].x * s.x, u[i].y * s.y, u[i].z * s.z);
+            r.prad[i] = u[i].w * uniform;
+        }
+        r.ptsStep = 1;
+    }
+
+    // A Round grain is one member sphere: its centre and radius
+    static int Members(GrainRec r) { return r.kind == Round ? 1 : r.pts.Length; }
+    static void Member(GrainRec r, int i, out Vector3 c, out float rad)
+    {
+        if (r.kind == Round) { c = r.pos; rad = r.radius; }
+        else { c = r.pts[i]; rad = r.prad[i]; }
+    }
+
+    // Impulse J at point p: the velocity change J / m, and for a Clump or Poly the spin change
+    // I^-1 ((p - centre of mass) x J) with the world inertia tensor (a Round grain's line of action
+    // passes through its centre)
+    static void Push(GrainRec r, Vector3 J, Vector3 p)
+    {
+        r.v += J / r.mass;
+        if (r.kind != Round)
+        {
+            Vector3 l = Quaternion.Inverse(r.inertiaRot) * Vector3.Cross(p - r.com, J);
+            r.w += r.inertiaRot * new Vector3(l.x * r.invInertia.x, l.y * r.invInertia.y, l.z * r.invInertia.z);
+        }
+        r.dirty = true;
+    }
+
+    // Two features closer than this to the closest pair share the force (side by side, face to face)
+    static float NearTolerance(GrainRec a, GrainRec b, float delta)
+    {
+        return Mathf.Min(0.1f * delta, 0.01f * Mathf.Min(a.radius, b.radius));
+    }
+
+    bool ShapedPairForce(GrainRec a, GrainRec b, float delta, float dt)
+    {
+        Vector3 d = b.pos - a.pos;
+        float reach = a.outer + b.outer + delta;
+        if (d.sqrMagnitude >= reach * reach) return false;
+        float h; Vector3 pa, pb, n;
+        if (!Geometry(a, b, delta, out h, out pa, out pb, out n)) return false;
+        float rStar = a.radius * b.radius / (a.radius + b.radius);
+        float f = ForcePerRadius(h, delta) * rStar;
+        if (f <= 0f) return false;
+        Vector3 J = n * (f * dt);                // on a, towards b
+        if (a.dynamic) Push(a, J, pa);
+        if (b.dynamic) Push(b, -J, pb);
+        return true;
+    }
+
+    // Gap h between the true surfaces of a and b (below 0: overlapping), the unit normal n from a to b,
+    // and the points pa (on a) and pb (on b) the force acts at, with pb - pa = h n: one line of action
+    // for the pair, so its momentum and angular momentum are kept. False when h >= delta.
+    // Round or Clump with Round or Clump: the closest pair of member spheres (centre to centre); where
+    // several pairs are equally close (within NearTolerance: two members side by side) the force acts
+    // at the middle of them. A Polyhedron never gets here: BuildWorld refuses Cohesion with one (header).
+    bool Geometry(GrainRec a, GrainRec b, float delta, out float h, out Vector3 pa, out Vector3 pb, out Vector3 n)
+    {
+        if (a.kind == PolyKind || b.kind == PolyKind) { h = float.PositiveInfinity; pa = pb = n = Vector3.zero; return false; }
+        if (a.kind != Round) EnsurePoints(a);
+        if (b.kind != Round) EnsurePoints(b);
+        return SpherePairs(a, b, delta, out h, out pa, out pb, out n);
+    }
+
+    static bool SpherePairs(GrainRec a, GrainRec b, float delta, out float h, out Vector3 pa, out Vector3 pb, out Vector3 n)
+    {
+        h = float.PositiveInfinity; pa = Vector3.zero; pb = Vector3.zero; n = Vector3.zero;
+        int na = Members(a), nb = Members(b);
+        Vector3 ca, cb; float ra, rb;
+        // Members farther than delta + eps from the other grain's bounding sphere are skipped: every pair
+        // they make has a gap above delta + eps, so it can neither be the closest (below delta) nor
+        // share the force (within eps of it), and the result is the same as visiting every pair
+        float eps = NearTolerance(a, b, delta), cut = delta + eps;
+        if (keepA.Length < na) keepA = new bool[Mathf.Max(na, 2 * keepA.Length)];
+        if (keepB.Length < nb) keepB = new bool[Mathf.Max(nb, 2 * keepB.Length)];
+        int kA = 0, kB = 0;
+        for (int i = 0; i < na; i++) { Member(a, i, out ca, out ra); keepA[i] = (ca - b.pos).magnitude - ra - b.outer <= cut; if (keepA[i]) kA++; }
+        for (int j = 0; j < nb; j++) { Member(b, j, out cb, out rb); keepB[j] = (cb - a.pos).magnitude - rb - a.outer <= cut; if (keepB[j]) kB++; }
+        if (kA == 0 || kB == 0) return false;
+        for (int i = 0; i < na; i++)
+        {
+            if (!keepA[i]) continue;
+            Member(a, i, out ca, out ra);
+            for (int j = 0; j < nb; j++)
+            {
+                if (!keepB[j]) continue;
+                Member(b, j, out cb, out rb);
+                Vector3 d = cb - ca;
+                float dist = d.magnitude;
+                if (dist <= 1e-9f) continue;
+                float g = dist - ra - rb;
+                if (g < h) { h = g; n = d / dist; }
+            }
+        }
+        if (!(h < delta)) return false;
+        Vector3 sum = Vector3.zero; int k = 0;
+        for (int i = 0; i < na; i++)
+        {
+            if (!keepA[i]) continue;
+            Member(a, i, out ca, out ra);
+            for (int j = 0; j < nb; j++)
+            {
+                if (!keepB[j]) continue;
+                Member(b, j, out cb, out rb);
+                Vector3 d = cb - ca;
+                float dist = d.magnitude;
+                if (dist <= 1e-9f || dist - ra - rb > h + eps) continue;
+                Vector3 e = d / dist;
+                sum += 0.5f * ((ca + ra * e) + (cb - rb * e));
+                k++;
+            }
+        }
+        Vector3 mid = sum / k;
+        pa = mid - n * (0.5f * h);
+        pb = mid + n * (0.5f * h);
+        return true;
+    }
+
+    static bool[] keepA = new bool[64], keepB = new bool[64];
+
+    // Clump to floor, closed lid and wall below the rim, from the true surface: for each surface the
+    // member sphere nearest to it gives the gap; members within NearTolerance of it share the force,
+    // which acts at their contact points' mean, R* = R
+    void ShapedWallForces(GrainRec a, float delta, float dt, bool cyl, float floor, float rim, Vector2 axis, float wallR,
+                          Vector4 box, bool lid, float lidUnder, Vector3 cpos, Quaternion crot, Quaternion inv)
+    {
+        Vector3 q0 = inv * (a.pos - cpos);
+        float reach = a.outer + delta;
+        bool nearFloor = q0.y - floor < reach;
+        bool nearLid = lid && q0.y < lidUnder && lidUnder - q0.y < reach;
+        bool walls = q0.y <= rim;
+        bool nearWall = walls && (cyl ? wallR - new Vector2(q0.x - axis.x, q0.z - axis.y).magnitude < reach
+                                      : (q0.x - box.x < reach || box.y - q0.x < reach || q0.z - box.z < reach || box.w - q0.z < reach));
+        if (!nearFloor && !nearLid && !nearWall) return;
+        int m = LoadContainerPoints(a, cpos, inv);
+        float eps = Mathf.Min(0.1f * delta, 0.01f * a.radius);
+        if (nearFloor) WallSurface(a, m, 0, delta, eps, dt, true, floor, axis, wallR, box, lidUnder, cpos, crot);
+        if (nearLid) WallSurface(a, m, 1, delta, eps, dt, true, floor, axis, wallR, box, lidUnder, cpos, crot);
+        if (nearWall)
+        {
+            if (cyl) WallSurface(a, m, 2, delta, eps, dt, true, floor, axis, wallR, box, lidUnder, cpos, crot);
+            else for (int s = 3; s <= 6; s++) WallSurface(a, m, s, delta, eps, dt, true, floor, axis, wallR, box, lidUnder, cpos, crot);
+        }
+    }
+
+    // The grain's corners or members in the container frame (qBuf, qRad); their number
+    static int LoadContainerPoints(GrainRec a, Vector3 cpos, Quaternion inv)
+    {
+        EnsurePoints(a);
+        int m = a.pts.Length;
+        if (qBuf.Length < m) { qBuf = new Vector3[m]; qRad = new float[m]; }
+        for (int i = 0; i < m; i++) { qBuf[i] = inv * (a.pts[i] - cpos); qRad[i] = a.kind == ClumpKind ? a.prad[i] : 0f; }
+        return m;
+    }
+    static Vector3[] qBuf = new Vector3[130];
+    static float[] qRad = new float[130];
+
+    // Gap of container-frame point q (radius r) to surface s (0 floor, 1 lid, 2 cylinder wall, 3..6 the
+    // box's -x, +x, -z, +z faces) and the direction of the pull, towards the surface
+    static float GapTo(int s, Vector3 q, float r, float floor, Vector2 axis, float wallR, Vector4 box, float lidUnder, out Vector3 dir)
+    {
+        switch (s)
+        {
+            case 0: dir = Vector3.down; return q.y - r - floor;
+            case 1: dir = Vector3.up; return lidUnder - q.y - r;
+            case 2:
+                {
+                    float dx = q.x - axis.x, dz = q.z - axis.y;
+                    float rho = Mathf.Sqrt(dx * dx + dz * dz);
+                    dir = rho > 1e-9f ? new Vector3(dx / rho, 0, dz / rho) : Vector3.right;
+                    return wallR - rho - r;
+                }
+            case 3: dir = Vector3.left; return q.x - r - box.x;
+            case 4: dir = Vector3.right; return box.y - q.x - r;
+            case 5: dir = Vector3.back; return q.z - r - box.z;
+            default: dir = Vector3.forward; return box.w - q.z - r;
+        }
+    }
+
+    // One surface: the smallest gap of the grain's points (returned); with apply, the pull at their
+    // contact points' mean (qBuf, qRad loaded)
+    float WallSurface(GrainRec a, int m, int s, float delta, float eps, float dt, bool apply, float floor, Vector2 axis, float wallR,
+                      Vector4 box, float lidUnder, Vector3 cpos, Quaternion crot)
+    {
+        Vector3 dir;
+        float g = float.PositiveInfinity;
+        for (int i = 0; i < m; i++) g = Mathf.Min(g, GapTo(s, qBuf[i], qRad[i], floor, axis, wallR, box, lidUnder, out dir));
+        if (!apply || !(g < delta)) return g;
+        Vector3 sum = Vector3.zero; int k = 0;
+        for (int i = 0; i < m; i++)
+        {
+            if (GapTo(s, qBuf[i], qRad[i], floor, axis, wallR, box, lidUnder, out dir) > g + eps) continue;
+            sum += qBuf[i] + qRad[i] * dir;         // the point of the surface nearest the wall
+            k++;
+        }
+        Vector3 at = sum / k;
+        GapTo(s, at, 0f, floor, axis, wallR, box, lidUnder, out dir);   // the pull's direction there
+        float f = ForcePerRadius(g, delta) * a.radius;
+        if (f <= 0f) return g;
+        Vector3 wn = crot * dir, wp = cpos + crot * at;
+        Push(a, wn * (f * dt), wp);
+        return g;
+    }
+
+    //===================================================================
     // -contactDiag
     void Diagnostic()
     {
@@ -948,6 +1289,22 @@ public class ContactPhysics : MonoBehaviour
             keRot += 0.5 * (I.x * wl.x * wl.x + I.y * wl.y * wl.y + I.z * wl.z * wl.z);
             peGrav -= b.mass * (double)Vector3.Dot(gvec, b.position);
         }
+        // Momentum, and angular momentum about the grains' common centre of mass (orbit + spin), in the
+        // container frame: kept by every pair force (equal and opposite, on one line)
+        double mt = 0; Vector3 xm = Vector3.zero, pm = Vector3.zero, lm = Vector3.zero;
+        foreach (GrainRec r in recs) { if (!r.active) continue; mt += r.body.mass; xm += r.body.mass * r.body.worldCenterOfMass; }
+        if (mt > 0) xm /= (float)mt;
+        foreach (GrainRec r in recs)
+        {
+            if (!r.active) continue;
+            Rigidbody b = r.body;
+            Quaternion pr = b.rotation * b.inertiaTensorRotation;
+            Vector3 wl = Quaternion.Inverse(pr) * b.angularVelocity, I = b.inertiaTensor;
+            pm += b.mass * b.velocity;
+            lm += Vector3.Cross(b.worldCenterOfMass - xm, b.mass * b.velocity) + pr * new Vector3(I.x * wl.x, I.y * wl.y, I.z * wl.z);
+        }
+        Quaternion toBox = Quaternion.Inverse(containerBody.rotation);
+        pm = toBox * pm; lm = toBox * lm;
         if (Cohesion > 0f)
         {
             // All pairs for a small pack, else skipped (the energy line is for few-grain tests)
@@ -962,6 +1319,11 @@ public class ContactPhysics : MonoBehaviour
                         GrainRec b = recs[j];
                         if (!b.active) continue;
                         float h = (b.body.position - a.body.position).magnitude - a.radius - b.radius;
+                        if (a.kind != Round || b.kind != Round)
+                        {
+                            Vector3 pa, pb, nn;
+                            if (!Geometry(a, b, delta, out h, out pa, out pb, out nn)) continue;
+                        }
                         peCoh += EnergyPerRadius(h, delta) * (a.radius * b.radius / (a.radius + b.radius));
                     }
                 }
@@ -975,6 +1337,21 @@ public class ContactPhysics : MonoBehaviour
                     if (!a.active) continue;
                     Vector3 q = inv * (a.body.position - containerBody.position);
                     float r = a.radius;
+                    if (a.kind != Round)
+                    {
+                        // the true surface's gap to each surface (ShapedWallForces)
+                        int m = LoadContainerPoints(a, containerBody.position, inv);
+                        double es = 0;
+                        for (int s = 0; s <= 6; s++)
+                        {
+                            if (s == 1 && !(lid && q.y < lidUnder)) continue;
+                            if (s >= 2 && q.y > rim) continue;
+                            if ((s == 2 && !cyl) || (s >= 3 && cyl)) continue;
+                            es += EnergyPerRadius(WallSurface(a, m, s, delta, 0f, 0f, false, floor, axis, wallR, box, lidUnder, Vector3.zero, Quaternion.identity), delta);
+                        }
+                        peCoh += es * r;
+                        continue;
+                    }
                     double e = EnergyPerRadius(q.y - floor - r, delta);
                     if (lid && q.y < lidUnder) e += EnergyPerRadius(lidUnder - q.y - r, delta);
                     if (q.y <= rim)
@@ -990,7 +1367,8 @@ public class ContactPhysics : MonoBehaviour
         Debug.Log("CONTACT t=" + RunState.Seconds(RunState.SimTime) + " phase=" + RunState.Phase + " grains=" + n
                   + " ke=" + ke.ToString("R", CultureInfo.InvariantCulture) + " ke_rot=" + keRot.ToString("R", CultureInfo.InvariantCulture)
                   + " pe_cohesion=" + peCoh.ToString("R", CultureInfo.InvariantCulture) + " pe_gravity=" + peGrav.ToString("R", CultureInfo.InvariantCulture)
-                  + " contacts=" + contacts.Count);
+                  + " contacts=" + contacts.Count
+                  + " p=" + Num(pm.x) + "," + Num(pm.y) + "," + Num(pm.z) + " l=" + Num(lm.x) + "," + Num(lm.y) + "," + Num(lm.z));
         if (n <= 20)
         {
             Vector3 cpos = containerBody.position; Quaternion inv = Quaternion.Inverse(containerBody.rotation);
@@ -1032,7 +1410,7 @@ public class ContactPhysics : MonoBehaviour
 public static class TestOptions
 {
     static readonly string[] WithValue = { "-wallDiag", "-launchGrain", "-gravity", "-placeGrains", "-contactDiag", "-rollingDrive", "-maxStepRatio" };
-    static readonly string[] WithoutValue = { "-containmentOff" };
+    static readonly string[] WithoutValue = { "-containmentOff", "-frameCost" };
 
     public static string Json()
     {

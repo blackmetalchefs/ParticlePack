@@ -148,6 +148,16 @@ public class LostGrains : MonoBehaviour
     //===================================================================
     void FixedUpdate()
     {
+        if (!FrameCost.On) { FixedStep(); return; }
+        long c0 = FrameCost.Now();
+        FixedStep();
+        long c1 = FrameCost.Now();
+        FrameCost.lost += c1 - c0;
+        FrameCost.lastFixedEnd = c1;
+    }
+
+    void FixedStep()
+    {
         if (FindContainer() == false) return;
         Matrix4x4 toLocal = container.worldToLocalMatrix;
 

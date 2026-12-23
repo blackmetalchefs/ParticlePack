@@ -49,6 +49,7 @@ public class ShapeLibrary
         public float innerRadius;            // largest sphere about the centroid inside the shape (lower bound)
         public float outerRadius;            // farthest point of the shape from the centroid
         public double sphericity = 1;        // Polyhedron: pi^(1/3) (6 V)^(2/3) / area
+        public double hullVolume;            // Polyhedron: volume of the hull of the points as given (before scaling to unit volume)
         public Vector2 aspect = Vector2.one; // L/I and I/S of the ellipsoid with the same second moments
         public GameObject template;
     }
@@ -165,14 +166,25 @@ public class ShapeLibrary
             float flat = Number(v, "Flatness", 1f, 1f, 10f, where);
             float variation = Number(v, "Variation", 0f, 0f, 1f, where);
             int count = Whole(v, "Shapes", 50, 1, MaxShapes, where);
+            // Bounded draws (see Gauss2): each Variation factor from a Gauss clamped to +-2,
+            // and a point set whose hull is a sliver (below MinHullShare of its ellipsoid) drawn again
             for (int k = 0; k < count; k++)
             {
-                int c = Mathf.Clamp(Mathf.RoundToInt(corners * Mathf.Exp(0.5f * variation * Gauss(rng))), 4, MaxCorners);
-                float e = Mathf.Max(1f, elong * Mathf.Exp(variation * 0.5f * Gauss(rng)));
-                float f = Mathf.Max(1f, flat * Mathf.Exp(variation * 0.5f * Gauss(rng)));
-                Vector3[] pts = SpreadOnSphere(c, rng);
-                for (int i = 0; i < pts.Length; i++) pts[i] = Vector3.Scale(pts[i], new Vector3(e * f, f, 1f));
-                Shape s = PolyhedronFromPoints(pts, where);
+                int c = Mathf.Clamp(Mathf.RoundToInt(corners * Mathf.Exp(0.5f * variation * Gauss2(rng))), 4, MaxCorners);
+                float e = Mathf.Max(1f, elong * Mathf.Exp(variation * 0.5f * Gauss2(rng)));
+                float f = Mathf.Max(1f, flat * Mathf.Exp(variation * 0.5f * Gauss2(rng)));
+                double ellipsoid = 4.0 / 3.0 * Math.PI * e * f * f;
+                Shape s = null;
+                for (int attempt = 0; ; attempt++)
+                {
+                    if (attempt > MaxRedraws)
+                        throw new ParameterException(where + ": " + MaxRedraws + " point sets in a row for shape " + (k + 1) + " (Corners " + c + ") gave a hull below "
+                            + Num((float)MinHullShare) + " of its ellipsoid's volume; this should not happen: change Corners or Variation, or give the shapes in a file (File = ...)");
+                    Vector3[] pts = SpreadOnSphere(c, rng);
+                    for (int i = 0; i < pts.Length; i++) pts[i] = Vector3.Scale(pts[i], new Vector3(e * f, f, 1f));
+                    s = PolyhedronFromPoints(pts, where);
+                    if (s.hullVolume >= MinHullShare * ellipsoid) break;
+                }
                 s.source = "settings";
                 lib.Add(s, group);
             }
@@ -193,9 +205,9 @@ public class ShapeLibrary
                 Vector3[] dirs = SpreadOnSphere(n - 1, rng);
                 for (int i = 1; i < n; i++)
                 {
-                    float r = ratio * Mathf.Exp(variation * 0.5f * Gauss(rng));
+                    float r = ratio * Mathf.Exp(variation * 0.5f * Gauss2(rng));
                     r = Mathf.Clamp(r, 0.05f, 1f);
-                    float dist = spread * Mathf.Exp(variation * 0.5f * Gauss(rng));
+                    float dist = spread * Mathf.Exp(variation * 0.5f * Gauss2(rng));
                     dist = Mathf.Min(dist, 0.98f * (1f + r));         // keep it touching the core
                     Vector3 c = dirs[i - 1] * dist;
                     sp[i] = new Vector4(c.x, c.y, c.z, r);
@@ -206,7 +218,8 @@ public class ShapeLibrary
             }
         }
         anyIrregular = true;
-        Debug.Log("SHAPES group=" + group + " type=" + grain.Type + " shapes=" + lib.library.Count + " source=" + lib.library[0].source
+        Debug.Log("SHAPES group=" + group + " type=" + grain.Type + " shapes=" + lib.library.Count + " outer_radius_max=" + Num(lib.library.Max(s => s.outerRadius))
+                  + " source=" + lib.library[0].source
                   + " seconds=" + Num((float)clock.Elapsed.TotalSeconds)
                   + (grain.Type == Grain.GrainType.Polyhedron ? " mean_sphericity=" + Num((float)lib.library.Average(s => s.sphericity)) : "")   // not computed for a clump
                   + " mean_aspect=" + Num(lib.library.Average(s => s.aspect.x)) + "," + Num(lib.library.Average(s => s.aspect.y))
@@ -370,6 +383,7 @@ public class ShapeLibrary
         double k3 = Math.Pow(UnitVolume / vol, 1.0 / 3.0);
         Shape s = new Shape();
         s.type = "Polyhedron";
+        s.hullVolume = vol * extent * extent * extent;
         s.vertices = v.Select(p => ((p - cen) * k3).ToVector3()).ToArray();
         s.triangles = t;
         // inner radius (distance to the nearest face plane), outer radius, area, second moments
@@ -836,6 +850,22 @@ public class ShapeLibrary
         uint h = unchecked((uint)seed * 2654435761u ^ (uint)(bed + 1) * 2246822519u ^ (uint)(group + 1) * 3266489917u ^ (uint)stream * 668265263u);
         h ^= h >> 15; h = unchecked(h * 2246822507u); h ^= h >> 13; h = unchecked(h * 3266489909u); h ^= h >> 16;
         return (int)(h & 0x7fffffff);
+    }
+
+    // Shapes from settings are bounded: every Variation factor exp(variation x 0.5 x g) takes g from
+    // Gauss2, a Gauss clamped to +-2 standard deviations (one Gauss call, so one pair of NextDouble, per
+    // factor, clamped or not). A polyhedron's point set is drawn again, with the same corners, elongation
+    // and flatness and the stream continuing, while the hull of the points (after stretching) is below
+    // MinHullShare of the volume of the ellipsoid they were spread on (4/3 pi e f f): such a sliver,
+    // scaled up to unit volume, reaches far out (outer radius above 6 at Corners = 4 without this).
+    // 0.05 keeps irregular tetrahedra (a regular one is 0.1225 of its sphere; 0.1 would leave only
+    // near-regular ones) and still bounds the outer radius at 2 x 2.5^(1/3) = 2.714 for a round shape.
+    // After MaxRedraws redraws of one shape: exit 2.
+    public const double MinHullShare = 0.05;
+    public const int MaxRedraws = 1000;
+    static float Gauss2(System.Random rng)
+    {
+        return Mathf.Clamp(Gauss(rng), -2f, 2f);
     }
 
     static float Gauss(System.Random rng)

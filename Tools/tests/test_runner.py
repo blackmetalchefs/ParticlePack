@@ -44,3 +44,24 @@ def test_window_tests_skip_without_a_display(monkeypatch):
     assert no_window_reason() == "PARTICULA_NO_WINDOW=1"
     monkeypatch.delenv("PARTICULA_NO_WINDOW")
     assert no_window_reason() is None
+
+
+def test_one_job_worker_by_default_and_an_explicit_count_wins(tmp_path, monkeypatch):
+    # The player starts one worker thread per logical core, and runs sharing a machine fight over
+    # the cores: the runner asks for one worker unless told otherwise (same files, less wall time).
+    import particula.runner as runner
+    seen = []
+    real = runner.subprocess.Popen
+
+    def spy(args, **kw):
+        seen.append(list(args))
+        return real(args, **kw)
+    monkeypatch.setattr(runner.subprocess, "Popen", spy)
+    run(sys.executable, Params.template(), str(tmp_path / "a"), timeout=60)
+    run(sys.executable, Params.template(), str(tmp_path / "b"), timeout=60, workers=3)
+    run(sys.executable, Params.template(), str(tmp_path / "c"), timeout=60, workers=None)
+    run(sys.executable, Params.template(), str(tmp_path / "d"), timeout=60, extra_args=["-job-worker-count", "8"])
+
+    def count(args):
+        return [args[i + 1] for i, a in enumerate(args) if a == "-job-worker-count"]
+    assert [count(a) for a in seen] == [["1"], ["3"], [], ["8"]]

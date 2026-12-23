@@ -13,6 +13,19 @@ public class ShapedGrain : GrainOperations
     public float outerRadius;         // farthest point of the shape from the centroid, at scale 1
     public Vector4[] surfacePoints;   // for the containment pass: corners (w = 0) or spheres (w = radius), at scale 1
 
+    // The Rigidbody's mass, centre of mass and inertia, set once: in Start, or earlier by
+    // ContactPhysics when it meets the grain in the physics step that made it (before its Start), so the
+    // cohesion of that step uses the grain's true mass and inertia, not the template's
+    public bool bodySet = false;
+    public void SetBody()
+    {
+        if (bodySet) return;
+        bodySet = true;
+        ApplyBody();
+        ReportBody();
+    }
+    protected virtual void ApplyBody() { UpdateGrainProperties(); }
+
     public override float TrueVolume()
     {
         Vector3 s = MadeScale();

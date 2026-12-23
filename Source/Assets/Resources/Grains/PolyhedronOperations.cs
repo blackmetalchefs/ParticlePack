@@ -6,7 +6,6 @@ public class PolyhedronOperations : ShapedGrain
 {
     void Start()
     {
-        UpdateGrainProperties();
-        ReportBody();
+        SetBody();      // ShapedGrain.ApplyBody: UpdateGrainProperties
     }
 }

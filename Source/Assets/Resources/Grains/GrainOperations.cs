@@ -67,11 +67,13 @@ public class GrainOperations : MonoBehaviour {
 
 	// Update is called once per frame
 	void Update () {
-        if (gameObject.GetComponent<Transform>().position.y < LostGrains.DestroyBelowY)
+        long c0 = FrameCost.On ? FrameCost.Now() : 0;
+        if (transform.position.y < LostGrains.DestroyBelowY)
         {
             LostGrains.DestroyedBelow(this);
             Destroy(gameObject);
         }
+        if (FrameCost.On) { FrameCost.grainUpdate += FrameCost.Now() - c0; FrameCost.grainUpdates++; }
 
         //if (gameObject.GetComponent<Rigidbody>().velocity.magnitude < .00001)
         //{

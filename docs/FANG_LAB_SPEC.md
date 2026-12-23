@@ -54,10 +54,29 @@ size of 0 or less after `PDF Multiplier` and `PDF Offset`; a Cylinder whose `Con
 z differ (an elliptical container: use a round cylinder or a Box); a `Grain Count Goal` that rounds
 to 0 grains; and, without a window, `Automatic Deposition = False`.
 
-Without a window (`-batchmode`) nobody can press a key, so two 1.3 settings change meaning there:
-`Save Rock Automatically = False` is exit 2 (nothing would be saved), and
-`Exit Automatically = False` is treated as True, with one log line saying so. With a window both
-behave as in 1.3.
+Without a window (`-batchmode`) nobody can press a key or watch the frames, so three settings
+change meaning there: `Save Rock Automatically = False` is exit 2 (nothing would be saved),
+`Exit Automatically = False` is treated as True, and `Target Frame Rate` is not applied (no
+frame-rate cap and no vSync, so the run goes as fast as the machine allows), each with one log line
+saying so. With a window the first two behave as in 1.3, and `Target Frame Rate` is now applied:
+the file's value, with vSync off. (1.3 set the cap before it read the file and left vSync on, which
+makes the engine ignore the cap: a window ran at the screen's refresh rate and a batch run at 30,
+whatever the file said.)
+
+Without a window every rendered frame advances the clock by exactly `Fixed Delta Time` x `Time Scale`
+of simulated time (`Time Scale` physics steps on average), whatever the wall time the frame took, as
+a capped frame always did. Two rules still count frames, so this keeps their results the same on a
+loaded and an idle machine: a lost grain is confirmed over 3 frames, and a grain below y = -20 is
+removed once per frame. With a window a frame advances at most that much, and less when the frame
+took less wall time than `Fixed Delta Time`.
+
+Without a window the program also limits the engine's job worker threads to 1 (the player starts
+one per logical core, and several runs at once then fight over the cores), with one log line saying
+so; the Unity player option `-job-worker-count <n>` on the command line sets another count, and then
+the program leaves it. The count does not change results. With a window the player's default stays.
+Threads the player made before the program's limit keep running, so the option at start-up is
+faster still (about a fifth in one measurement); `particula.runner.run` passes
+`-job-worker-count 1` by default (`workers=`).
 
 ## 3. Log lines
 
@@ -68,11 +87,12 @@ Every line the tools read starts with `PARTICULA ` and is one line of `key=value
 PARTICULA START version=1.4-fl seed=<n> params="<path>"
 PARTICULA PHASE name=<deposit|settle|tap|shake|settle2|save> t=<simulated seconds>
 PARTICULA LOST name=<grain name> d=<diameter> x=<x> y=<y> z=<z> exit=<wall|floor|top|unknown> phase=<phase>
-PARTICULA SAVED state=<poured|final> grains=<n> requested=<n> lost=<n> folder="<path>"
+PARTICULA SAVED state=<poured|final> grains=<n> requested=<n> lost=<n> [settled=<true|false>] folder="<path>"
 PARTICULA ERROR code=<n> msg="<text>"
 PARTICULA DONE code=0
 ```
 
+`settled` is on the poured SAVED line only: the first settle's verdict.
 `x y z` in LOST lines are in the container's rest frame, as Results.dat positions are (z is up):
 the point where the grain's centre left the space grains can occupy, carried back with the
 container to its rest pose. A lost grain is removed from the pack and is never written to
@@ -151,6 +171,7 @@ agitation), save. The container is back at its rest position and rotation before
   "overfilled": false,
   "phases": [{"name": "deposit", "t_start": 0.0, "t_end": 61.2}],
   "settled": true,
+  "poured_settled": true,
   "test_options": [],
   "parameters": {"Grain Count Goal": "6000"}
 }
@@ -166,7 +187,9 @@ and group's share is rounded to whole grains (a log line says so when they diffe
 `inner_diameter`, `height` and `floor_z` are in simulation units and describe the space grains
 can occupy. `lost` counts lost grains by the boundary they left through. `overfilled` is true when a
 grain at rest has its centre above the rim: the pack is kept (the wall continues above the rim)
-and the lid stays open, so treat the top of such a pack with care.
+and the lid stays open, so treat the top of such a pack with care. `settled` is the verdict of the
+last settle phase; `poured_settled` (always written) is true when the first settle, the poured
+state, met the speed rule before `Settle Max Time`.
 
 ## 5a. Containment
 
@@ -187,7 +210,9 @@ them no velocity, so a tilting container cannot throw grains up. A bed hidden by
 
 Test options, refused with exit 2 unless `-testOptions` is also given: `-containmentOff` (the
 unfixed behaviour, so the lost-grain log can be tested on real exits), `-launchGrain vx,vy,vz,h`
-(fire grains at a surface) and `-wallDiag <seconds>` (log kinetic energy and correction counts).
+(fire grains at a surface), `-wallDiag <seconds>` (log kinetic energy and correction counts) and
+`-frameCost` (one `FRAMECOST` log line at the end: frames, physics steps and the wall time of a
+frame by part; it only reads the clock, so results are the same with and without it).
 
 ## 6. Units
 
@@ -243,19 +268,41 @@ the value sets. The Python tools convert a physical value to simulation units (s
 
 Rolling resistance acts on Sphere grains of uniform scale only: their contacts with each other,
 with the walls and with cemented grains. Other grain types and stretched spheres get none (their
-shape already resists rolling), and a start-up line names each such group. A contact whose rolling
+shape already resists rolling; a Clump is not a Sphere grain though its parts are spheres, and a
+Sphere touching a Clump or Polyhedron gets none on that contact), and a start-up line names each
+such group. A contact whose rolling
 speed at the surface is below 0.001 units/s gets no rolling impulse, and grains the engine has put
 to sleep are not woken; `Sleep Threshold` does not switch rolling resistance off. Cohesion acts on
-every grain type, grain to grain and grain to floor, wall and closed lid.
+every grain type but Polyhedron, grain to grain and grain to floor, wall and closed lid. A Clump is
+pulled at its member spheres (the closest pair of members, the force at their closest points, so an
+off-centre pull turns it); the other types at the sphere of equal volume about their centre.
+Cohesion above 0 with a Polyhedron group is refused (exit 2, before the save folder is touched):
+cohesion between polyhedra is not supported, because a pull at the closest points of two hulls
+gained energy at every step ratio tried; use Clump grains for cohesive angular grains.
 
 Cohesion is applied once per physics step, so it has a stability limit. The cohesion step ratio is
 (C R* / m) dt^2 / Cohesion Range for an equal pair of the smallest grain of each group (R* = R / 2
-with R the equal-volume radius, m the grain's mass, dt `Fixed Delta Time`), the largest over the
-groups; at the default time step and range it is about the pair's Bond number / 20. Above 0.5, or
-above 0.005 when the container or any grain group has a Bounciness above 0, the run is refused with
-exit 2 before the save folder is touched, and the message names the highest Cohesion, the largest
-Fixed Delta Time and the smallest Cohesion Range that pass. RunInfo.json holds the ratio as
-`cohesion_step_ratio` (null when Cohesion is 0).
+with R the equal-volume radius, m the grain's mass, dt `Fixed Delta Time`); at the default time
+step and range it is about the pair's Bond number / 20. Each group is held to the limit of its grain
+type: 0.05 for Clump grains, 0.5 for the other types, and 0.005 for every type when the container
+or any grain group has a Bounciness above 0. Each limit's basis, measured:
+- 0.5 (spheres, and the types pulled as a sphere of equal volume): the largest ratio at which
+  300-grain sphere packs settled in 5 of 5 runs (at 0.75 1 of 3 did not); a pair at rest within
+  the range keeps its energy up to 10. This limit is that ratio itself, not half of it; the other
+  types were not measured separately.
+- 0.05 (Clump): half of 0.1, the largest ratio at which 120-grain Clump packs settled in 5 of 5
+  runs and no Clump pair at rest within the range gained more than the well depth
+  C R* x Cohesion Range / 2 (a Clump pair turns as it is pulled: 0.72 of the well depth at 0.1, 1.31
+  at 0.25).
+- 0.005 (any Bounciness above 0): half of 0.01, from which the widest gaps of a bouncing pair grow
+  (a pair at bounciness 0.8 flies apart from 0.02).
+
+A group above its limit is refused with exit 2 before the save folder is touched, and the message
+names the group, its limit, and the highest Cohesion, the largest Fixed Delta Time and the smallest
+Cohesion Range that pass. A group with no grains (share 0) is not counted. RunInfo.json holds the
+binding group's ratio as `cohesion_step_ratio` and that group's limit as `cohesion_step_limit` (both
+null when Cohesion is 0), and the start-up log line names the same group; the binding group is the
+one with the largest ratio / limit, so in every run that is accepted the ratio is at most the limit.
 
 ### 9.2 Tapping to a plateau (additions to Agitation Parameters)
 
@@ -278,8 +325,24 @@ rewrites `TapCurve.csv` (columns `tap,height,fraction`, row 0 the poured pack) i
 after every tap, so a run stopped while tapping keeps the curve so far. RunInfo.json gains
 `poured_fraction`, `final_fraction` (null when not measured), `taps_done` and `tap_plateau_reached`.
 The fractions are whole-container values computed by the program from grain volumes and the pack
-height by the definition of `density.surface_height` and `density.whole_pack`; for Sphere grains of
-uniform scale the two agree within 0.002. The Python tools remain the reference for packing fractions.
+height by the definition of `density.surface_height` and `density.whole_pack`. How they compare
+with the tools, by grain type (measured on packs of 150 grains of d = 1, 14 high in a cylinder 6
+wide):
+- Sphere of uniform scale: the same measurement; they agree within 0.002 (here to 1e-6).
+- Polyhedron and Clump: both measure the true shapes; they agree within 0.0005 (here to 1e-6).
+- Realistic and DeformedCube: the program takes the sphere of the grain's true volume (Results.dat
+  `Volume`) about its centre, the tools the sphere of diameter (ScaleX ScaleY ScaleZ)^(1/3); these
+  grains' meshes have that sphere's volume (a Realistic grain with `ResizeType = ByVolume`, the
+  template's; ByRadiusIn and ByRadiusOut give other volumes, and then the program's fraction is
+  the true one), so they agree within about 0.001 (here 0.0007 and
+  0.0011; the tools also cut a sphere where it pokes through the wall, the program does not).
+- Cube: a cube of edge d has volume d^3, 6 / pi times the tools' sphere of diameter d, so the tools'
+  fraction is low by that factor and the program's is the true one (here 0.407 against 0.215).
+- Stretched Sphere (Scale not uniform): both take the sphere of the ellipsoid's volume; the tools
+  also cut it at the wall (here the program is 0.0013 higher at Scale 1 1 1.5). Its Results.dat
+  `Volume` is the mesh's, 2.2 % less than the ellipsoid.
+
+The Python tools remain the reference for packing fractions, except for Cube grains.
 
 ### 9.3 Grain types
 
@@ -309,7 +372,12 @@ uniform Scale; a Polyhedron may be stretched.
 
 At start, for every Polyhedron and Clump group, the longest grain (2 x the largest outer radius x
 the largest PSD diameter x the largest Scale axis) must not exceed the container's inner width (the
-narrower one for a box), else exit 2. Above half the width a warning is logged.
+narrower one for a box), else exit 2. Above half the width a warning is logged. Shapes made from
+settings are bounded: each Variation draw is clamped to 2 standard deviations, and a polyhedron
+whose hull is below 0.05 of the volume of the ellipsoid its points were spread on is drawn again,
+so its outer radius at unit size is at most 2 x 2.5^(1/3) x Elongation^(2/3) x Flatness^(1/3) for
+the elongation and flatness drawn. The `SHAPES` start-up line of each group gives
+`outer_radius_max`, its longest shape at unit size.
 
 When a pack has Polyhedron or Clump grains the save folder holds `Shapes.json` (version 1): each
 shape at unit size (volume pi/6) in the grain's own frame with Unity axes and its centroid at the

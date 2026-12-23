@@ -4,8 +4,9 @@ Pull-off from a flat wall: a grain touching a Box wall, gravity pointing straigh
 (test option -gravity 9.81,0,0, the grain on the -x wall), feels the pull-off force C R (reduced
 radius against a flat wall = R) against its weight m g. Bond number Bo = C R / (m g): above 1 it
 stays on the wall, below 1 it falls across the box to the +x wall. m is the grain's Rigidbody mass
-(density x the volume of its sphere mesh, 0.51234 for d = 1: m = 2305.509 at 4500, read from the
-CONTACT placed line), so the threshold is exact. Bo = 2 and 0.5 leave a factor 2 either side.
+(density x the true volume of the sphere it collides, pi/6 for d = 1: m = 4500 pi / 6 = 2356.194,
+also read from the CONTACT placed line), so the threshold is exact. Bo = 2 and 0.5 leave a factor 2
+either side.
 
 Size: at the same C, Bo scales as R / R^3 = 1 / R^2: a grain of d = 0.2 has 25 times the Bond
 number of a grain of d = 1, so C chosen for Bo = 0.5 at d = 1 gives Bo = 12.5 at d = 0.2.
@@ -34,7 +35,7 @@ from particula.params import Params
 from particula.runner import run
 
 G = 9.81
-M1 = 2305.50928          # Rigidbody mass, d = 1, density 4500 (checked against the log)
+M1 = 4500 * math.pi / 6  # Rigidbody mass, d = 1, density 4500: the true sphere's volume (checked against the log)
 
 
 def go(exe, tmp_path, kv, extra, psd=((1.0, 1.0),), settle=3.0, n=1):
