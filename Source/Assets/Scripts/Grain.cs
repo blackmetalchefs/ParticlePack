@@ -6,7 +6,7 @@ public class Grain
 {
     //public enum DepostionType { Random, FiningUpward, CoarseningUpward, LaminatedFining, LaminatedCoarsening };
     public enum DepostionType { Random, FiningUpward, CoarseningUpward};
-    public enum GrainType {Sphere, Realistic, Cube, DeformedCube}
+    public enum GrainType {Sphere, Realistic, Cube, DeformedCube, Polyhedron, Clump}
     public enum GrainColorType {Base, Secondary, Size, Random}
 
     [Header("Distribution")]
@@ -61,6 +61,8 @@ public class Grain
     public int grainGroupNumber;
     [System.NonSerialized]
     public GameObject grainObject;
+    [System.NonSerialized]
+    public ShapeLibrary shapeLibrary;     // Polyhedron and Clump: the group's library of shapes
 
     //===================================================================
     public void BuildGrain(string projectFolderPath, string pdfFolderName, bool useVolumeProportion)
@@ -68,7 +70,16 @@ public class Grain
         string pdfFileName = System.IO.Path.Combine(projectFolderPath, pdfFolderName, PDF + ".txt");
         string grainFileName = "Grains/" + Type.ToString();
         distribution = new Distribution(pdfFileName, useVolumeProportion, PDFMultiplier, PDFOffset);
-        grain = Resources.Load<GameObject>(grainFileName);
+        if (Type == GrainType.Polyhedron || Type == GrainType.Clump)
+        {
+            // No prefab: the shapes are built in code (ShapeLibrary.cs); a bad setting or shape file is exit 2
+            shapeLibrary = ShapeLibrary.Build(this, projectFolderPath);
+            grain = shapeLibrary.library[0].template;
+        }
+        else
+        {
+            grain = Resources.Load<GameObject>(grainFileName);
+        }
         grain.transform.localScale = new Vector3(1, 1, 1);
         if (Type == GrainType.Sphere) {
             if (scale == new Vector3(1, 1, 1))
@@ -181,7 +192,7 @@ public class Grain
     //===================================================================
     public GameObject createGrain()
     {
-        GameObject newGrain = grain;
+        GameObject newGrain = shapeLibrary != null ? shapeLibrary.Pick() : grain;
         PhysicMaterial physicsMaterial = buildPhysicsMaterial(dynamicFriction,  staticFriction,  bounciness,  frictionCombine,  bounceCombine);
         nGrainsSimulated += 1;
         float scaleValue = GetScaleValueSample();
@@ -189,17 +200,19 @@ public class Grain
         newGrain.GetComponent<Transform>().localScale = Vector3.Scale(new Vector3(scaleValue, scaleValue, scaleValue), scale);
         //newGrain.GetComponent<Transform>().localScale = new Vector3(scaleValue, scaleValue, scaleValue);
         newGrain.GetComponent<Collider>().material = physicsMaterial;
+        if (shapeLibrary != null) { foreach (Collider c in newGrain.GetComponents<Collider>()) c.sharedMaterial = physicsMaterial; }   // every sphere of a clump
         newGrain.GetComponent<GrainOperations>().grainIdentifier = nGrainsSimulated;
         newGrain.GetComponent<GrainOperations>().grainNumber = grainGroupNumber;
         newGrain.GetComponent<GrainOperations>().bedNumber = bedNumber;
         newGrain.GetComponent<GrainOperations>().color = GetGrainColor(scaleValue);
         newGrain.GetComponent<GrainOperations>().scale = scaleValue;
+        newGrain.GetComponent<GrainOperations>().axisScale = newGrain.GetComponent<Transform>().localScale;   // as set, before parenting rounds it
         newGrain.GetComponent<GrainOperations>().exactVerticalCreation = exactVerticalCreation;
         newGrain.GetComponent<GrainOperations>().ProcessParametersString(parameters);
         newGrain.GetComponent<GrainOperations>().grainDensity = density;
         newGrain.GetComponent<GrainOperations>().disappearAtBottom = disappearAtBottom;
 
-        newGrain.GetComponent<Rigidbody>().SetDensity(density);
+        if (shapeLibrary == null) newGrain.GetComponent<Rigidbody>().SetDensity(density);   // a library shape sets its mass in Start
         newGrain.tag = "Grain";
 
         return newGrain;

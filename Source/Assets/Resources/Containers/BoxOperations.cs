@@ -107,10 +107,19 @@ public class BoxOperations : ContainerOperations {
 
         Bounds bounds = grainPrefab.GetComponent<MeshFilter>().sharedMesh.bounds;
         float hitColliderSearch = Mathf.Max(Mathf.Max(bounds.size.x, bounds.size.y), bounds.size.z) * maxScale;
+        // Polyhedron and Clump (ShapedGrain): the search sphere is the sphere about the centre that holds
+        // the grain at any turn (outer radius x scale), and the grain is kept that far from the wall. The
+        // drawn bounding length used for the other types (twice the radius as a radius) made long grains
+        // fail the search so often that the height doubled without end (grains dropped from 2000 up).
+        // The other types are searched exactly as before.
+        float lateral = hitColliderSearch;
+        ShapedGrain shaped = grainPrefab.GetComponent<ShapedGrain>();
+        if (shaped != null) { hitColliderSearch = shaped.outerRadius * maxScale; lateral = 2f * hitColliderSearch; }
+        float heightCap = 4f * maximumDistanceToContainer + 2f * lateral;   // shaped grains only
 
-        float xLocation = Random.Range((-scale.x + hitColliderSearch) / 2 + bufferLength, (scale.x - hitColliderSearch) / 2 - bufferLength);
+        float xLocation = Random.Range((-scale.x + lateral) / 2 + bufferLength, (scale.x - lateral) / 2 - bufferLength);
         float yLocation = Random.Range(scale.y + minimumDistanceToContainer, scale.y + maximumDistanceToContainer);
-        float zLocation = Random.Range((-scale.z + hitColliderSearch) / 2 + bufferLength, (scale.z - hitColliderSearch) / 2)- bufferLength;
+        float zLocation = Random.Range((-scale.z + lateral) / 2 + bufferLength, (scale.z - lateral) / 2)- bufferLength;
         grainLocation = this.GetComponent<Transform>().position + new Vector3(xLocation, yLocation, zLocation);
 
         Collider[] hitColliders = Physics.OverlapSphere(grainLocation, hitColliderSearch, SpawnSearchMask);
@@ -118,9 +127,9 @@ public class BoxOperations : ContainerOperations {
         while (hitColliders.Length != 0 & nTrys <= 1000)
         {
 
-             xLocation = Random.Range((-scale.x + hitColliderSearch) / 2 + bufferLength, (scale.x - hitColliderSearch) / 2 - bufferLength);
+             xLocation = Random.Range((-scale.x + lateral) / 2 + bufferLength, (scale.x - lateral) / 2 - bufferLength);
              yLocation = Random.Range(scale.y + minimumDistanceToContainer, scale.y + maximumDistanceToContainer);
-             zLocation = Random.Range((-scale.z + hitColliderSearch) / 2 + bufferLength, (scale.z - hitColliderSearch) / 2) - bufferLength;
+             zLocation = Random.Range((-scale.z + lateral) / 2 + bufferLength, (scale.z - lateral) / 2) - bufferLength;
             grainLocation = this.GetComponent<Transform>().position + new Vector3(xLocation, yLocation, zLocation);
             //grainLocation = Container.GetComponent<Transform>().position + new Vector3(UnityEngine.Random.Range(-scale.x / bufferZone, scale.x / bufferZone), UnityEngine.Random.Range(scale.y + minimumDistanceToContainer, scale.y + maximumDistanceToContainer), UnityEngine.Random.Range(-scale.z / bufferZone, scale.z / bufferZone));
             hitColliders = Physics.OverlapSphere(grainLocation, hitColliderSearch, SpawnSearchMask);
@@ -128,6 +137,7 @@ public class BoxOperations : ContainerOperations {
             if (nTrys > 500)
             {
                 maximumDistanceToContainer *= 2;
+                if (shaped != null) { maximumDistanceToContainer = Mathf.Min(maximumDistanceToContainer, heightCap); }
             }
         }
 

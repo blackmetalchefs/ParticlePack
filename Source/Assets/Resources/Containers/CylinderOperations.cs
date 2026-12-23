@@ -367,11 +367,20 @@ public class CylinderOperations : ContainerOperations {
 
         Bounds bounds = grainPrefab.GetComponent<MeshFilter>().sharedMesh.bounds;
         float hitColliderSearch = Mathf.Max(Mathf.Max(bounds.size.x, bounds.size.y), bounds.size.z) * maxScale;
+        // Polyhedron and Clump (ShapedGrain): the search sphere is the sphere about the centre that holds
+        // the grain at any turn (outer radius x scale), and the grain is kept that far from the wall. The
+        // drawn bounding length used for the other types (twice the radius as a radius) made long grains
+        // fail the search so often that the height doubled without end (grains dropped from 2000 up).
+        // The other types are searched exactly as before.
+        float lateral = hitColliderSearch;
+        ShapedGrain shaped = grainPrefab.GetComponent<ShapedGrain>();
+        if (shaped != null) { hitColliderSearch = shaped.outerRadius * maxScale; lateral = 2f * hitColliderSearch; }
+        float heightCap = 4f * maximumDistanceToContainer + 2f * lateral;   // shaped grains only
 
         float phiLocation = Random.Range(0, 2f * Mathf.PI);
         float yLocation = Random.Range(scale.y + minimumDistanceToContainer, scale.y + maximumDistanceToContainer);
-        float maxX  = Mathf.Abs((scale.x - hitColliderSearch) / 2 * Mathf.Cos(phiLocation)) - bufferLength;
-        float maxZ = Mathf.Abs((scale.z - hitColliderSearch) / 2 * Mathf.Sin(phiLocation)) - bufferLength;
+        float maxX  = Mathf.Abs((scale.x - lateral) / 2 * Mathf.Cos(phiLocation)) - bufferLength;
+        float maxZ = Mathf.Abs((scale.z - lateral) / 2 * Mathf.Sin(phiLocation)) - bufferLength;
         float xLocation = Random.Range(-maxX, maxX);
         float zLocation = Random.Range(-maxZ, maxZ);
 
@@ -384,8 +393,8 @@ public class CylinderOperations : ContainerOperations {
         {
              phiLocation = Random.Range(0, 2f * Mathf.PI);
              yLocation = Random.Range(scale.y + minimumDistanceToContainer, scale.y + maximumDistanceToContainer);
-            maxX = Mathf.Abs((scale.x - hitColliderSearch) / 2 * Mathf.Cos(phiLocation)) - bufferLength;
-            maxZ = Mathf.Abs((scale.z - hitColliderSearch) / 2 * Mathf.Sin(phiLocation)) - bufferLength;
+            maxX = Mathf.Abs((scale.x - lateral) / 2 * Mathf.Cos(phiLocation)) - bufferLength;
+            maxZ = Mathf.Abs((scale.z - lateral) / 2 * Mathf.Sin(phiLocation)) - bufferLength;
             xLocation = Random.Range(-maxX, maxX);
              zLocation = Random.Range(-maxZ, maxZ);
 
@@ -396,6 +405,7 @@ public class CylinderOperations : ContainerOperations {
             if (nTrys > 500)
             {
                 maximumDistanceToContainer *= 2;
+                if (shaped != null) { maximumDistanceToContainer = Mathf.Min(maximumDistanceToContainer, heightCap); }
             }
         }
 

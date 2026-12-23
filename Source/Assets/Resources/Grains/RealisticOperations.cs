@@ -44,8 +44,12 @@ public class RealisticOperations : GrainOperations {
         Vector3[] baseVertices = mesh.vertices;
         Vector3[] vertices = new Vector3[baseVertices.Length];
 
-        // get initial Mass and Volume
-        float initialVolume = MeshOperations.VolumeOfMesh(mesh, 1);
+        // Target volume: the sphere of diameter 1 (the PSD diameter is the diameter of the sphere of equal
+        // volume, docs/FANG_LAB_SPEC.md 9.3). Before 1.4 the target was the drawn sphere mesh's volume and
+        // the bisection stopped at 0.1 %, which left a Realistic grain at 0.937 to 0.939 of pi d^3 / 6
+        // (measured): for the same PSD a Realistic grain's volume and mass are now 6.6 % higher and its
+        // size 2.15 % larger than in 1.3.
+        float initialVolume = Mathf.PI / 6f;
         float initialMass = gameObject.GetComponent<Rigidbody>().mass;
 
         var verticesCH = new Vertex[baseVertices.Length];
@@ -131,7 +135,7 @@ public class RealisticOperations : GrainOperations {
                 float middleDiff = 1f;
                 float middleMultiplier = 0;
 
-                while (middleDiff > .001)
+                while (middleDiff > 1e-5 && maxMultiplier - minMultiplier > 1e-7f)
                 {
                     middleMultiplier = (minMultiplier + maxMultiplier) / 2;
                     float middleVolume = MeshOperations.VolumeOfMesh(mesh, middleMultiplier);

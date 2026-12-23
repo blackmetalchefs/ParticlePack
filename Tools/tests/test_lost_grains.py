@@ -121,9 +121,14 @@ def test_lost_top_route(exe, tmp_path):
     r = top_run(exe, tmp_path, OFF)
     lost, info = check_bookkeeping(r)
     # Containment off gives the container of the build without the wall fix: for this seed that build
-    # (fl/int, 2026-12-17) loses 88 grains, all over the top. The same count shows that nothing of the
-    # fix (correction, wall above the rim, side-wall material) is left switched on.
-    assert info["lost"] == {"wall": 0, "floor": 0, "top": 88, "unknown": 0}
+    # (fl/int, 2026-12-17) loses 88 grains, all over the top. About the same count shows that nothing
+    # of the fix (correction, wall above the rim, side-wall material) is left switched on: with the
+    # fix on, none is lost over the top. The count is chaotic, not exact: the grains' mass alone moves
+    # it (88, 89 or 90 as Density is varied, and 89 once Volume became the true sphere volume, 1.4), so
+    # a few grains either way are accepted.
+    lost_by = info["lost"]
+    assert (lost_by["wall"], lost_by["floor"], lost_by["unknown"]) == (0, 0, 0), lost_by
+    assert abs(lost_by["top"] - 88) <= 3, lost_by
     top = [ev for ev in lost if ev["exit"] == "top"]
     assert top, f"expected grains to leave over the rim, LOST lines: {lost}"
     c = info["container"]

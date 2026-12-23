@@ -32,6 +32,26 @@ Exactness
 
 Input is checked: Results.dat rows with missing or non-finite positions or diameters, an
 empty file and non-spherical grains are errors (see particula.results.load_pack).
+
+Polyhedron and Clump grains (Shapes.json beside Results.dat, docs/FANG_LAB_SPEC.md 9.3) are taken
+with their true shapes, and every grain's volume is its Volume column:
+- `bulk_fraction`: sum of the Volume column / container volume up to the top: exact.
+- A grain wholly inside a region counts its Volume (exact); one wholly outside counts 0. "Wholly" is
+  judged on the grain's true extent (its placed vertices, or its spheres).
+- A polyhedron cut only by horizontal planes (slab faces, the floor, the top) is clipped exactly
+  (`shapes.clip_volume_below`). Slabs of the full cross-section and the whole pack are exact for
+  polyhedra except those with a corner past the wall (resting up to about 3 % of d inside the wall
+  mesh): the region's lateral boundary cuts them, so they go through the sampling below.
+- A clump cut by any boundary, and a polyhedron cut by the lateral boundary of a region (the core
+  region's cylinder, a slab of smaller radius), is approximated: the fraction of a regular grid of
+  points inside the shape (`shapes.inside_points`, spacing 0.025 of the equal-volume diameter, about
+  33 000 points per grain) that falls inside the region, times its Volume. Measured against a brute-
+  force count (a lattice of spacing 0.01 d over the region, every point tested against every grain's
+  true shape) on a small pack of 36 turned polyhedra and clumps (tests/test_w4_shapes_density.py):
+  slabs and a core cylinder that cut 6 to 16 grains agreed with the count to 1e-4 to 3e-4 of the
+  fraction, about the count's own spread (it moves by 2.6e-4 between lattice spacings 0.015 and 0.01).
+  Per cut grain that is about 1e-3 of its volume, so for a region the error is about
+  1e-3 x (volume of the cut grains / region volume).
 """
 from __future__ import annotations
 
@@ -45,6 +65,7 @@ import numpy as np
 from .results import Container, Pack, load_pack
 
 GL_NODES = 16
+SAMPLE_SPACING = 0.025      # of the equal-volume diameter, for grains a region cuts (see above)
 
 
 # ---------------------------------------------------------------------------
@@ -271,7 +292,138 @@ def packing_fraction(pack: Pack, z0: float, z1: float, radius: float | None = No
     if z1 <= z0:
         raise ValueError("need z1 > z0")
     reg = Region(z0, z1, **_lateral(pack, radius))
-    return solid_volume(pack.x, pack.y, pack.z, pack.d, reg) / reg.volume
+    return pack_solid_volume(pack, reg)[0] / reg.volume
+
+
+def _shaped(pack) -> np.ndarray:
+    return pack.shaped if hasattr(pack, "shaped") else np.zeros(len(pack), bool)
+
+
+def pack_solid_volume(pack: Pack, region: Region, spacing: float = SAMPLE_SPACING) -> tuple[float, int]:
+    """(solid volume of the pack inside `region`, number of grains approximated by points).
+    Spheres exactly (solid_volume_each); Polyhedron and Clump grains by their true shapes (see the
+    module docstring)."""
+    shaped = _shaped(pack)
+    plain = ~shaped
+    total = float(solid_volume_each(pack.x[plain], pack.y[plain], pack.z[plain], pack.d[plain], region).sum())
+    if not shaped.any():
+        return total, 0
+    from . import shapes as sh
+    pos, rot, sc = sh.grain_frames(pack)
+    vol = pack.volume
+    approx = 0
+    for i in np.nonzero(shaped)[0]:
+        shape = pack.shapes.shapes[pack.shape_id[i]]
+        kind, g = sh.placed_shape(shape, pos[i], rot[i], sc[i])
+        if kind == "poly":
+            zlo, zhi = g[:, 2].min(), g[:, 2].max()
+            pts_xy, pad = g[:, :2], np.zeros(len(g))
+        else:
+            zlo, zhi = (g[:, 2] - g[:, 3]).min(), (g[:, 2] + g[:, 3]).max()
+            pts_xy, pad = g[:, :2], g[:, 3]
+        if zhi <= region.z0 or zlo >= region.z1:
+            continue
+        rb = shape.outer_radius * float(np.abs(sc[i]).max())       # bounding sphere about the centre
+        if region.box is not None:
+            x1, x2, y1, y2 = region.box
+            if pos[i][0] + rb <= x1 or pos[i][0] - rb >= x2 or pos[i][1] + rb <= y1 or pos[i][1] - rb >= y2:
+                continue
+        elif region.radius is not None:
+            if np.hypot(pos[i][0] - region.center[0], pos[i][1] - region.center[1]) - rb >= region.radius:
+                continue
+        lat = _lateral_state(pts_xy, pad, region)
+        if lat == "out":
+            continue
+        z_inside = zlo >= region.z0 and zhi <= region.z1
+        if lat == "in" and z_inside:
+            total += float(vol[i])
+            continue
+        if lat == "in" and kind == "poly":
+            v, f = g - pos[i], shape.faces
+            part = sh.clip_volume_below(v, f, region.z1 - pos[i][2]) - sh.clip_volume_below(v, f, region.z0 - pos[i][2])
+            whole = sh.polyhedron_volume(v, f)
+            total += float(vol[i]) * part / whole
+            continue
+        p = sh.place(sh.inside_points(shape, spacing), pos[i], rot[i], sc[i])
+        total += float(vol[i]) * float(_in_region(p, region).mean())
+        approx += 1
+    return total, approx
+
+
+def _lateral_state(xy, pad, region: Region) -> str:
+    """'in', 'out' or 'cut' for a grain's lateral extent (points xy, each with a radius pad; a
+    polyhedron's convex hull is inside a convex region when its vertices are)."""
+    if region.radius is None and region.box is None:
+        return "in"
+    if region.box is not None:
+        x1, x2, y1, y2 = region.box
+        lo = xy - pad[:, None]
+        hi = xy + pad[:, None]
+        if (lo[:, 0] >= x1).all() and (hi[:, 0] <= x2).all() and (lo[:, 1] >= y1).all() and (hi[:, 1] <= y2).all():
+            return "in"
+        if hi[:, 0].max() <= x1 or lo[:, 0].min() >= x2 or hi[:, 1].max() <= y1 or lo[:, 1].min() >= y2:
+            return "out"
+        return "cut"
+    rho = np.hypot(xy[:, 0] - region.center[0], xy[:, 1] - region.center[1])
+    if (rho + pad <= region.radius).all():
+        return "in"
+    if pad.any() and (rho - pad >= region.radius).all():
+        return "out"
+    return "cut"
+
+
+def _in_region(p, region: Region) -> np.ndarray:
+    ok = (p[:, 2] >= region.z0) & (p[:, 2] <= region.z1)
+    if region.box is not None:
+        x1, x2, y1, y2 = region.box
+        ok &= (p[:, 0] >= x1) & (p[:, 0] <= x2) & (p[:, 1] >= y1) & (p[:, 1] <= y2)
+    elif region.radius is not None:
+        ok &= np.hypot(p[:, 0] - region.center[0], p[:, 1] - region.center[1]) <= region.radius
+    return ok
+
+
+def brute_force_volume(pack: Pack, region: Region, spacing: float = 0.01, offset=(0.3, 0.6, 0.1)) -> float:
+    """Reference solid volume for checking: a lattice of the given spacing (absolute units) over the
+    region's bounding box, each point counted once if it lies inside the region and inside any grain's
+    true shape (spheres, polyhedra by their face planes, clumps by their spheres). Slow: for small packs."""
+    from . import shapes as sh
+    if region.box is not None:
+        x1, x2, y1, y2 = region.box
+    else:
+        cx, cy = region.center
+        x1, x2, y1, y2 = cx - region.radius, cx + region.radius, cy - region.radius, cy + region.radius
+    o = np.asarray(offset, float) * spacing
+    gx = np.arange(x1 + o[0], x2, spacing)
+    gy = np.arange(y1 + o[1], y2, spacing)
+    gz = np.arange(region.z0 + o[2], region.z1, spacing)
+    filled = np.zeros((len(gx), len(gy), len(gz)), bool)
+    have = getattr(pack, "shapes", None) is not None
+    if have:
+        pos, rot, sc = sh.grain_frames(pack)
+    for i in range(len(pack)):
+        shape = pack.shapes.shapes[pack.shape_id[i]] if (have and pack.shape_id[i] >= 0) else None
+        R = pack.d[i] / 2 if shape is None or shape.type not in ("Polyhedron", "Clump") else shape.outer_radius * np.abs(sc[i]).max()
+        c = np.array([pack.x[i], pack.y[i], pack.z[i]])
+        ix = slice(*np.searchsorted(gx, [c[0] - R, c[0] + R]))
+        iy = slice(*np.searchsorted(gy, [c[1] - R, c[1] + R]))
+        iz = slice(*np.searchsorted(gz, [c[2] - R, c[2] + R]))
+        X, Y, Z = np.meshgrid(gx[ix], gy[iy], gz[iz], indexing="ij")
+        if X.size == 0:
+            continue
+        p = np.column_stack([X.ravel(), Y.ravel(), Z.ravel()])
+        if shape is None or shape.type not in ("Polyhedron", "Clump"):
+            inside = ((p - c) ** 2).sum(1) <= R * R
+        else:
+            body = ((p - pos[i]) @ rot[i]) / sc[i]          # back to the shape's frame
+            inside = sh.contains(shape, body)
+        filled[ix, iy, iz] |= inside.reshape(X.shape)
+    X, Y = np.meshgrid(gx, gy, indexing="ij")
+    if region.box is not None:
+        lateral = (X >= x1) & (X <= x2) & (Y >= y1) & (Y <= y2)
+    else:
+        lateral = np.hypot(X - region.center[0], Y - region.center[1]) <= region.radius
+    zok = (gz >= region.z0) & (gz <= region.z1)
+    return float((filled & lateral[:, :, None] & zok[None, None, :]).sum() * spacing ** 3)
 
 
 def surface_height(pack: Pack, cell: float | None = None) -> float:
@@ -285,6 +437,9 @@ def surface_height(pack: Pack, cell: float | None = None) -> float:
     ix = np.floor((pack.x - c.center[0]) / cell).astype(int)
     iy = np.floor((pack.y - c.center[1]) / cell).astype(int)
     top = pack.z + d / 2
+    if _shaped(pack).any():
+        from .shapes import extents
+        top = extents(pack)[1]          # a Polyhedron's or Clump's own top
     key = ix * 100003 + iy
     order = np.lexsort((top, key))
     k_sorted = key[order]
@@ -319,14 +474,47 @@ class Measure:
     fraction: float
     margins: dict | None = None      # core only: wall, floor and surface margins used
     warning: str | None = None       # core only: set when the region is too small to trust
+    approx_grains: int = 0           # Polyhedron or Clump grains cut by the region and approximated
 
 
 def _measure(pack, name, z0, z1, radius=None) -> Measure:
     if not (np.isfinite(z0) and np.isfinite(z1)) or z1 <= z0:
         raise ValueError(f"{name}: need z1 > z0 (got z0 = {z0:g}, z1 = {z1:g})")
     reg = Region(z0, z1, **_lateral(pack, radius))
-    vs = solid_volume(pack.x, pack.y, pack.z, pack.d, reg)
-    return Measure(name, float(z0), float(z1), reg.radius, reg.volume, vs, vs / reg.volume)
+    vs, approx = pack_solid_volume(pack, reg)
+    return Measure(name, float(z0), float(z1), reg.radius, reg.volume, vs, vs / reg.volume,
+                   approx_grains=approx)
+
+
+def bulk_fraction(pack: Pack, top: float | None = None) -> float:
+    """Sum of the grains' Volume column / volume of the container from the floor to `top` (default:
+    surface_height): the apparent packing fraction a graduated cylinder gives, every grain counted
+    whole. Exact for every type. Spheres count pi d^3 / 6, not their Volume column: builds before
+    1.4 wrote the faceted sphere mesh's volume there, 2.2 % low. Other grains count their Volume
+    column (Polyhedron, Clump: the true volume), or pi d^3 / 6 when there is none."""
+    top = surface_height(pack) if top is None else float(top)
+    c = pack.container
+    vol = np.pi / 6 * pack.d ** 3
+    if getattr(pack, "volume", None) is not None:
+        vol = np.where(_true_spheres(pack), vol, pack.volume)
+    area = c.size[0] * c.size[1] if c.type == "Box" else np.pi * c.radius ** 2
+    return float(np.sum(vol) / (area * (top - c.floor_z)))
+
+
+def _true_spheres(pack: Pack) -> np.ndarray:
+    """Grains that are spheres: listed as Sphere in Shapes.json, or, for a grain Shapes.json does not
+    list (or a pack without it), equal ScaleX, ScaleY, ScaleZ (within 1e-6 relative)."""
+    n = len(pack)
+    t = pack.table
+    if t is not None and all(k in t for k in ("ScaleX", "ScaleY", "ScaleZ")):
+        sc = t[["ScaleX", "ScaleY", "ScaleZ"]].to_numpy(float)
+        round_ = (sc.max(axis=1) - sc.min(axis=1)) <= 1e-6 * sc.max(axis=1)
+    else:
+        round_ = np.ones(n, bool)
+    if pack.shapes is None or pack.shape_id is None:
+        return round_
+    kind = np.array([pack.shapes.shapes[i].type if i >= 0 else "" for i in pack.shape_id], object)
+    return np.where(kind == "", round_, kind == "Sphere")
 
 
 def whole_pack(pack: Pack, top: float | None = None) -> Measure:

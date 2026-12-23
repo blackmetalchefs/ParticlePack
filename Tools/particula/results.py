@@ -25,6 +25,12 @@ that stopped before its final save, the poured save itself.
 
 Grains must be spheres (ScaleX = ScaleY = ScaleZ within 1e-6 relative). Pass
 `allow_nonspheres=True` to treat other grains as spheres of equal volume.
+
+Polyhedron and Clump grains (docs/FANG_LAB_SPEC.md, section 9.3): when Shapes.json lies beside
+Results.dat it is read into `pack.shapes` (particula.shapes.ShapeSet), and `pack.shape_id` gives each
+grain's shape (-1: none listed). Their `d` is the diameter of the sphere of equal volume and
+`pack.volume` (the Volume column) their true volume; density.py uses their true shapes. Such grains
+may have any scale; they are never refused as non-spheres.
 """
 from __future__ import annotations
 
@@ -67,6 +73,9 @@ class Pack:
     run_info: dict | None = field(repr=False, default=None)
     path: str | None = None
     notes: list = field(default_factory=list)   # what was assumed while loading
+    shapes: object = field(repr=False, default=None)      # particula.shapes.ShapeSet or None
+    shape_id: np.ndarray | None = field(repr=False, default=None)   # per grain, -1 = no shape
+    volume: np.ndarray | None = field(repr=False, default=None)     # Volume column (true volume)
 
     def __len__(self) -> int:
         return len(self.d)
@@ -104,7 +113,17 @@ class Pack:
         m = np.asarray(mask, bool)
         return Pack(self.names[m], self.x[m], self.y[m], self.z[m], self.d[m], self.container,
                     None if self.table is None else self.table[m].reset_index(drop=True),
-                    self.run_info, self.path, list(self.notes))
+                    self.run_info, self.path, list(self.notes), self.shapes,
+                    None if self.shape_id is None else self.shape_id[m],
+                    None if self.volume is None else self.volume[m])
+
+    @property
+    def shaped(self) -> np.ndarray:
+        """Grains whose true shape is a Polyhedron or a Clump (from Shapes.json)."""
+        if self.shapes is None or self.shape_id is None:
+            return np.zeros(len(self), bool)
+        kinds = {k: s.type in ("Polyhedron", "Clump") for k, s in self.shapes.shapes.items()}
+        return np.array([sid >= 0 and kinds[sid] for sid in self.shape_id], bool)
 
     def inside(self) -> "Pack":
         """The pack without grains that escaped the container."""
@@ -137,10 +156,13 @@ def read_results(path: str) -> pd.DataFrame:
     return df
 
 
-def sphere_diameters(df: pd.DataFrame, path: str = "", allow_nonspheres: bool = False):
+def sphere_diameters(df: pd.DataFrame, path: str = "", allow_nonspheres: bool = False,
+                     shaped=None):
     """(diameters, number of non-spheres). A grain is a sphere when ScaleX, ScaleY, ScaleZ
     agree within 1e-6 relative. Non-spheres raise unless allow_nonspheres, which uses the
-    diameter of the sphere of equal volume, (ScaleX ScaleY ScaleZ)^(1/3)."""
+    diameter of the sphere of equal volume, (ScaleX ScaleY ScaleZ)^(1/3). `shaped` marks grains
+    whose true shape is known (Shapes.json): never refused, and their diameter is the equal-volume
+    one, (ScaleX ScaleY ScaleZ)^(1/3) as well."""
     sx = df["ScaleX"].to_numpy(float)
     if "ScaleY" not in df or "ScaleZ" not in df:
         return sx, 0
@@ -151,6 +173,11 @@ def sphere_diameters(df: pd.DataFrame, path: str = "", allow_nonspheres: bool = 
     lo = np.minimum(np.minimum(sx, sy), sz)
     hi = np.maximum(np.maximum(sx, sy), sz)
     odd = (hi - lo) > 1e-6 * hi
+    if shaped is not None:
+        known = np.asarray(shaped, bool) & odd
+        odd = odd & ~known
+        if known.any():
+            sx = np.where(known, np.cbrt(sx * sy * sz), sx)
     n = int(odd.sum())
     if n and not allow_nonspheres:
         i = int(np.argmax(odd))
@@ -338,7 +365,8 @@ def infer_container(x, y, z, d) -> Container:
 def load_pack(path: str, diameter: float | None = None, run_info: str | None = None,
               drop_outside: bool = False, container: str | None = None,
               size: tuple | None = None, params: str | None = None,
-              allow_nonspheres: bool = False, quiet: bool = False) -> Pack:
+              allow_nonspheres: bool = False, quiet: bool = False,
+              shapes_as_spheres: bool = False) -> Pack:
     """Read a pack.
 
     path: Results.dat (or Results_poured.dat), or the folder holding it.
@@ -349,12 +377,26 @@ def load_pack(path: str, diameter: float | None = None, run_info: str | None = N
     drop_outside: remove grains whose centres are outside the container.
     allow_nonspheres: treat non-spherical grains as spheres of equal volume.
     quiet: do not print the one-line note when the container is inferred.
+    shapes_as_spheres: RunInfo.json names a Polyhedron or Clump grain group but Shapes.json is
+        missing: load the grains as spheres of equal volume anyway (with a note) instead of raising.
     """
     if os.path.isdir(path):
         path = os.path.join(path, "Results.dat")
     df = read_results(path)
-    d, n_odd = sphere_diameters(df, path, allow_nonspheres)
+    shape_set, shape_id, shaped = _read_shapes_beside(path, df)
+    d, n_odd = sphere_diameters(df, path, allow_nonspheres, shaped)
     notes = []
+    if shape_set is not None:
+        n_shaped = int(shaped.sum())
+        missing = int((shape_id < 0).sum())
+        kinds = sorted({shape_set.shapes[i].type for i in set(shape_id.tolist()) if i >= 0})
+        notes.append(f"Shapes.json: {n_shaped} grains are Polyhedron or Clump (d is their equal-volume "
+                     f"diameter; density.py uses their true shapes); types {', '.join(kinds)}"
+                     + (f"; {missing} grains not listed, taken as spheres" if missing else ""))
+        undescribed = [k for k in kinds if k not in ("Sphere", "Polyhedron", "Clump")]
+        if undescribed:
+            notes.append(f"Shapes.json does not describe {', '.join(undescribed)} grains: they are "
+                         "taken as spheres of diameter ScaleX")
     if n_odd:
         notes.append(f"{n_odd} non-spherical grains treated as spheres of equal volume")
     info_path = run_info or os.path.join(os.path.dirname(os.path.abspath(path)), "RunInfo.json")
@@ -363,6 +405,15 @@ def load_pack(path: str, diameter: float | None = None, run_info: str | None = N
         raise ValueError(f"{info_path}: not a JSON object")
     poured = os.path.basename(path).lower() == "results_poured.dat"
     notes.extend(run_info_notes(info, poured))
+    if shape_set is None and info is not None:
+        named = shaped_groups(info)
+        if named and not shapes_as_spheres:
+            raise ValueError(f"{path}: RunInfo.json names {', '.join(named)} but Shapes.json is not beside "
+                             "the results, so the grains' shapes are unknown; copy Shapes.json with "
+                             "Results.dat, or pass shapes_as_spheres=True to take them as spheres of equal volume")
+        if named:
+            notes.append(f"Shapes.json missing: {', '.join(named)} taken as spheres of equal volume "
+                         "(shapes_as_spheres=True); fractions near walls and surfaces are those of spheres")
     x = df["PositionX"].to_numpy(float)
     y = df["PositionY"].to_numpy(float)
     z = df["PositionZ"].to_numpy(float)
@@ -390,8 +441,42 @@ def load_pack(path: str, diameter: float | None = None, run_info: str | None = N
         notes.append(msg)
         if not quiet:
             print(msg, file=sys.stderr)
-    pack = Pack(df["Name"].astype(str).to_numpy(), x, y, z, d, cont, df, info, path, notes)
+    vol = pd.to_numeric(df["Volume"], errors="coerce").to_numpy(float) if "Volume" in df else None
+    pack = Pack(df["Name"].astype(str).to_numpy(), x, y, z, d, cont, df, info, path, notes,
+                shape_set, shape_id, vol)
+    if shape_set is not None and vol is not None:
+        bad = shaped & ~(np.isfinite(vol) & (vol > 0))
+        if bad.any():
+            i = int(np.argmax(bad))
+            raise ValueError(f"{path}: line {i + 2}: a Polyhedron or Clump grain needs a positive Volume")
     return pack.inside() if drop_outside else pack
+
+
+def shaped_groups(info: dict) -> list:
+    """The grain groups that RunInfo.json's parameters give a Polyhedron or Clump type, as
+    'Bed 1 Grain 2 (Clump)'."""
+    params = info.get("parameters") if isinstance(info, dict) else None
+    if not isinstance(params, dict):
+        return []
+    out = []
+    for k, v in params.items():
+        if k.startswith("Bed ") and k.endswith(" Type") and " Grain " in k and str(v).strip() in ("Polyhedron", "Clump"):
+            out.append(f"{k[:-5]} ({str(v).strip()})")
+    return sorted(out)
+
+
+def _read_shapes_beside(path: str, df: pd.DataFrame):
+    """(ShapeSet or None, shape id per grain, shaped mask) from the Shapes.json beside the results."""
+    n = len(df)
+    sp = os.path.join(os.path.dirname(os.path.abspath(path)), "Shapes.json")
+    if not os.path.isfile(sp):
+        return None, None, np.zeros(n, bool)
+    from .shapes import read_shapes
+    shape_set = read_shapes(sp)
+    names = df["Name"].astype(str).to_numpy()
+    sid = np.array([shape_set.grains.get(nm, -1) for nm in names], int)
+    shaped = np.array([i >= 0 and shape_set.shapes[i].type in ("Polyhedron", "Clump") for i in sid], bool)
+    return shape_set, sid, shaped
 
 
 def parse_name(name: str) -> tuple[int, int, int]:

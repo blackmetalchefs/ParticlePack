@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 
 from .params import Params, fmt_number
 
-OUTPUT_FILES = ("Results.dat", "Results_poured.dat", "RunInfo.json")
+OUTPUT_FILES = ("Results.dat", "Results_poured.dat", "RunInfo.json", "Shapes.json")
 
 EVENT = re.compile(r"^PARTICULA (\w+)\s*(.*)$")
 

@@ -219,6 +219,7 @@ public class BuildWorld : MonoBehaviour {
 
         // Save folder, PSD folder and PSD files must be inside the project (exit 2 before anything is touched)
         CheckProjectPaths();
+        ShapeLibrary.SaveFolder = saveFolderPath;   // a shape file may not be in it (ShapeLibrary.CheckedFile)
 
         // Random seed: 0 picks one (not from the clock, so runs started together differ),
         // and the log line lets every run be repeated
@@ -248,12 +249,6 @@ public class BuildWorld : MonoBehaviour {
             throw new ParameterException("Grain Count Goal = " + grainCountGoal + " gives 0 grains once each bed's and grain group's share is rounded to whole grains");
         }
 
-        // Every check is done. Only now is the save folder made ready, before any grain is made:
-        // created, or emptied when Override Output Folder = True, or exit 4 at once. So a run that
-        // ends with exit 2 or 3 has changed nothing on disk, and a run that fails later leaves no
-        // Results.dat of an earlier run behind.
-        PrepareSaveFolder();
-
         // Construct container
         string ContainerName = containerType.ToString();
         GameObject ContainerPrefab = Resources.Load("Containers/" + ContainerName) as GameObject;
@@ -266,6 +261,15 @@ public class BuildWorld : MonoBehaviour {
             ContainerScale = ContainerPrefab.GetComponent<ContainerOperations>().GetScaleFromVolume(grainVolume, estimatedPorosity);
             ContainerPrefab.GetComponent<ContainerOperations>().setContainerScale(ContainerScale);
         }
+
+        // Polyhedron and Clump grains must fit across the container (exit 2; ShapeLibrary.CheckFit)
+        ShapeLibrary.CheckFit(beds, ContainerPrefab.GetComponent<ContainerOperations>(), ContainerScale);
+
+        // Every check is done. Only now is the save folder made ready, before any grain is made:
+        // created, or emptied when Override Output Folder = True, or exit 4 at once. So a run that
+        // ends with exit 2 or 3 has changed nothing on disk, and a run that fails later leaves no
+        // Results.dat of an earlier run behind.
+        PrepareSaveFolder();
 
         ContainerPrefab.GetComponent<ContainerOperations>().containerDynamicFriction = containerDynamicFriction;
         ContainerPrefab.GetComponent<ContainerOperations>().containerStaticFriction = containerStaticFriction;

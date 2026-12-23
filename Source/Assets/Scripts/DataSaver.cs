@@ -46,6 +46,11 @@ public static class DataSaver {
 
         string filePath = saveFolder + "/Results.dat";
         System.IO.File.WriteAllText(filePath, csv.ToString());
+
+        // Polyhedron and Clump grains: every shape and which shape each grain uses (ShapeLibrary.cs).
+        // One file serves Results.dat and Results_poured.dat: the shapes do not change during a run,
+        // and it lists every grain made (a grain lost after the poured save is in the poured pack).
+        if (ShapeLibrary.HasIrregular) ShapeLibrary.WriteShapesFile(saveFolder);
     }
 
 

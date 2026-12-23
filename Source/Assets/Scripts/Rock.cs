@@ -186,6 +186,7 @@ public class Rock
             int GrainNumber = grain.GetComponent<GrainOperations>().grainNumber;
             string grainName = "B" + (bedNumber+1) + "-G" + (grain.GetComponent<GrainOperations>().grainNumber+1) + "-I" + grain.GetComponent<GrainOperations>().grainIdentifier;
             grain.name = grainName;
+            ShapeLibrary.NoteGrain(grain);      // which shape it uses, for Shapes.json
             grain.transform.parent = rockObject.GetComponent<Transform>().GetChild(bedNumber).GetComponent<Transform>().GetChild(GrainNumber).transform;
         }
     }

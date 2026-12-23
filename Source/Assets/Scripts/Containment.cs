@@ -435,6 +435,11 @@ public class Containment : MonoBehaviour
                 if (n != Vector3.zero) { hitWall = true; wallNormal = n.normalized; }
             }
 
+            // Polyhedron and Clump: their corners and outer spheres too (ShapedGrain.surfacePoints)
+            ShapedGrain shaped = it.grain as ShapedGrain;
+            if (shaped != null && shaped.surfacePoints != null)
+                ShapeSurfaces(shaped, q, pos, inv, lidClosed && it.belowLid, lidY, ref qc, ref hitFloor, ref hitLid, ref hitWall, ref wallNormal);
+
             it.belowLid = qc.y < lidY;
             if (!hitFloor && !hitLid && !hitWall) continue;
             if (containmentOff) continue;   // test option: count nothing, correct nothing
@@ -520,6 +525,96 @@ public class Containment : MonoBehaviour
         v = u + rel;
     }
 
+    // A Polyhedron's corners or a Clump's spheres that have gone into the floor, the wall or the closed
+    // lid by more than CornerTol (5 % of the equal-volume diameter): the grain is moved back by the
+    // deepest one. The sphere about the centre (above) holds the centre; this catches a corner or an
+    // outer sphere that a fast grain drives through the thin wall or floor meshes in one step.
+    // Why so loose: under a tapped pack the engine lets corners rest up to 3 % of a diameter inside its
+    // meshes (measured, 1500 grains, 40 taps). Holding them to 0.002 instead (tried) fought the engine
+    // every step: the pack never settled and tapped 0.027 denser than the same run without it. At 5 %
+    // the pass leaves a resting pack to the engine and acts only on real overshoots. The engine's resting
+    // depth does not shrink with the grain (it is about the contact offset, 0.01 by default, 17 % of a
+    // grain of 0.06): at 5 % of such a diameter the pass kept fine irregular grains from ever settling,
+    // so the tolerance is never below 3 contact offsets.
+    // Only grains whose outer radius reaches a surface are looked at.
+    const float CornerTol = 0.05f;        // of the equal-volume diameter (ShapeSurfaces)
+    const float CornerRest = 3f;          // times the contact offset, at least (ShapeSurfaces)
+
+    void ShapeSurfaces(ShapedGrain g, Vector3 q, Vector3 pos, Quaternion inv, bool lidActive, float lidY,
+                       ref Vector3 qc, ref bool hitFloor, ref bool hitLid, ref bool hitWall, ref Vector3 wallNormal)
+    {
+        Transform t = g.transform;
+        Vector3 sc = t.lossyScale;
+        float maxScale = Mathf.Max(Mathf.Abs(sc.x), Mathf.Max(Mathf.Abs(sc.y), Mathf.Abs(sc.z)));
+        float reach = g.outerRadius * maxScale;
+        float tol = Mathf.Max(CornerTol * Mathf.Abs(sc.x), CornerRest * Physics.defaultContactOffset);
+        Vector3 shift = qc - q;
+        Vector3 c = q + shift;
+        bool nearFloor = c.y - reach < floorY + tol;
+        bool nearLid = lidActive && c.y + reach > lidY - tol;
+        bool nearWall;
+        if (isCylinder) nearWall = new Vector2(c.x - axis.x, c.z - axis.y).magnitude + reach > radius - tol;
+        else nearWall = c.x - reach < minX + tol || c.x + reach > maxX - tol || c.z - reach < minZ + tol || c.z + reach > maxZ - tol;
+        if (!nearFloor && !nearLid && !nearWall) return;
+
+        float floorDepth = 0f, lidDepth = 0f, wallDepth = 0f;
+        Vector3 wallDir = Vector3.zero;
+        foreach (Vector4 p in g.surfacePoints)
+        {
+            Vector3 w = t.TransformPoint(new Vector3(p.x, p.y, p.z));
+            Vector3 qp = inv * (w - pos) + shift;
+            float rr = p.w * maxScale;
+            if (nearFloor) floorDepth = Mathf.Max(floorDepth, floorY - (qp.y - rr));
+            if (nearLid) lidDepth = Mathf.Max(lidDepth, qp.y + rr - lidY);
+            if (nearWall && isCylinder)
+            {
+                Vector2 d = new Vector2(qp.x - axis.x, qp.z - axis.y);
+                float depth = d.magnitude + rr - radius;
+                if (depth > wallDepth) { wallDepth = depth; wallDir = new Vector3(d.x, 0, d.y).normalized; }
+            }
+        }
+        if (!isCylinder && nearWall)
+        {
+            // box: deepest point past each face, pushed straight back
+            float left = 0, right = 0, front = 0, back = 0;
+            foreach (Vector4 p in g.surfacePoints)
+            {
+                Vector3 qp = inv * (t.TransformPoint(new Vector3(p.x, p.y, p.z)) - pos) + shift;
+                float rr = p.w * maxScale;
+                left = Mathf.Max(left, minX - (qp.x - rr)); right = Mathf.Max(right, qp.x + rr - maxX);
+                front = Mathf.Max(front, minZ - (qp.z - rr)); back = Mathf.Max(back, qp.z + rr - maxZ);
+            }
+            // Each axis on its own, both faces alike. A grain that fits (CheckFit at start: its length is
+            // below the width) cannot be past both faces of one axis, as left + right = its extent along
+            // the axis - the width < 0, so the push off one face never drives it into the other; if
+            // rounding ever puts it past both, it is centred between them rather than pushed off one.
+            Vector3 n = Vector3.zero;
+            float dx = BackFromFaces(left, right, tol, ref n.x), dz = BackFromFaces(front, back, tol, ref n.z);
+            qc.x += dx; qc.z += dz;
+            if (n != Vector3.zero) { hitWall = true; wallNormal = n.normalized; }
+        }
+        if (floorDepth > tol) { qc.y += floorDepth; hitFloor = true; }
+        else if (lidDepth > tol) { qc.y -= lidDepth; hitLid = true; }
+        if (isCylinder && wallDepth > tol)
+        {
+            qc -= wallDir * wallDepth;
+            hitWall = true;
+            wallNormal = wallDir;
+        }
+    }
+
+    // Box, one axis: depth past the low face and past the high face; the move along the axis (+ away from
+    // the low face) and the outward normal's component (-1 low, +1 high, the deeper one if both, left
+    // as it was if neither is past tol)
+    static float BackFromFaces(float low, float high, float tol, ref float normal)
+    {
+        bool l = low > tol, h = high > tol;
+        if (l && h) { normal = low > high ? -1f : 1f; return (low - high) / 2f; }
+        if (l) { normal = -1f; return low; }
+        if (h) { normal = 1f; return -high; }
+        return 0f;
+    }
+
     static bool SameRotation(Quaternion a, Quaternion b)
     {
         return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;   // exact: Quaternion == is approximate
@@ -561,6 +656,16 @@ public class Containment : MonoBehaviour
         Transform t = it.grain.transform;
         Vector3 s = t.lossyScale;
         it.measuredMesh = null;
+        // A grain that knows its own inner radius (a Clump: its spheres are offset from the centre, so
+        // its first SphereCollider is not a sphere about the centre)
+        float own = it.grain.InnerRadiusForWalls();
+        if (own >= 0f)
+        {
+            it.isSphere = false;
+            it.collider = it.grain.GetComponent<Collider>();
+            it.radius = own;
+            return;
+        }
         SphereCollider sphere = it.grain.GetComponent<SphereCollider>();
         if (sphere != null && sphere.enabled)
         {
