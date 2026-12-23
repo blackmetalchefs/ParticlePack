@@ -7,6 +7,8 @@
 # run time
 numpy>=1.26
 pandas>=2.2
+openpyxl>=3.1                      # Excel size tables (particula.importers); tested with 3.1.5
+tomli>=2.0; python_version < "3.11"   # powder cards and library files (tomllib from Python 3.11)
 
 # tests only
 pytest>=8.3

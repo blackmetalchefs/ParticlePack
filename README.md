@@ -194,6 +194,47 @@ PARTICULA_EXE=/path/to/Particula.x86_64 python -m pytest Tools/tests  # also run
 Tests that run the program are skipped unless `PARTICULA_EXE` names a built program. The tests that
 open a window are skipped on Linux without a display and wherever `PARTICULA_NO_WINDOW=1` is set.
 
+### Running a powder card
+
+A powder card is a short text file (TOML) naming the powders, their weight percentages and what
+to run. The tools build the size files and the parameter file, choose the unit size, container,
+grain count and seeds from the size data, run the seeds and write a report. From `Tools/`:
+
+```toml
+# mix.toml
+title = "Coarse with 30 % fines"
+library = "../powders"            # folder of powders added with `library add`
+
+[[powder]]
+name = "coarse-45"
+weight_percent = 70
+
+[[powder]]
+file = "fines_laser.csv"          # or a size-data file beside the card
+density_g_cm3 = 4.43
+weight_percent = 30
+
+[run]
+mode = "pour+tap"                 # or "pour"
+```
+
+```
+python -m particula import sample-a.dat                      # show what a size file holds
+python -m particula library add sample-a.dat --library ../powders --name coarse-45 \
+    --material "CP-Ti" --density 4.51 --density-source handbook
+python -m particula card check mix.toml                      # every automatic choice, in words
+python -m particula card run mix.toml --exe /path/to/Particula.x86_64
+python -m particula report runs/mix-20261222-101500
+```
+
+Size files can be Shimadzu WingSALD `.dat` or `.csv` exports, CSV or Excel tables of size
+channels (differential or cumulative), sieve analyses and lists of measured diameters (see
+`Tools/particula/importers.py`). The run folder holds `choices.txt` (each automatic choice and the
+card key that overrides it), the size and parameter files, one folder per seed and
+`report.txt`/`report.json`/`seeds.csv`: poured and tapped packing fraction and density in g/cm3,
+the Hausner ratio and the spread over seeds. As the report says, these are comparisons between runs
+set up the same way, not validated predictions of a measured tap density.
+
 ### Building
 
 Open `Source/` in Unity **2020.3.48f1**, or build from the command line with the script in
