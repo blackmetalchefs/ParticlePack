@@ -276,3 +276,32 @@ computed for any type.
 | `library.py` | A folder of powders, each stored once with its size data and density, used by name in cards |
 | `report.py` | The tap-density report of a card: poured and tapped density in g/cm3 and as fractions, Hausner ratio, the tap curve, spread over seeds, and warnings |
 | `physical.py` | Convert physical values (microns, kg/m3, a Hamaker constant or surface energy) to simulation units and back |
+
+A powder card is a TOML file: `title`, `library`, one `[[powder]]` table per powder (`name` from
+the library or `file`, `weight_percent`, `density_g_cm3`, `label`, import options), `[run]`
+(`mode` = `pour` or `pour+tap`, and the overrides `seeds`, `taps`, `tap_height_coarse`, `plateau`,
+`friction`, `unit_um`, `width_coarse`, `height_coarse`, `grains`, `max_grains`,
+`max_fines_cut_percent`, `parallel`, `timeout_minutes`), `[contact]` (`rolling_resistance`, and
+`cohesion` or `surface_energy_J_m2` with `adhesion_model` or `hamaker_J` with `separation_nm`, and
+`cohesion_range`), and `[parameters]` (parameter-file keys; `Grain <setting>` applies to every
+grain group). An unknown key is an error naming the nearest valid key; weights must sum to
+100 within 0.5. Until irregular grains are connected, a card refuses grain types other than Sphere.
+
+Automatic choices, each written to `choices.txt` with the key that overrides it: the coarse
+diameter is the blend's volume-weighted D90; one simulation unit is that diameter; the cylinder is
+8 coarse diameters wide and the pack 6 tall; the grain count fills that volume at a packing of
+0.6; when that exceeds `max_grains` (4000) the container is narrowed to no less than 5 coarse
+diameters, then the finest sizes are cut (up to 5 % of the volume), then the container is narrowed
+to no less than 3, and below that the card is refused; 3 seeds (5 when fewer than 50 grains are
+coarser than the volume D50); 50 taps of one coarse diameter; friction 0.5. Cutting fines changes
+the blend, so the report prints the weight split actually run beside the card's.
+
+A run folder holds `card.toml`, `choices.txt` and `choices.json`, `blend.csv`, `PDFs/`,
+`Parameters.txt`, one `seed_<n>/` folder per seed, and `report.txt`, `report.json` and `seeds.csv`.
+The report uses ONE measure for every seed and for both the poured and the tapped state: the core
+region when it exists without a warning in all of them, otherwise the whole pack, and names it.
+Density in g/cm3 is that packing fraction times the volume-weighted density of the grains in the
+pack. The spread is a sample standard deviation over seeds.
+
+`physical.py`: a physical cohesion C (pull-off force per reduced radius, N/m) becomes
+C / L^2 in simulation units, with L the unit size in metres, which keeps every grain's Bond number.
