@@ -156,8 +156,10 @@ def test_solid_density_weights_grains_by_volume(tmp_path):
 
 def test_report_command_writes_the_files(folder, capsys):
     from particula.__main__ import main
-    assert main(["report", folder]) == 0
-    assert "Measure: core" in capsys.readouterr().out
+    # seed 3 of the fixture has no final pack (exit 5): the command says so and exits 1
+    assert main(["report", folder]) == 1
+    out = capsys.readouterr()
+    assert "Measure: core" in out.out and "no final pack from seed 3 (1 of the 3 seeds" in out.err
     for f in ("report.txt", "report.json", "seeds.csv"):
         assert os.path.isfile(os.path.join(folder, f))
     rows = open(os.path.join(folder, "seeds.csv"), encoding="utf-8").read().splitlines()
@@ -396,3 +398,115 @@ def test_program_outer_radius_is_quoted_per_seed(tmp_path):
     assert [r["outer_radius_max"] for r in rep["seeds"]] == [{"B1-G1": 1.71}, {"B1-G1": 1.5}]
     rep["settings"]["groups"][0]["shape"] = {"type": "Polyhedron", "parameters": "Corners = 4", "outer_radius_bound": 1.84}
     assert "largest outer radius the program drew, per seed: 1.71, 1.5 (the tool's estimate 1.84)" in R.text(rep)
+
+
+# --- final review: unreadable files, weight per seed, the rim per state, values as written -------
+def test_one_truncated_run_info_does_not_stop_the_report(folder):
+    with open(os.path.join(folder, "seed_2", "Output1", "RunInfo.json"), "w") as fh:
+        fh.write('{"container": {"type": "Cyl')
+    rep = R.build(folder)
+    assert [r["saved"] for r in rep["seeds"]] == [True, False, False]
+    assert any("seed 2: RunInfo.json is unreadable" in w for w in rep["warnings"])
+    assert rep["summary"]["tapped"]["fraction"]["n"] == 1
+
+
+def test_an_incomplete_choices_json_is_exit_2_with_one_line(folder, capsys):
+    from particula.__main__ import main
+    p = os.path.join(folder, "choices.json")
+    d = json.load(open(p))
+    del d["groups"]
+    json.dump(d, open(p, "w"))
+    assert main(["report", folder]) == 2
+    err = capsys.readouterr().err
+    assert "incomplete, groups missing" in err and err.count("\n") == 1
+
+
+def test_weight_per_powder_and_grains_above_the_rim_per_state(tmp_path):
+    # grain 1 d = 1 at 8000, grain 2 (group 2) d = 0.5 at 4000: masses 8000 and 500, so 94.118 and
+    # 5.882 wt %. Container 12 tall: grain 3 at z = 12.4 has its centre above the rim.
+    d = tmp_path / "Output1"
+    d.mkdir()
+    (d / "Results.dat").write_text(HEAD + "B1-G1-I1 0 0 0.5 0 0 0 1 1 1 1 8000 0.5236 3\n"
+                                          "B1-G2-I1 1.2 0 0.25 0 0 0 0.5 0.5 0.5 1 4000 0.0654 1\n", encoding="utf-8")
+    run_info(str(d / "RunInfo.json"), diameter=4.0)
+    m = R.measure_pack(str(d / "Results.dat"), 0.25)
+    assert m["weight_percent_by_group"] == pytest.approx({1: 8000 / 85, 2: 500 / 85}, rel=1e-12)
+    assert m["above_rim"] == 0
+    (d / "Results.dat").write_text(HEAD + "B1-G1-I1 0 0 0.5 0 0 0 1 1 1 1 8000 0.5236 3\n"
+                                          "B1-G1-I2 0 0 12.4 0 0 0 1 1 1 1 8000 0.5236 3\n", encoding="utf-8")
+    assert R.measure_pack(str(d / "Results.dat"), 0.25)["above_rim"] == 1
+
+
+def test_a_poured_pack_above_the_rim_is_flagged_although_tapping_brings_it_down(folder):
+    o = os.path.join(folder, "seed_1", "Output1", "Results_poured.dat")
+    with open(o, "a", encoding="utf-8") as fh:
+        fh.write("B1-G1-I99999 0 0 12.3 0 0 0 0.5 0.5 0.5 1 8000 0.0654 1\n")
+    w = R.build(folder)["warnings"]
+    assert any(x.startswith("seed 1, poured state: 1 grains have their centre above the rim") for x in w)
+    assert not any(x.startswith("seed 1, tapped state") for x in w)
+
+
+def test_the_report_gives_each_powders_weight_per_seed(folder):
+    rep = R.build(folder)
+    g = rep["settings"]["groups"][0]
+    assert g["weight_percent_seeds"] == [100.0, 100.0] and g["weight_percent_run"]["mean"] == 100.0
+    assert "100 wt % in the packs (mean over 2 seeds" in R.text(rep)
+
+
+def test_a_core_thinner_than_two_grains_falls_back_to_the_whole_pack(folder):
+    # d = 0.5, so D43 = 0.5 and 2 D43 = 1. Lattice centres 0.25 ... 3.25 (height 3.7): the top is
+    # about 3.5, the core with margins of 1.5 runs from 1.5 to about 2.0, under 1 tall
+    from particula import density as dn
+    from particula.results import load_pack
+    for s in (1, 2):
+        o = os.path.join(folder, f"seed_{s}", "Output1")
+        for f, a in (("Results.dat", 0.5), ("Results_poured.dat", 0.55)):
+            write_pack(os.path.join(o, f), 0.5, a, 4.0, 3.7, 8000)
+    core = dn.core_region(load_pack(os.path.join(folder, "seed_1", "Output1", "Results.dat"), quiet=True),
+                          wall=1.5, floor=1.5, surface=1.5)
+    assert core.z1 - core.z0 < 1 and core.warning.startswith("core height")
+    rep = R.build(folder)
+    assert rep["summary"]["measure"] == "whole" and "core height" in rep["summary"]["measure_reason"]
+
+
+def test_parameter_overrides_are_reported_as_run(tmp_path):
+    powder_file(str(tmp_path / "lib"), "p", [20.0], 8.0)
+    card = tmp_path / "c.toml"
+    card.write_text('library = "lib"\n[[powder]]\nname = "p"\nweight_percent = 100\n[run]\nmode = "pour+tap"\n'
+                    'seeds = 1\ntaps = 20\n[parameters]\n"Grain Dynamic Friction" = 0.1\n"Grain Static Friction" = 0.1\n'
+                    '"Container Dynamic Friction" = 0.1\n"Container Static Friction" = 0.1\n"Tap Rate" = 0.4\n',
+                    encoding="utf-8")
+    plan = C.plan_card(C.read_card(str(card)))
+    out = tmp_path / "run"
+    C.write_plan(plan, str(out))
+    txt = R.text(R.build(str(out)))
+    assert "at 0.4 a simulated second; friction 0.1;" in txt
+    assert '[parameters] from the card, as written to the parameter file: Grain Dynamic Friction = 0.1' in txt
+
+
+def test_an_unreadable_run_result_json_leaves_the_seed_out_with_a_warning(folder):
+    with open(os.path.join(folder, "seed_2", "run_result.json"), "w") as fh:
+        fh.write('{"exit_code": 0, "timed')
+    rep = R.build(folder)
+    row = rep["seeds"][1]
+    assert row["exit_code"] is None and row["saved"] is False and row["error"] == "run_result.json is unreadable"
+    assert any(w.startswith("seed 2: no final pack (exit None: run_result.json is unreadable)") for w in rep["warnings"])
+    assert [r["saved"] for r in rep["seeds"]] == [True, False, False]
+
+
+def test_grains_hidden_by_disappear_at_bottom_are_reported_not_lost(folder):
+    p = os.path.join(folder, "seed_1", "Output1", "RunInfo.json")
+    info = json.load(open(p, encoding="utf-8"))
+    info["disappeared_grains"] = 25
+    json.dump(info, open(p, "w", encoding="utf-8"))
+    rep = R.build(folder)
+    assert [r["disappeared_grains"] for r in rep["seeds"]] == [25, 0, None]    # absent = 0; no RunInfo: None
+    assert "seed 1: 25 grains were hidden by Disappear At Bottom and are not in the saved pack" in rep["warnings"]
+    assert not any("seed 2:" in w and "Disappear" in w for w in rep["warnings"])
+    R.write(rep, folder)
+    import csv as _csv
+    rows = list(_csv.DictReader(open(os.path.join(folder, "seeds.csv"), encoding="utf-8")))
+    assert [r["disappeared_grains"] for r in rows] == ["25", "0", ""]
+    assert " hidden " in R.text(rep)
+    from particula.results import run_info_notes
+    assert any("25 grains were hidden by Disappear At Bottom" in n for n in run_info_notes(info))

@@ -257,7 +257,7 @@ as written in the file; then `PDF Multiplier` multiplies and `PDF Offset` is add
 | Module | Holds |
 |---|---|
 | `params.py` | Read, edit and write parameter files; find duplicate keys |
-| `runner.py` | Run the program with a time limit and one job worker thread (`workers`); parse `PARTICULA` log lines; return exit code, events and output paths. Before a run it deletes Results.dat, Results_poured.dat and RunInfo.json from the save folder; `saved` is true only for exit 0 with Results.dat present; `poured_saved` reports Results_poured.dat. Before writing or deleting anything it resolves the save folder, the PSD folder and the PSD files and raises ValueError unless each is strictly inside the work folder |
+| `runner.py` | Run the program with a time limit and one job worker thread (`workers`); parse `PARTICULA` log lines; return exit code, events and output paths. Before a run it deletes run.log from the work folder and Results.dat, Results_poured.dat, RunInfo.json, Shapes.json and TapCurve.csv from the save folder; it stops each run with everything the run started (a Windows job object, a Linux process group) at the time limit, when asked to stop, and on Windows when the Python process dies; `saved` is true only for exit 0 with Results.dat present; `poured_saved` reports Results_poured.dat. Before writing or deleting anything it resolves the save folder, the PSD folder and the PSD files and raises ValueError unless each is strictly inside the work folder |
 | `results.py` | Read Results.dat and RunInfo.json; container geometry (from RunInfo, or inferred for 1.3 output). Loading a pack adds notes for `overfilled`, `settled: false`, lost grains, and for a poured pack; a null container field in RunInfo.json is an error naming the field |
 | `density.py` | Packing fraction: whole pack, height slices, core region away from the walls |
 | `psd.py` | Build PSD files from sieve-cut weight fractions and measured diameters; unit conversion |
@@ -535,7 +535,34 @@ allowed and every settle phase lasting `Settle Max Time`. An estimate above 2 ho
 warning that names what drives it.
 
 A run folder holds `card.toml`, `choices.txt` and `choices.json`, `blend.csv`, `PDFs/`,
-`Parameters.txt`, one `seed_<n>/` folder per seed, and `report.txt`, `report.json` and `seeds.csv`.
+`shapes/` (when a powder takes its shape from a file), `Parameters.txt`, one `seed_<n>/` folder per
+seed (each with its own `shapes/`), and `report.txt`, `report.json` and `seeds.csv`.
+
+Files a card names: `file`, `shape_file` and `library` must resolve (links followed) inside the
+card's folder or inside the folder given with `--library` (or `PARTICULA_LIBRARY`); a library
+entry's `size_file` and `shape_file` must be bare file names beside the entry, and the entry, its
+size file, the `.ocf` beside it and its shape file must resolve (links and junctions followed)
+inside the library folder. UNC paths
+(`\\server\share`, `//server/share`) and device paths (`\\.\`, `\\?\`, Windows device
+names such as NUL) are refused before any file-system call. The command-line switch
+`--allow-outside` of `card check` and `card run` (never a card key) lifts the containment, UNC
+paths included. An error about a file that does not parse names the file, the line and what was
+expected; of a size file only column headers, sheet names and sieve labels are shown (cut to 40
+printable characters), of an `.ocf` only a `std:` value of up to three digits, and a value from a
+library powder file or a shape setting only when it is a number or a plain text of at most 40
+characters. Limits: a card may ask at most 50000 grains, 20 seeds,
+`parallel` up to 8 and the logical cores, `taps` up to 5000 (TAPS_MAX), and `timeout_minutes` up to
+2880, which also caps the time limit the tool computes when `timeout_minutes` is not given (the
+refusal names the keys that drive it); a size file at most
+20 MB, 200000 rows and 500 columns, and an Excel workbook at most 100 MB unpacked and 2 million cells. A card refuses shake keys in `[parameters]` (a card models a
+pour and taps; only values that turn the shake off pass), a Tap Rate too fast for the tap height
+(when not given it is min(0.8, 0.98 x the fastest the program allows)), and a powder that the
+program's rounding gives no grains. Values the card and the report state are read back from the
+parameter file, so `[parameters]` overrides show as run, and the report lists them.
+`seeds.csv` and the report's seed table carry `disappeared_grains` from RunInfo.json (grains hidden
+by Disappear At Bottom, 0 when the key is absent, empty without a RunInfo.json); such grains are
+accounted for, not lost, also in `psd compare` (`--disappeared`, else read from the RunInfo.json
+beside the results file).
 The report uses ONE measure for every seed and for both the poured and the tapped state: the core
 region when it exists without a warning in all of them, otherwise the whole pack, and names it.
 Density in g/cm3 is that packing fraction times the volume-weighted density of the grains in the

@@ -571,6 +571,12 @@ def core_region(pack: Pack, wall: float | None = None, floor: float | None = Non
         # high, with a spread of up to 18 points, on the lab's 2.5-wide containers
         m.warning = (f"core radius {r:.3g} is under 2 volume-weighted grain diameters ({d43:.3g}); "
                      "the value is noisy and reads high. Use a wider container or the whole-pack value.")
+    elif z1 - z0 < 2 * d43:
+        # a core a fraction of a grain tall samples one layer of grains: a monosized pack read 63 %
+        # in such a core against 48 % for the whole pack
+        m.warning = (f"core height {z1 - z0:.3g} is under 2 volume-weighted grain diameters ({d43:.3g}); "
+                     "the value samples about one layer and is not to be trusted. Use a taller pack "
+                     "or the whole-pack value.")
     return m
 
 

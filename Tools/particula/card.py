@@ -65,7 +65,9 @@ density. "Coarse diameter" d_c is the blend's volume-weighted D90.
 4. When N exceeds `max_grains` (12000 by default: a 3-seed sphere card of that size with plateau
    tapping is estimated at about an hour, all seeds at once with one job worker each; the old 4000,
    set when runs were slowed by thread contention, ran fine-rich blends 3 to 5 coarse diameters
-   wide with 5 to 10 % of their volume cut, and those read 8 to 15 points low in a calibration),
+   wide with 5 to 10 % of their volume cut; in the one comparison done so far such narrow,
+   fines-cut whole-pack runs read low by roughly 5 to 15 percentage points against measured tap
+   density, and no contact setting closed the gap),
    in order: (a) narrow the container, but not below 5 coarse diameters; (b) cut the fine tail: drop
    the fewest finest rows that bring N under the limit, removing at most `max_fines_cut_percent` =
    5 % of the volume, then widen again as far as the cut allows (up to the target); (c) narrow
@@ -158,7 +160,7 @@ from .tomlio import TomlError, load_toml
 TOP_KEYS = {"title", "library", "powder", "run", "contact", "parameters"}
 POWDER_KEYS = {"name", "file", "weight_percent", "density_g_cm3", "label", "format", "basis",
                "columns", "sizes", "edge_side", "sheet", "column", "mesh", "pan_lower_um",
-               *SH.SHAPE_KEYS}
+               "weight_column", "unit_um", *SH.SHAPE_KEYS}
 RUN_KEYS = {"mode", "seeds", "taps", "tap_height_coarse", "plateau", "plateau_change", "plateau_window",
             "friction", "unit_um", "width_coarse", "height_coarse", "grains", "max_grains",
             "max_fines_cut_percent", "parallel", "timeout_minutes", "poured_packing"}
@@ -178,6 +180,10 @@ SETTLE_LARGE_GRAINS = 3000    # above this many grains (the final settle took 21
                               # 4000 and 8000 grains, against 7 to 8 for the poured one, and missed
                               # 30 s at 8000 and 16000)
 LONG_RUN_S = 7200.0           # warn when the estimate per seed is above this
+UNIT_RANGE = (0.7, 1.5)       # coarse diameter in units outside this: a warning (tolerances are in units)
+G_PROGRAM = 9.81              # the program's gravity (BuildWorld.Gravity: |Physics.gravity.y|, Unity's 9.81)
+TAP_RATE_MARGIN = 0.98        # the tap rate chosen is at most this share of the fastest the program allows
+CORE_MARGIN_COARSE = 1.5      # the report's core margin (report.CORE_MARGIN_COARSE), for the thin-core warning
 PREFAB_SPIN = 7.0             # the grain prefabs' Max Angular Velocity (rad/s)
 PLATEAU_TAPS = 200            # most taps with plateau = true when taps is not given
 PLATEAU_TAPS_EXPECTED = 60    # taps the run-time estimate assumes with plateau = true
@@ -226,6 +232,67 @@ OWNED = {"Grain Count Goal": "[run] grains", "Container Scale": "[run] width_coa
 
 class CardError(ValueError):
     pass
+
+
+def check_parallel(n: int, where: str) -> int:
+    """n runs at once, refused above PARALLEL_MAX or the logical cores of this computer."""
+    cores = os.cpu_count() or 1
+    if n > PARALLEL_MAX:
+        raise CardError(f"{where} = {n} is more than the limit of {PARALLEL_MAX} runs at once (PARALLEL_MAX)")
+    if n > cores:
+        raise CardError(f"{where} = {n} is more than the {cores} logical cores of this computer")
+    return n
+
+
+# Hard limits on what a card may ask (a card over one is refused by `card check`, naming the limit)
+GRAINS_MAX = 50000            # grains per pack ([run] grains and max_grains)
+SEEDS_MAX = 20                # seeds per card
+TIMEOUT_MAX_MINUTES = 2880    # [run] timeout_minutes and the computed time limit per run (two days)
+TAPS_MAX = 5000               # [run] taps ("Tap Count" is set by the tool from it)
+TIME_KEYS = ("Fixed Delta Time", "Time Scale", "Deposition Rate Per Sec", "Tap Rate", "Settle Max Time")
+# parameter-file keys of the shake (spec 8): a card models a pour and taps only
+SHAKE_KEYS = ("Shake After Deposition", "Shake Frequency", "Shake Duration", "Lid During Agitation")
+# names Windows keeps for devices: a file or folder of that name (any extension) is the device
+_DEVICE_NAMES = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def is_device_name(name: str) -> bool:
+    """True for a Windows device name such as NUL, CON or COM1, with or without an extension."""
+    return name.split(".", 1)[0].strip().lower() in _DEVICE_NAMES
+
+
+def is_network_or_device_path(value: str) -> bool:
+    """True for a UNC path (\\\\server\\share, //server/share) or a device path (\\\\.\\, \\\\?\\): the
+    tool refuses these before any file-system call touches them, unless --allow-outside is given."""
+    s = str(value).replace("/", "\\")
+    return s.startswith("\\\\")
+
+
+def contained_path(value: str, base: str, roots, what: str, allow_outside: bool = False) -> str:
+    """The absolute path of a file a card names (`value`, relative to the card's folder `base`). By
+    default it must resolve (links followed) inside one of the folders `roots` (the card's folder and
+    the --library folder); UNC and device paths are refused before the file system is touched.
+    allow_outside (the command-line switch --allow-outside) lifts both rules."""
+    from .runner import real_path
+    if allow_outside:
+        return os.path.normpath(value if os.path.isabs(value) else os.path.join(base, value))
+    if is_network_or_device_path(value):
+        raise CardError(f"{what} {value!r} is a network (UNC) or device path; copy the file into the card's "
+                        "folder, or pass --allow-outside on the command line")
+    if is_device_name(os.path.basename(value.replace("\\", "/"))):
+        raise CardError(f"{what} {value!r} is a Windows device name; rename the file")
+    full = real_path(value if os.path.isabs(value) else os.path.join(base, value))
+    for root in roots:
+        r = real_path(root)
+        prefix = os.path.normcase(r if r.endswith(os.sep) else r + os.sep)
+        if os.path.normcase(full) == os.path.normcase(r) or os.path.normcase(full).startswith(prefix):
+            return full
+    fix = ("give the library folder with --library on the command line, " if what.endswith(": library")
+           else "copy it beside the card, ")
+    raise CardError(f"{what} {value!r} is outside the card's folder" + (" and the library folder" if len(roots) > 1 else "")
+                    + "; " + fix + "or pass --allow-outside on the command line (cards from "
+                    "others should stay contained)")
 
 
 def _template_keys():
@@ -293,25 +360,34 @@ def _text(v, what, where):
     return v
 
 
-def read_card(path: str, library: str | None = None) -> Card:
+def read_card(path: str, library: str | None = None, allow_outside: bool = False) -> Card:
     """Read and check a card. Every problem is a CardError naming the key or the powder.
 
     library: a library folder from the command line; a relative path is taken from the current
     folder, as is $PARTICULA_LIBRARY. The card's own `library` key is taken from the card's
-    folder. Order: this argument, the card's key, the environment variable."""
+    folder. Order: this argument, the card's key, the environment variable.
+    Files the card names (`file`, `shape_file`, `library`) must lie inside the card's folder or
+    the library folder given on the command line (or $PARTICULA_LIBRARY); UNC and device paths are
+    refused. allow_outside (--allow-outside, command line only) lifts this (`contained_path`)."""
+    if not allow_outside and is_network_or_device_path(path):
+        raise CardError(f"{path}: a network (UNC) or device path; copy the card to this computer, or pass "
+                        "--allow-outside")
     try:
         doc = load_toml(path)
     except TomlError as exc:
         raise CardError(str(exc)) from None
     _check_keys(doc, TOP_KEYS, path)
     base = os.path.dirname(os.path.abspath(path))
+    roots = [base]
     if library is not None:
         lib_dir = os.path.abspath(_text(library, "library", "--library"))
+        roots.append(lib_dir)
     elif "library" in doc:
-        lib_dir = _text(doc["library"], "library (a folder path)", path)
-        lib_dir = lib_dir if os.path.isabs(lib_dir) else os.path.join(base, lib_dir)
+        lib_dir = contained_path(_text(doc["library"], "library (a folder path)", path), base, roots,
+                                 f"{path}: library", allow_outside)
     elif os.environ.get("PARTICULA_LIBRARY"):
         lib_dir = os.path.abspath(os.environ["PARTICULA_LIBRARY"])
+        roots.append(lib_dir)
     else:
         lib_dir = None
     title = doc.get("title", os.path.splitext(os.path.basename(path))[0])
@@ -363,8 +439,19 @@ def read_card(path: str, library: str | None = None) -> Card:
             raise CardError(f"{w}: taps = {checked['taps']} with plateau = true: the program needs at least "
                             f"2 x plateau_window = {2 * win} taps (it compares two windows of {win} taps); "
                             "raise taps or lower plateau_window")
-    if checked.get("seeds") is not None and checked["seeds"] > 50:
-        raise CardError(f"{w}: seeds = {checked['seeds']} is more than 50")
+    if checked.get("seeds") is not None and checked["seeds"] > SEEDS_MAX:
+        raise CardError(f"{w}: seeds = {checked['seeds']} is more than the limit of {SEEDS_MAX} (SEEDS_MAX)")
+    for k in ("grains", "max_grains"):
+        if checked.get(k) is not None and checked[k] > GRAINS_MAX:
+            raise CardError(f"{w}: {k} = {checked[k]} is more than the limit of {GRAINS_MAX} grains per pack "
+                            "(GRAINS_MAX)")
+    if checked.get("parallel") is not None:
+        check_parallel(checked["parallel"], w + ": parallel")
+    if checked.get("taps", 0) > TAPS_MAX:
+        raise CardError(f"{w}: taps = {checked['taps']} is more than the limit of {TAPS_MAX} (TAPS_MAX)")
+    if checked.get("timeout_minutes", 0) > TIMEOUT_MAX_MINUTES:
+        raise CardError(f"{w}: timeout_minutes = {checked['timeout_minutes']:g} is more than the limit of "
+                        f"{TIMEOUT_MAX_MINUTES} minutes (TIMEOUT_MAX_MINUTES)")
     if "timeout_minutes" in checked and checked["timeout_minutes"] < 2:
         raise CardError(f"{w}: timeout_minutes = {checked['timeout_minutes']:g}; give at least 2 (the program "
                         "needs a margin below the limit to stop cleanly)")
@@ -407,6 +494,17 @@ def read_card(path: str, library: str | None = None) -> Card:
                             (f"; use {via}" if via else "; it cannot be changed from a card"))
         if k not in valid:
             raise CardError(unknown_key_message(k, valid - set(OWNED), f"{path} [parameters]"))
+        off = {"Shake After Deposition": False, "Shake Transversely": False, "Shake Rotationally": False,
+               "Shake Duration": 0}
+        if k in off or k == "Shake Frequency":
+            turns_off = k in off and (v is False if isinstance(off[k], bool) else
+                                      (not isinstance(v, bool) and isinstance(v, (int, float)) and v == 0))
+            if not turns_off:
+                raise CardError(f"{path} [parameters]: {k!r} = {v!r}: cards model a pour and taps only, and the "
+                                "report has no state for a shaken pack; for a shake, write a parameter file and run "
+                                "the program with it directly (-params)"
+                                + (f"; only {k!r} = {str(off[k]).lower() if isinstance(off[k], bool) else off[k]} "
+                                   "(no shake) is accepted" if k in off else ""))
         if k == "Grain Scale":
             raise CardError(f"{path} [parameters]: \"Grain Scale\" changes the grain size after the container "
                             "and the grain count were chosen, so cards refuse it; for elongated or flat grains "
@@ -436,6 +534,12 @@ def read_card(path: str, library: str | None = None) -> Card:
             raise CardError(f"{where}: mesh must be true or false")
         if "pan_lower_um" in p:
             _num(p["pan_lower_um"], "pan_lower_um", where)
+        if "unit_um" in p:
+            _num(p["unit_um"], "unit_um (microns per value of a diameter list)", where)
+        if "weight_column" in p and (isinstance(p["weight_column"], bool)
+                                     or not isinstance(p["weight_column"], (str, int))
+                                     or (isinstance(p["weight_column"], str) and not p["weight_column"].strip())):
+            raise CardError(f"{where}: weight_column must be a header (text) or a column number (from 0)")
         if ("name" in p) == ("file" in p):
             raise CardError(f"{where}: give name (a library powder) or file (a size-data file), not both or neither")
         if "weight_percent" not in p:
@@ -447,9 +551,12 @@ def read_card(path: str, library: str | None = None) -> Card:
             if not 0.5 <= dens <= 25:
                 raise CardError(f"{where}: density_g_cm3 = {dens:g} is not a solid density in g/cm3 (0.5 to 25)")
         opts = {k: p[k] for k in ("basis", "columns", "sizes", "edge_side", "sheet", "column", "mesh",
-                                  "pan_lower_um") if k in p}
+                                  "pan_lower_um", "weight_column", "unit_um") if k in p}
+
+        def inside(f, what=f"{where}: shape_file"):
+            return contained_path(f, base, roots, what, allow_outside)
         try:
-            card_shape = SH.parse_shape(p, where, base)
+            card_shape = SH.parse_shape(p, where, base, resolve=inside)
         except ValueError as exc:
             raise CardError(str(exc)) from None
         if "name" in p:
@@ -474,7 +581,7 @@ def read_card(path: str, library: str | None = None) -> Card:
                                   "card" if dens is not None else pw.density_source, shape, shape_src))
         else:
             f = p["file"]
-            fp = f if os.path.isabs(f) else os.path.join(base, f)
+            fp = contained_path(f, base, roots, f"{where}: file", allow_outside)
             if dens is None:
                 raise CardError(f"{where}: file {f!r} needs density_g_cm3 (the material's true density)")
             try:
@@ -490,11 +597,14 @@ def read_card(path: str, library: str | None = None) -> Card:
                         f"({', '.join(f'{u.label} {u.weight_percent:g}' for u in uses)})")
     labels = [u.label for u in uses]
     for u in uses:
-        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", u.label):
+        if not NAME_RE.fullmatch(u.label):
             raise CardError(f"{path}: powder label {u.label!r} must be letters, digits, '-', '_' or '.' "
                             "(it names a file); set label = \"...\"")
-        if not re.search(r"[A-Za-z0-9_-]$", u.label):
+        if u.label.endswith("."):
             raise CardError(f"{path}: powder label {u.label!r} must not end in a dot")
+        if is_device_name(u.label):
+            raise CardError(f"{path}: powder label {u.label!r} is a Windows device name (it names a file); "
+                            "set label = \"...\"")
     if len({l.lower() for l in labels}) != len(labels):
         raise CardError(f"{path}: two powders have the same label ({labels}); set label = \"...\" on one")
     return Card(os.path.abspath(path), title, mode, uses, checked, dict(contact), dict(params),
@@ -531,6 +641,8 @@ class Plan:
     estimate: dict | None = None
     plateau: dict | None = None
     time_step: float = DT_DEFAULT
+    tap_rate: float = 0.8
+    frictions: dict = field(default_factory=dict)      # grain and container friction as written
 
     def choices_text(self) -> str:
         lines = [f"Powder card: {self.card.path}", f"Title: {self.card.title}", ""]
@@ -545,6 +657,11 @@ class Plan:
                          f"{g['density_g_cm3']:g} g/cm3, {len(g['rows'])} PSD rows, "
                          f"{g['number_share'] * 100:.4g} % of the grains (about {g['grains_expected']} grains), "
                          f"{g['volume_share'] * 100:.4g} % of the solid volume; grains: {shape_summary(g)}")
+        lines.append("")
+        lines.append("Size data, as read (every assumption the reader made):")
+        for g in self.groups:
+            lines.append(f"- {g['label']} ({g.get('size_format') or 'size data'}):")
+            lines += [f"    {n}" for n in g.get("size_notes") or ["(no notes)"]]
         if self.warnings:
             lines.append("")
             lines.append("Warnings:")
@@ -565,7 +682,24 @@ class Plan:
                 "choices": [{"topic": t, "text": s} for t, s in self.choices],
                 "warnings": list(self.warnings), "parallel": self.parallel, "timeout_s": self.timeout_s,
                 "cohesion": self.cohesion, "contact": self.contact, "fit": self.fit,
-                "estimate": self.estimate, "plateau": self.plateau, "time_step": self.time_step}
+                "estimate": self.estimate, "plateau": self.plateau, "time_step": self.time_step,
+                "tap_rate": self.tap_rate, "frictions": self.frictions,
+                "parameters_from_card": {k: v for k, v in self.card.parameters.items()},
+                "parameters_written": self.stated_parameters()}
+
+    def stated_parameters(self) -> dict:
+        """The parameter-file values the choices and the report state, read back from the finished
+        parameter file (so a [parameters] override shows as run)."""
+        if self.params is None:
+            return {}
+        keys = list(STATED_KEYS) + [f"Bed 1 Grain {k} {x}" for k in range(1, len(self.groups) + 1)
+                                    for x in ("Dynamic Friction", "Static Friction", "Bounciness")]
+        out = {}
+        for k in keys:
+            v = self.params.get(k)
+            if v is not None:
+                out[k] = v
+        return out
 
 
 def duration(seconds, figures=2) -> str:
@@ -638,6 +772,12 @@ def plan_card(card: Card) -> Plan:
                     + ("(given in the card)." if "unit_um" in r else
                        "(the coarse diameter to 3 figures, so a coarse grain is 1 unit; [run] unit_um).")))
     dc = coarse_um / unit_um                                   # coarse diameter in units
+    if not UNIT_RANGE[0] <= dc <= UNIT_RANGE[1]:
+        warns.append(f"[run] unit_um = {unit_um:g} um makes the coarse diameter {dc:.3g} units, outside "
+                     f"{UNIT_RANGE[0]:g} to {UNIT_RANGE[1]:g}: the program's settle threshold (0.02 units/s), "
+                     "contact offset (0.01 units) and Cohesion Range are fixed in units, so results shift with "
+                     "the unit (on a 40 um powder, unit_um = 400 moved the poured packing by 2.6 points); leave "
+                     "unit_um out for 1 unit = the coarse diameter")
     d = blend_um.diameters / unit_um
     p = blend_um.number_fractions()
     labels = np.array(blend_um.labels)
@@ -718,7 +858,8 @@ def plan_card(card: Card) -> Plan:
                     raise CardError(f"{card.path}: even at {FLOOR_WIDTH:g} coarse diameters wide and with "
                                     f"{max_cut * 100:g} % of the volume cut from the fines, the blend needs "
                                     f"{grains_needed(FLOOR_WIDTH * dc, H, vbar):.0f} grains; raise [run] "
-                                    "max_grains or max_fines_cut_percent")
+                                    + ("grains (it fixes the count), lower height_coarse, or raise max_fines_cut_percent"
+                                       if fixed_n is not None else "max_grains or max_fines_cut_percent"))
                 need = grains_needed(width, H, vbar)
         if width < D - 1e-9:
             limit = "[run] grains" if fixed_n is not None else "[run] max_grains"
@@ -832,7 +973,8 @@ def plan_card(card: Card) -> Plan:
              "weight_percent": u.weight_percent, "density_g_cm3": u.density_g_cm3,
              "density_source": u.density_source, "rows": list(zip(dk[m].tolist(), (pk[m] / share).tolist())),
              "number_share": share, "volume_share": float(vol[m].sum() / vol.sum()),
-             "grains_expected": int(round(N * share)), "size_format": u.size.format,
+             "grains_expected": int(round(N * share)),   # Python's round = Mathf.RoundToInt (half to even)
+             "size_format": u.size.format,
              "size_source": u.size.source, "size_notes": list(u.size.notes),
              "shape": u.shape if (u.shape and u.shape["type"] != "Sphere") else None,
              "shape_source": u.shape_source}
@@ -840,9 +982,17 @@ def plan_card(card: Card) -> Plan:
             g["shape"] = dict(g["shape"], outer_radius_bound=_outer_bound(u, r.get("seeds", 5)))
         groups.append(g)
         warns += [f"powder {u.label}: {n[len('warning: '):]}" for n in u.size.notes if n.startswith("warning")]
+        if g["grains_expected"] == 0:
+            n_min = math.floor(0.5 / share) + 1
+            raise CardError(f"{card.path}: powder {u.label} gets no grains: its number share {share * 100:.3g} % of "
+                            f"{N} grains is {N * share:.2g}, which the program rounds to 0. Give [run] grains of at "
+                            f"least {n_min} (or raise max_grains, width_coarse or height_coarse so the rule asks "
+                            "that many), or leave the powder out")
         if g["grains_expected"] < 20:
-            warns.append(f"powder {u.label} gets only about {g['grains_expected']} grains (number share "
-                         f"{share * 100:.3g} %): its share of the pack varies from seed to seed")
+            warns.append(f"powder {u.label} gets only {g['grains_expected']} grains (number share "
+                         f"{share * 100:.3g} %), the same count in every seed (the program fixes each powder's "
+                         "count); the sizes drawn vary from seed to seed, so its weight share of the pack varies "
+                         "(the report gives it per seed)")
     rho_s = float(sum(g["volume_share"] * g["density_g_cm3"] for g in groups))
     # weight split actually in the run (the fines cut removes weight from the finer powders)
     wsum_card = sum(u.weight_percent for u in card.powders)
@@ -854,6 +1004,17 @@ def plan_card(card: Card) -> Plan:
         warns.append("the weight split in the run differs from the card's: " + ", ".join(
             f"{g['label']} {g['weight_percent_actual']:.4g} wt % (card {g['weight_percent_card']:.4g})" for g in groups)
             + f" (more than {WEIGHT_SHIFT_WARN:g} wt % apart, because of the fines cut)")
+    # a core a fraction of a grain tall reads high: density.core_region warns under 2 x D43 and the
+    # report then uses the whole pack; say so before the run (expected tapped height, the report's margins)
+    d43 = float(np.sum(pk * dk ** 4) / np.sum(pk * dk ** 3))
+    core_h = tall * dc - 2 * CORE_MARGIN_COARSE * dc
+    if core_h < 2 * d43:
+        need_h = 2 * CORE_MARGIN_COARSE + 2 * d43 / dc
+        warns.append(f"thin core likely: the tapped pack is expected about {tall:.3g} coarse diameters tall, so the "
+                     f"report's core ({CORE_MARGIN_COARSE:g} coarse diameters from floor and surface) would be "
+                     f"{max(core_h, 0.0) / dc:.2g} coarse diameters tall, under 2 volume-weighted diameters "
+                     f"({2 * d43 / dc:.2g}), and the report would use the whole pack. For a core, raise [run] "
+                     f"height_coarse (or grains) to a pack at least {math.ceil(need_h * 10) / 10:g} coarse diameters tall")
     choices.append(("Solid density", f"{rho_s:.4g} g/cm3, the volume-weighted density of the powders "
                     "(densities in choices.json); tapped density in g/cm3 = packing fraction x this"))
     # seeds
@@ -904,6 +1065,7 @@ def plan_card(card: Card) -> Plan:
                 warns += [f"powder {g['label']}: shape_from: {w}" for w in sug.get("warnings", [])]
     taps = r.get("taps", DEFAULTS["taps"]) if card.mode == "pour+tap" else 0
     tap_h = r.get("tap_height_coarse", DEFAULTS["tap_height_coarse"]) * dc
+    tap_rate, tap_rate_text = _tap_rate(card, tap_h) if card.mode == "pour+tap" else (DEFAULTS["tap_rate"], "")
     plateau = None
     if card.mode == "pour+tap" and r.get("plateau"):
         win = r.get("plateau_window", PLATEAU_WINDOW)
@@ -912,7 +1074,7 @@ def plan_card(card: Card) -> Plan:
         plateau = {"window": win, "change": chg, "max_taps": taps}
         choices.append(("Taps", f"until the plateau, at most {taps} taps of {tap_h:.3g} unit(s) = "
                         f"{r.get('tap_height_coarse', DEFAULTS['tap_height_coarse']):g} coarse diameter, "
-                        f"{DEFAULTS['tap_rate']} per simulated second. As {TAP_STANDARDS}: tapping stops when "
+                        f"{tap_rate:g} per simulated second ({tap_rate_text}). As {TAP_STANDARDS}: tapping stops when "
                         f"the mean packing fraction of the last {win} taps is less than {chg:g} x higher than "
                         f"that of the {win} before (spec 9.2; [run] plateau_window, plateau_change). At most "
                         + (f"{taps} ([run] taps)" if "taps" in r else
@@ -923,12 +1085,19 @@ def plan_card(card: Card) -> Plan:
     elif card.mode == "pour+tap":
         choices.append(("Taps", f"{taps} taps of {tap_h:.3g} unit(s) = "
                         f"{r.get('tap_height_coarse', DEFAULTS['tap_height_coarse']):g} coarse diameter, "
-                        f"{DEFAULTS['tap_rate']} per simulated second ([run] taps, tap_height_coarse; "
+                        f"{tap_rate:g} per simulated second ({tap_rate_text}; [run] taps, tap_height_coarse; "
                         f"[run] plateau = true taps until the volume no longer changes, as {TAP_STANDARDS})"))
     else:
         choices.append(("Taps", "none (mode = \"pour\")"))
     friction = r.get("friction", DEFAULTS["friction"])
-    choices.append(("Friction", f"{friction:g}, static and dynamic, grains and container ([run] friction)"))
+    frictions = {k: _number_param(card, k, friction) for k in FRICTION_KEYS}
+    over = [k for k in FRICTION_KEYS if k in card.parameters]
+    if len(set(frictions.values())) == 1:
+        choices.append(("Friction", f"{frictions[FRICTION_KEYS[0]]:g}, static and dynamic, grains and container "
+                        + ("([run] friction)" if not over else f"(from [parameters] {', '.join(over)})")))
+    else:
+        choices.append(("Friction", "; ".join(f"{k} {v:g}" + (" ([parameters])" if k in over else " ([run] friction)")
+                                              for k, v in frictions.items())))
     # every seed at once (one job worker per run makes runs at once nearly free; PARALLEL_MAX)
     parallel = r.get("parallel", max(1, min(n_seeds, PARALLEL_MAX, os.cpu_count() or 1)))
     blend = P.PSD(dk, pk, unit_um, lk.tolist())
@@ -936,6 +1105,7 @@ def plan_card(card: Card) -> Plan:
                 list(range(1, n_seeds + 1)), int(taps), float(tap_h), float(friction), groups, blend,
                 rho_s, choices, warns, fines_cut, float(exp_h), int(parallel), 0.0)
     plan.fit, plan.plateau = fit, plateau
+    plan.tap_rate, plan.frictions = float(tap_rate), frictions
     plan_contact(plan)
     settle_max = _plan_settle(plan)
     # run time and the time limit
@@ -943,7 +1113,7 @@ def plan_card(card: Card) -> Plan:
     shares = [g["number_share"] for g in groups]
     phys = plan.contact.get("physics_on", False)
     taps_expected = min(taps, max(2 * plateau["window"], PLATEAU_TAPS_EXPECTED)) if plateau else taps
-    rates = {"rain": plan.contact["rain_rate"], "tap": _number_param(card, "Tap Rate", DEFAULTS["tap_rate"]),
+    rates = {"rain": plan.contact["rain_rate"], "tap": plan.tap_rate,
              "time_scale": _number_param(card, "Time Scale", 5.0),
              "frame_rate": _number_param(card, "Target Frame Rate", 30.0)}
     coh = bool(plan.contact.get("cohesion"))
@@ -964,6 +1134,16 @@ def plan_card(card: Card) -> Plan:
     plan.estimate = est
     timeout = r["timeout_minutes"] * 60 if "timeout_minutes" in r else max(600 + 1.0 * N, 4 * est["seconds"],
                                                                            2 * worst, 1.5 * slow)
+    if "timeout_minutes" not in r and not timeout <= TIMEOUT_MAX_MINUTES * 60:
+        drivers = [f"{N} grains"] + ([f"[run] taps = {taps}"] if taps else [])
+        drivers += [f"[parameters] \"{k}\" = {card.parameters[k]!r}" for k in TIME_KEYS if k in card.parameters]
+        if plan.time_step < DT_DEFAULT and "Fixed Delta Time" not in card.parameters:
+            drivers.append(f"the time step {plan.time_step:g} the cohesion needs ([contact] time_step_floor)")
+        raise CardError(f"{card.path}: the time limit per run would be {duration(timeout, 3)}, more than the limit "
+                        f"of {TIMEOUT_MAX_MINUTES} minutes (TIMEOUT_MAX_MINUTES); it comes from "
+                        + ", ".join(drivers) + ". Lower these (fewer grains through [run] max_grains, fewer taps, "
+                        "a larger time step or faster rates), or give [run] timeout_minutes of at most "
+                        f"{TIMEOUT_MAX_MINUTES} to run with that limit")
     plan.timeout_s = float(timeout)
     batches = math.ceil(n_seeds / max(1, min(parallel, n_seeds)))
     choices.append(("Runs", f"{min(parallel, n_seeds)} at a time ([run] parallel"
@@ -1120,6 +1300,41 @@ def _template_number(key, default):
         return float(Params.template().get(key, default))
     except (TypeError, ValueError):
         return float(default)
+
+
+FRICTION_KEYS = ("Grain Dynamic Friction", "Grain Static Friction", "Container Dynamic Friction",
+                 "Container Static Friction")
+STATED_KEYS = ("Fixed Delta Time", "Time Scale", "Deposition Rate Per Sec", "Tap Count", "Tap Height", "Tap Rate",
+               "Tap Until Plateau", "Tap Plateau Window", "Tap Plateau Change", "Container Dynamic Friction",
+               "Container Static Friction", "Container Bounciness", "Settle Max Time", "Settle Speed Threshold",
+               "Settle Hold Time", "Sleep Threshold", "Cohesion", "Cohesion Range", "Rolling Resistance",
+               "Max Angular Velocity", "Max Run Time")
+
+
+def tap_rate_limit(tap_height: float, g: float = G_PROGRAM) -> float:
+    """The fastest Tap Rate the program accepts for a Tap Height (units): one tap, a gentle lift and
+    the free fall, takes at least (1 + pi/2) sqrt(2 h / g) (Shaker.TapMinimumPeriod)."""
+    return 1.0 / ((1.0 + math.pi / 2.0) * math.sqrt(2.0 * tap_height / g))
+
+
+def _tap_rate(card, tap_h):
+    """(Tap Rate, why): [parameters] "Tap Rate" when given (refused when the program would refuse
+    it), else min(0.8, TAP_RATE_MARGIN x the fastest the program allows), rounded down to 3 figures."""
+    fastest = tap_rate_limit(tap_h)
+    if "Tap Rate" in card.parameters:
+        v = float(card.parameters["Tap Rate"])
+        if 1.0 / v < 1.0 / fastest - 1e-6:
+            raise CardError(f"{card.path} [parameters]: \"Tap Rate\" = {v:g} is too fast for a tap height of "
+                            f"{tap_h:.4g} units (the program refuses it): one tap takes at least "
+                            f"{1 / fastest:.4g} simulated s, so give at most {_round_sig(fastest, 3, False):g}, "
+                            "or lower [run] tap_height_coarse")
+        return v, "[parameters] \"Tap Rate\""
+    pick = min(DEFAULTS["tap_rate"], _round_sig(TAP_RATE_MARGIN * fastest, 3, False))
+    if pick < DEFAULTS["tap_rate"]:
+        return pick, (f"lowered from {DEFAULTS['tap_rate']:g}: a tap of {tap_h:.3g} units takes at least "
+                      f"{1 / fastest:.3g} simulated s, (1 + pi/2) sqrt(2 h / g), so the program allows at most "
+                      f"{fastest:.3g} taps a second; {TAP_RATE_MARGIN:g} x that, rounded down; [parameters] \"Tap Rate\"")
+    return pick, "rule: 0.8, below the program's limit for this tap height; [parameters] \"Tap Rate\""
 
 
 def _number_param(card, key, default):
@@ -1428,7 +1643,7 @@ def build_params(plan: Plan) -> Params:
                                         else sh["parameters"])
     if card.mode == "pour+tap":
         vals.update({"Save Poured State": True, "Tap Count": plan.taps, "Tap Height": plan.tap_height,
-                     "Tap Rate": DEFAULTS["tap_rate"]})
+                     "Tap Rate": plan.tap_rate})
         if plan.plateau:
             vals.update({"Tap Until Plateau": True, "Tap Plateau Window": plan.plateau["window"],
                          "Tap Plateau Change": plan.plateau["change"]})
@@ -1586,10 +1801,59 @@ def estimate_seconds(n, taps, types, shares, physics_on, dt, rates=None, cohesio
 
 # ---------------------------------------------------------------------------------------------
 # Writing and running
-def default_out(card_path: str) -> str:
-    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+def _safe_stem(card_path: str) -> str:
+    """The card's file name without extension, made safe for a folder name the program accepts:
+    characters other than letters, digits, '.', '_' and '-' (and a '~' before a digit) become '_',
+    and no trailing dot."""
     stem = os.path.splitext(os.path.basename(card_path))[0]
-    return os.path.join(os.path.dirname(os.path.abspath(card_path)), "runs", f"{stem}-{stamp}")
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", stem).rstrip(". ") or "card"
+    return "card_" + stem if is_device_name(stem) else stem
+
+
+def default_out(card_path: str) -> str:
+    """runs/<card>-<date>-<time> beside the card (not created; `make_default_out` creates one)."""
+    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    return os.path.join(os.path.dirname(os.path.abspath(card_path)), "runs", f"{_safe_stem(card_path)}-{stamp}")
+
+
+def make_default_out(card_path: str) -> str:
+    """Create the default run folder; when another run started in the same second took the name,
+    the next free one (-2, -3, ...): the folder is made with exist_ok=False, so two runs never share it."""
+    base = default_out(card_path)
+    os.makedirs(os.path.dirname(base), exist_ok=True)
+    for k in range(1, 1000):
+        out = base if k == 1 else f"{base}-{k}"
+        try:
+            os.makedirs(out, exist_ok=False)
+            return out
+        except FileExistsError:
+            continue
+    raise CardError(f"{base}: no free run folder name; give --out")
+
+
+def check_out(out: str) -> str:
+    """An --out folder the program will accept (CardError otherwise), as an absolute path."""
+    from .runner import ambiguous_part
+    full = os.path.abspath(out)
+    bad = ambiguous_part(full)
+    if bad is not None:
+        raise CardError(f"--out {out!r}: the name part {bad!r} ends in a dot or a space, holds '~' and a digit, "
+                        "or a ':' that is not a drive letter's; the program refuses it, so choose another --out")
+    if any(is_device_name(part) for part in re.split(r"[\\/]", full) if part):
+        raise CardError(f"--out {out!r} holds a Windows device name; choose another --out")
+    return full
+
+
+def check_run_folder(card_path: str):
+    """CardError when the default run folder beside the card is a path the program refuses (so a
+    card that passes `card check` is not refused for its folder at `card run`)."""
+    from .runner import ambiguous_part
+    out = default_out(card_path)
+    bad = ambiguous_part(out)
+    if bad is not None:
+        raise CardError(f"{card_path}: the run folder would be {out}, and its part {bad!r} is one the program "
+                        "refuses (ends in a dot or a space, holds '~' and a digit, or a ':'); move the card or "
+                        "give card run --out")
 
 
 def write_plan(plan: Plan, out: str) -> str:
@@ -1616,19 +1880,33 @@ def write_plan(plan: Plan, out: str) -> str:
     return out
 
 
-def run_plan(plan: Plan, out: str, exe: str, *, parallel: int | None = None, log=print) -> dict:
-    """Write the run folder, run every seed (at most `parallel` at once) and write the report."""
+def run_plan(plan: Plan, out: str | None, exe: str, *, parallel: int | None = None, log=print,
+             card_path: str | None = None) -> dict:
+    """Write the run folder (out, or a new default one beside the card), run every seed (at most
+    `parallel` at once) and write the report. Ctrl+C: the seeds not started are not started, the
+    running ones are stopped with everything they started, the report covers what finished and has
+    "interrupted": True."""
+    import threading
     from . import report, runner
+    out = make_default_out(card_path or plan.card.path) if out is None else check_out(out)
     out = write_plan(plan, out)
+    log(f"running {len(plan.seeds)} seeds into {out}")
     psd_files = {g["label"]: g["rows"] for g in plan.groups}
     par = max(1, min(parallel or plan.parallel, len(plan.seeds)))
+    stop = threading.Event()
 
     def one(seed):
         wd = os.path.join(out, f"seed_{seed}")
+        if stop.is_set():
+            return seed, None
         try:
             copy_shape_files(plan, wd)          # the program reads them from its project folder
-            r = runner.run(exe, plan.params, wd, psd=psd_files, timeout=plan.timeout_s, seed=seed)
-            res = {"exit_code": r.exit_code, "timed_out": r.timed_out, "seconds": r.seconds}
+            r = runner.run(exe, plan.params, wd, psd=psd_files, timeout=plan.timeout_s, seed=seed, stop=stop)
+            if r.interrupted:
+                res = {"exit_code": None, "timed_out": False, "seconds": r.seconds, "interrupted": True,
+                       "error": "stopped with Ctrl+C"}
+            else:
+                res = {"exit_code": r.exit_code, "timed_out": r.timed_out, "seconds": r.seconds}
         except (OSError, ValueError) as exc:          # one seed failing must not lose the others
             res = {"exit_code": None, "timed_out": False, "seconds": None, "error": f"{type(exc).__name__}: {exc}"}
         os.makedirs(wd, exist_ok=True)
@@ -1637,22 +1915,49 @@ def run_plan(plan: Plan, out: str, exe: str, *, parallel: int | None = None, log
         return seed, res
 
     results = {}
-    with cf.ThreadPoolExecutor(max_workers=par) as pool:
-        futs = [pool.submit(one, s) for s in plan.seeds]
-        for f in cf.as_completed(futs):
-            seed, r = f.result()
-            results[seed] = r
-            if r.get("error"):
-                log(f"seed {seed}: did not run ({r['error']})")
-            else:
-                log(f"seed {seed}: exit {r['exit_code']}{' (killed at the time limit)' if r['timed_out'] else ''}, "
-                    f"{r['seconds']:.0f} s")
+    interrupted = False
+    pool = cf.ThreadPoolExecutor(max_workers=par)
+    futs = [pool.submit(one, s) for s in plan.seeds]
+    try:
+        todo = set(futs)
+        while todo:
+            # polled, so Ctrl+C is seen at once on Windows too (a plain wait there is not interrupted)
+            done, todo = cf.wait(todo, timeout=0.5, return_when=cf.FIRST_COMPLETED)
+            for f in done:
+                seed, r = f.result()
+                if r is None:
+                    continue
+                results[seed] = r
+                if r.get("error"):
+                    log(f"seed {seed}: did not run ({r['error']})")
+                else:
+                    log(f"seed {seed}: exit {r['exit_code']}{' (killed at the time limit)' if r['timed_out'] else ''}, "
+                        f"{r['seconds']:.0f} s")
+    except KeyboardInterrupt:
+        interrupted = True
+        stop.set()
+        for f in futs:
+            f.cancel()
+        log("Ctrl+C: stopping the runs; seeds not started are not started")
+        while True:                              # a second Ctrl+C must not leave runs going
+            try:
+                pool.shutdown(wait=True)
+                break
+            except KeyboardInterrupt:
+                stop.set()
+    finally:
+        pool.shutdown(wait=True)
     rep = report.build(out)
+    if interrupted:
+        done = sorted(results)
+        rep["interrupted"] = True
+        rep["warnings"].insert(0, "stopped with Ctrl+C: " + (f"seeds {', '.join(str(x) for x in done)} ran; " if done else "")
+                               + "the others did not run or were stopped, and are left out")
     report.write(rep, out)
     return rep
 
 
 def run_card(path: str, exe: str, out: str | None = None, *, library: str | None = None,
-             parallel: int | None = None, log=print) -> dict:
-    plan = plan_card(read_card(path, library))
-    return run_plan(plan, out or default_out(path), exe, parallel=parallel, log=log)
+             parallel: int | None = None, log=print, allow_outside: bool = False) -> dict:
+    plan = plan_card(read_card(path, library, allow_outside))
+    return run_plan(plan, out, exe, parallel=parallel, log=log, card_path=path)

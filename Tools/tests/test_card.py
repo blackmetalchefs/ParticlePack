@@ -439,7 +439,10 @@ def test_library_paths(tmp_path, lib, monkeypatch):
     sub = tmp_path / "cards"
     sub.mkdir()
     card = card_file(sub, TWO.replace('library = "lib"', 'library = "../lib"'))
-    assert C.read_card(card).library == os.path.join(str(sub), "../lib")
+    # a library outside the card's folder is refused unless --allow-outside is given
+    with pytest.raises(C.CardError, match="outside the card's folder.*--allow-outside"):
+        C.read_card(card)
+    assert os.path.samefile(C.read_card(card, allow_outside=True).library, lib)
     nolib = card_file(sub, TWO.replace('library = "lib"\n', ""), "n.toml")
     monkeypatch.chdir(tmp_path)
     assert os.path.samefile(C.read_card(nolib, "lib").library, lib)
@@ -847,10 +850,12 @@ def test_time_parameters_must_be_positive_numbers(tmp_path, lib, line):
 def test_deposition_rate_follows_the_time_scale_and_shakes_are_warned(tmp_path, lib):
     # Time Scale 0.5: the default run rains min(100, 1 / (0.01 x 0.5) = 200) = 100 per s, so the lowered
     # step keeps 100 (not 200)
-    body = contact(TWO, "cohesion = 7.5e5") + '[parameters]\n"Time Scale" = 0.5\n"Shake Transversely" = true\n'
+    body = contact(TWO, "cohesion = 7.5e5") + '[parameters]\n"Time Scale" = 0.5\n'
     plan = C.plan_card(C.read_card(card_file(tmp_path, body)))
     assert plan.time_step == 0.00501 and float(plan.params.get("Deposition Rate Per Sec")) == 100.0
-    assert any("Shake Transversely with Fixed Delta Time 0.00501" in w and "2 x as often" in w for w in plan.warnings)
+    # a shake is refused by the card now (cards model a pour and taps only), so it is not warned about
+    with pytest.raises(C.CardError, match="Shake Transversely.*pour and taps only"):
+        C.read_card(card_file(tmp_path, body + '"Shake Transversely" = true\n', "s.toml"))
 
 
 def test_sticky_text_judges_each_powder_with_its_density(tmp_path):
@@ -1092,7 +1097,7 @@ def test_the_planned_ratio_is_the_binding_groups_not_the_lowest_limit(tmp_path, 
     3.1, spheres 4.8."""
     body = TWO.replace('name = "fine"', 'name = "dust"')
     body = contact(shaped(body, "coarse", CLUMP), "cohesion = 1000\nrolling_resistance = 0.1")
-    body = body.replace("[run]\n", "[run]\ngrains = 400\nwidth_coarse = 5\n")
+    body = body.replace("[run]\n", "[run]\ngrains = 1000\nwidth_coarse = 5\n")   # 400 gave the clumps 0 grains
     plan = C.plan_card(C.read_card(card_file(tmp_path, body)))
     ct = plan.contact
     assert ct["binding_group"] == "dust" and ct["step_ratio_limit"] == 0.5 and ct["step_ratio_limit_lowest"] == 0.05

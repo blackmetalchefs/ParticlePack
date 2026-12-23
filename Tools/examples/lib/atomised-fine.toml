@@ -1,0 +1,12 @@
+# lib/atomised-fine.toml (an invented powder for the README examples)
+name = "atomised-fine"
+material = "made-up alloy A"
+density_g_cm3 = 4.43
+density_source = "handbook"
+size_source = "invented example"
+date = "2026-01-15"
+[size]
+lower_um = [15, 22, 32]
+upper_um = [22, 32, 45]
+percent = [25, 50, 25]
+basis = "volume"

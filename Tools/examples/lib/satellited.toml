@@ -1,0 +1,14 @@
+# lib/satellited.toml (an invented powder for the README examples)
+name = "satellited"
+material = "made-up alloy A"
+density_g_cm3 = 4.43
+density_source = "handbook"
+size_source = "invented example"
+date = "2026-01-15"
+shape = "clump"
+shape_settings = { Spheres = 4, SizeRatio = 0.3, Spread = 1.05, Variation = 0.3 }
+[size]
+lower_um = [45, 53, 63, 75]
+upper_um = [53, 63, 75, 90]
+percent = [20, 30, 30, 20]
+basis = "volume"

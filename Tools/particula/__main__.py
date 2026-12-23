@@ -6,9 +6,11 @@
                                     --density-source SRC [--size-source S] [--date YYYY-MM-DD]
     python -m particula library list  --library DIR
     python -m particula library check --library DIR
-    python -m particula card check CARD [--library DIR]
+    python -m particula card check CARD [--library DIR] [--allow-outside]
     python -m particula card run   CARD [--library DIR] [--exe EXE] [--out DIR] [--parallel N]
+                                        [--allow-outside]
     python -m particula report FOLDER [--json]
+    (any command: --traceback shows the Python traceback of an unexpected error)
 
 One entry point with subcommands, because a student should have to remember one command, not
 five module names; the modules' own commands (`python -m particula.psd`, `.density`) stay for
@@ -16,14 +18,35 @@ the lower-level jobs. The program is found from --exe or the environment variabl
 PARTICULA_EXE; the library from --library (relative to the current folder), else the card's
 `library` key (relative to the card's folder), else PARTICULA_LIBRARY (relative to the current
 folder).
-Exit codes: 0 done, 1 a run failed or a check found problems, 2 bad input.
+Files a card names must lie inside the card's folder or the --library folder; --allow-outside
+(command line only, never a card key) lifts that for cards you wrote yourself.
+Exit codes: 0 done; 1 a run failed, a seed has no pack, or a check found problems; 2 bad input
+(the message names the file, the key or the line); 3 an unexpected error in the tool (a bug: run
+again with --traceback and report it); 130 stopped with Ctrl+C (a card run writes the report for
+the seeds that finished and stops the program runs it started).
 """
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import sys
+from xml.etree.ElementTree import ParseError
+
+# input that cannot be parsed: exit 2 with one line (the readers turn most of these into
+# ValueError with the file and line named; this is the last resort)
+INPUT_ERRORS = (ValueError, OSError, RecursionError, csv.Error, ParseError, UnicodeError)
+
+
+def _safe_streams():
+    """Print characters the console cannot show as escapes instead of failing (a cp1252 console
+    and a header with µ or α)."""
+    for st in (sys.stdout, sys.stderr):
+        try:
+            st.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError, OSError):
+            pass
 
 
 def _import_options(a):
@@ -39,7 +62,7 @@ def _import_options(a):
     wc = a.weight_column
     return {"basis": a.basis, "sizes": a.sizes, "edge_side": a.edge_side, "sheet": a.sheet,
             "column": (int(a.column) if a.column and a.column.isdigit() else a.column),
-            "columns": cols, "mesh": mesh, "pan_lower_um": a.pan_lower_um,
+            "columns": cols, "mesh": mesh, "pan_lower_um": a.pan_lower_um, "unit_um": a.unit_um,
             "weight_column": (int(wc) if wc and wc.isdigit() else wc)}
 
 
@@ -86,8 +109,10 @@ def _library_cmd(a):
 
 def _card_cmd(a):
     from . import card, report
-    c = card.read_card(a.card, a.library)
+    c = card.read_card(a.card, a.library, allow_outside=a.allow_outside)
     plan = card.plan_card(c)
+    if a.ccmd == "check" or not a.out:
+        card.check_run_folder(a.card)
     if a.ccmd == "check":
         print(plan.choices_text(), end="")
         print("\nParameter file that would be written:\n")
@@ -99,12 +124,19 @@ def _card_cmd(a):
     exe = a.exe or os.environ.get("PARTICULA_EXE")
     if not exe or not os.path.isfile(exe):
         raise ValueError("give --exe <Particula program> or set PARTICULA_EXE")
-    out = a.out or card.default_out(a.card)
+    if a.parallel is not None:
+        if a.parallel < 1:
+            raise ValueError(f"--parallel {a.parallel}: give 1 or more")
+        card.check_parallel(a.parallel, "--parallel")
+    out = card.check_out(a.out) if a.out else None
     print(plan.choices_text())
     print(card.summary_line(plan))
-    print(f"running {len(plan.seeds)} seeds into {out}")
-    rep = card.run_plan(plan, out, exe, parallel=a.parallel)
+    rep = card.run_plan(plan, out, exe, parallel=a.parallel, card_path=a.card,
+                        log=lambda m: print(m, flush=True))
     print(report.text(rep), end="")
+    if rep.get("interrupted"):
+        print("stopped with Ctrl+C: the report covers the seeds that finished", file=sys.stderr)
+        return 130
     return 0 if all(r["saved"] for r in rep["seeds"]) else 1
 
 
@@ -115,7 +147,7 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def import_opts(p):
-        p.add_argument("--format", default="auto", help="auto, sald_dat, sald_csv, ls230, table, sieve, diameters")
+        p.add_argument("--format", default="auto", help="auto, sald_dat, sald_csv, sald_xlsx, ls230, table, sieve, diameters")
         p.add_argument("--basis", choices=["volume", "number"])
         p.add_argument("--sizes", choices=["edges", "centres"])
         p.add_argument("--edge-side", choices=["upper", "lower"])
@@ -126,6 +158,7 @@ def main(argv=None) -> int:
                        help="table column for a role (size, lower, upper, cum, cum_over, diff); repeat")
         p.add_argument("--mesh", choices=["yes", "no"], help="sieve sizes are mesh numbers (yes) or openings (no)")
         p.add_argument("--weight-column", help="sieve amount column (header text or 0-based index)")
+        p.add_argument("--unit-um", type=float, help="microns per value of a diameter list whose header names no unit")
 
     i = sub.add_parser("import", help="read a size-data file and show what was read")
     i.add_argument("file")
@@ -163,12 +196,21 @@ def main(argv=None) -> int:
     rn.add_argument("--exe")
     rn.add_argument("--out")
     rn.add_argument("--parallel", type=int)
+    for x in (ck, rn):
+        x.add_argument("--allow-outside", action="store_true",
+                       help="let the card name files outside its folder and the --library folder, and "
+                            "network paths (only for cards you trust)")
 
     rp = sub.add_parser("report", help="report of a card run")
     rp.add_argument("folder")
     rp.add_argument("--json", action="store_true")
 
+    _safe_streams()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    show_tb = "--traceback" in argv          # accepted anywhere on the line
+    argv = [x for x in argv if x != "--traceback"]
     a = ap.parse_args(argv)
+    a.traceback = show_tb
     try:
         if a.cmd == "import":
             return _import_cmd(a)
@@ -178,9 +220,21 @@ def main(argv=None) -> int:
             return _card_cmd(a)
         from . import report
         return report.main([a.folder] + (["--json"] if a.json else []))
-    except (ValueError, OSError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("stopped with Ctrl+C", file=sys.stderr)
+        return 130
+    except INPUT_ERRORS as exc:
+        if a.traceback:
+            raise
+        msg = " ".join(str(exc).split()) or type(exc).__name__
+        print(f"error: {msg}", file=sys.stderr)
         return 2
+    except Exception as exc:          # a bug in the tool: one line, the traceback on request
+        if a.traceback:
+            raise
+        print(f"error: unexpected {type(exc).__name__}: {' '.join(str(exc).split())[:300]}; "
+              "run with --traceback for details", file=sys.stderr)
+        return 3
 
 
 if __name__ == "__main__":

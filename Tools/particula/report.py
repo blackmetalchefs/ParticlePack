@@ -22,7 +22,8 @@ measure and the reason beside every density. So the poured value, the tapped val
 Hausner ratio always compare the same region.
 - density in g/cm3 = fraction (of the chosen measure) x the pack's solid density;
 - Hausner ratio = tapped density / poured density, per seed;
-- from RunInfo.json: grains requested, saved and lost, settled, overfilled, and when the build
+- from RunInfo.json: grains requested, saved and lost, grains hidden by Disappear At Bottom
+  (disappeared_grains, 0 when absent), settled, overfilled, and when the build
   writes them (spec 9.1, 9.2) poured_fraction, final_fraction, taps_done, tap_plateau_reached,
   cohesion_step_ratio and cohesion_step_limit (both of the binding group, the one with the largest
   ratio / limit; older builds leave the limit out) and poured_settled; TapCurve.csv when present.
@@ -53,7 +54,7 @@ import sys
 import numpy as np
 
 from . import density as dn
-from .results import load_pack
+from .results import load_pack, parse_name
 from .runner import parse_events
 
 VALIDATION_NOTE = ("Absolute values are not validated: the predicted values have not been validated "
@@ -82,6 +83,22 @@ def solid_density(pack):
     return float((rho * w).sum() / w.sum() / 1000.0)
 
 
+def weight_by_group(pack) -> dict:
+    """{group number: wt %} of a saved pack: density x volume (pi/6 d^3, the true volume of every
+    grain type) summed by the G<k> part of the grain names."""
+    t = pack.table
+    if t is None or "Density" not in t:
+        return {}
+    rho = np.asarray(t["Density"], float)
+    m = rho * pack.d ** 3
+    try:
+        grp = np.array([parse_name(str(n))[1] for n in pack.names])
+    except ValueError:
+        return {}
+    tot = float(m.sum())
+    return {int(k): float(m[grp == k].sum() / tot * 100.0) for k in sorted(set(grp.tolist()))} if tot > 0 else {}
+
+
 def measure_pack(path, margin):
     """Core and whole-pack fractions and the solid density of one saved pack; margin in units."""
     pack = load_pack(path, allow_nonspheres=True, quiet=True)
@@ -99,6 +116,11 @@ def measure_pack(path, margin):
         out["core_fraction"] = None
         out["core_warning"] = f"core region empty with margins of {margin:.3g} units ({exc})"
     out["solid_density_g_cm3"] = solid_density(pack)
+    # grains whose centre stands above the rim: the program's own `overfilled` rule (Containment.cs,
+    # a grain at rest with its centre above the rim), without its at-rest test, for this state
+    rim = pack.container.height
+    out["above_rim"] = (int(np.sum(pack.z > pack.container.floor_z + rim)) if rim is not None else None)
+    out["weight_percent_by_group"] = weight_by_group(pack)
     shp = getattr(pack, "shapes", None)
     ids = getattr(pack, "shape_id", None)
     out["shape_types"] = (sorted({shp.shapes[i].type for i in set(ids.tolist()) if i >= 0})
@@ -129,8 +151,14 @@ def choose_measure(seeds, states):
 def _exit_info(seed_dir):
     rr = os.path.join(seed_dir, "run_result.json")
     if os.path.isfile(rr):
-        with open(rr, encoding="utf-8") as fh:
-            return json.load(fh)
+        try:
+            with open(rr, encoding="utf-8") as fh:
+                got = json.load(fh)
+            if isinstance(got, dict):
+                return got
+        except (ValueError, UnicodeDecodeError, OSError):
+            pass
+        return {"exit_code": None, "timed_out": None, "seconds": None, "error": "run_result.json is unreadable"}
     log = os.path.join(seed_dir, "run.log")
     code = None
     if os.path.isfile(log):
@@ -192,8 +220,17 @@ def build(folder: str) -> dict:
     cj = os.path.join(folder, "choices.json")
     if not os.path.isfile(cj):
         raise ValueError(f"{folder}: no choices.json; this is not a powder-card run folder")
-    with open(cj, encoding="utf-8") as fh:
-        plan = json.load(fh)
+    try:
+        with open(cj, encoding="utf-8") as fh:
+            plan = json.load(fh)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError(f"{cj}: not readable JSON ({type(exc).__name__}); the run folder is damaged") from None
+    need = ("mode", "groups", "seeds", "coarse_um", "unit_um", "container", "grains", "taps", "tap_height",
+            "friction", "solid_density_g_cm3", "card", "title")
+    missing = [k for k in need if not isinstance(plan, dict) or k not in plan]
+    if missing:
+        raise ValueError(f"{cj}: incomplete, {', '.join(missing)} missing; the run folder is damaged (write it "
+                         "again with card run)")
     tapped = plan["mode"] == "pour+tap"
     rho_v = sum(g["volume_share"] * g["density_g_cm3"] for g in plan["groups"]) or 1.0
     for g in plan["groups"]:            # folders written before the weight split was stored
@@ -208,17 +245,30 @@ def build(folder: str) -> dict:
         info_path = os.path.join(save, "RunInfo.json")
         info = None
         if os.path.isfile(info_path):
-            with open(info_path, encoding="utf-8-sig") as fh:
-                info = json.load(fh)
+            try:
+                with open(info_path, encoding="utf-8-sig") as fh:
+                    info = json.load(fh)
+                if not isinstance(info, dict):
+                    raise ValueError("not a JSON object")
+            except (ValueError, UnicodeDecodeError, OSError) as exc:
+                info = None
+                row["run_info_unreadable"] = True
+                warnings.append(f"seed {s}: RunInfo.json is unreadable ({type(exc).__name__}); this seed's "
+                                "run information is left out")
         for k in ("requested_grains", "saved_grains", "lost_grains", "settled", "overfilled",
                   "taps_done", "tap_plateau_reached", "poured_fraction", "final_fraction",
                   "cohesion_step_ratio", "cohesion_step_limit", "poured_settled"):
             row[k] = None if info is None else info.get(k)   # absent in older builds: None
+        # grains hidden by Disappear At Bottom (written only when a group has it on): absent = 0;
+        # no RunInfo.json: unknown (None)
+        gone = None if info is None else info.get("disappeared_grains", 0)
+        row["disappeared_grains"] = gone if isinstance(gone, int) and not isinstance(gone, bool) and gone >= 0 else None
         # poured and final state settled: in a pour-only run the final state is the poured one
         row["final_settled"] = row["settled"]
         if not tapped:
             row["poured_settled"] = row["settled"]
-        row["saved"] = row.get("exit_code") == 0 and os.path.isfile(os.path.join(save, "Results.dat"))
+        row["saved"] = (row.get("exit_code") == 0 and os.path.isfile(os.path.join(save, "Results.dat"))
+                        and not row.get("run_info_unreadable"))
         row["poured"] = row["tapped"] = None
         if not row["saved"]:
             msg = row.get("error") or _error_message(sd)
@@ -262,6 +312,15 @@ def build(folder: str) -> dict:
                             "tapped density is a lower bound")
         if row["overfilled"] is True:
             warnings.append(f"seed {s}: overfilled: grains at rest above the rim")
+        for st in states:
+            m = row.get(st)
+            if m and m.get("above_rim"):
+                warnings.append(f"seed {s}, {st} state: {m['above_rim']} grains have their centre above the rim "
+                                "(the program's overfilled rule, counted on the saved pack without its at-rest "
+                                "test); treat the top of this pack with care")
+        if row["disappeared_grains"]:
+            warnings.append(f"seed {s}: {row['disappeared_grains']} grains were hidden by Disappear At Bottom and "
+                            "are not in the saved pack")
         if isinstance(row["lost_grains"], int) and row["lost_grains"] > 0:
             warnings.append(f"seed {s}: {row['lost_grains']} grains lost")
         if tapped and row["saved"] and isinstance(row["taps_done"], int) and row["taps_done"] < plan["taps"] \
@@ -312,6 +371,13 @@ def build(folder: str) -> dict:
     summary["cohesion_step_limit"] = [r.get("cohesion_step_limit") for r in ok]
     shapes_run = sorted({t for r in ok for st in states if r.get(st) for t in r[st]["shape_types"]})
     summary["shape_types"] = shapes_run
+    # each powder's weight share per seed, from the saved final packs (grain group k = powder k)
+    final = "tapped" if tapped else "poured"
+    for k, g in enumerate(plan["groups"], 1):
+        per = [r[final]["weight_percent_by_group"].get(k, 0.0) if r.get(final) and r[final].get("weight_percent_by_group")
+               else None for r in ok]
+        g["weight_percent_seeds"] = per
+        g["weight_percent_run"] = _stats(per)
     summary["true_shapes"] = any(r[st]["true_shapes"] for r in ok for st in states if r.get(st))
     rep = {"folder": folder, "card": plan["card"], "title": plan["title"], "mode": plan["mode"],
            "validation_note": VALIDATION_NOTE, "summary": summary, "seeds": seeds,
@@ -319,7 +385,11 @@ def build(folder: str) -> dict:
            "settings": {"unit_um": plan["unit_um"], "coarse_um": plan["coarse_um"],
                         "container": plan["container"], "grains_requested": plan["grains"],
                         "seeds": plan["seeds"], "taps": plan["taps"], "tap_height": plan["tap_height"],
-                        "friction": plan["friction"], "solid_density_g_cm3": plan["solid_density_g_cm3"],
+                        "friction": plan["friction"], "frictions": plan.get("frictions") or {},
+                        "tap_rate": plan.get("tap_rate"),
+                        "parameters_from_card": plan.get("parameters_from_card") or {},
+                        "parameters_written": plan.get("parameters_written") or {},
+                        "solid_density_g_cm3": plan["solid_density_g_cm3"],
                         "core_margin_units": margin, "fines_cut": plan.get("fines_cut"),
                         "cohesion": plan.get("cohesion"), "contact": plan.get("contact") or {},
                         "plateau": plan.get("plateau"), "time_step": plan.get("time_step"),
@@ -415,14 +485,15 @@ def text(rep: dict) -> str:
                                                   for t in s.get("tap_states") or []) or "none (no seed saved a pack)"))
     L.append("")
     L.append(f"Seeds (fractions: {name}, %)")
-    L.append(f"  {'seed':>4} {'exit':>4} {'requested':>9} {'saved':>6} {'lost':>5} {'poured settled':>14} "
+    L.append(f"  {'seed':>4} {'exit':>4} {'requested':>9} {'saved':>6} {'lost':>5} {'hidden':>6} {'poured settled':>14} "
              f"{'final settled':>13} {'overfilled':>10} {'taps':>5} {'tapping':>9} {'poured':>8} {'tapped':>8} "
              f"{'hausner':>7}")
     for r in rep["seeds"]:
         def f(x, k):
             return "-" if x is None else (f"{x * 100:.2f}" if k == "pct" else f"{x:.4g}" if k == "g" else str(x))
         L.append(f"  {r['seed']:>4} {f(r.get('exit_code'), ''):>4} {f(r['requested_grains'], ''):>9} "
-                 f"{f(r['saved_grains'], ''):>6} {f(r['lost_grains'], ''):>5} {f(r.get('poured_settled'), ''):>14} "
+                 f"{f(r['saved_grains'], ''):>6} {f(r['lost_grains'], ''):>5} {f(r.get('disappeared_grains'), ''):>6} "
+                 f"{f(r.get('poured_settled'), ''):>14} "
                  f"{f(r.get('final_settled'), ''):>13} {f(r['overfilled'], ''):>10} {f(r['taps_done'], ''):>5} "
                  f"{f(r.get('tap_state'), ''):>9} "
                  f"{f(r['poured']['fraction'] if r.get('poured') else None, 'pct'):>8} "
@@ -433,13 +504,27 @@ def text(rep: dict) -> str:
     L.append(f"  1 unit = {st['unit_um']:g} um; coarse diameter (volume D90) {st['coarse_um']:.4g} um")
     L.append(f"  cylinder {c['inner_diameter']:.4g} units wide ({c['width_coarse_diameters']:.3g} coarse "
              f"diameters), {c['height']:.4g} tall; {st['grains_requested']} grains requested")
-    L.append(f"  taps {st['taps']} of {st['tap_height']:.3g} units; friction {st['friction']:g}; seeds "
-             f"{', '.join(str(x) for x in st['seeds'])}")
+    pw = st.get("parameters_written") or {}
+    fr = st.get("frictions") or {}
+    fr_vals = set(fr.values())
+    fr_text = (f"{st['friction']:g}" if not fr else f"{next(iter(fr_vals)):g}" if len(fr_vals) == 1
+               else "; ".join(f"{k} {v:g}" for k, v in fr.items()))
+    rate = pw.get("Tap Rate", st.get("tap_rate"))
+    L.append(f"  taps {st['taps']} of {st['tap_height']:.3g} units"
+             + (f" at {float(rate):g} a simulated second" if rate is not None and st['taps'] else "")
+             + f"; friction {fr_text}; seeds {', '.join(str(x) for x in st['seeds'])}")
+    if st.get("parameters_from_card"):
+        L.append("  [parameters] from the card, as written to the parameter file: "
+                 + ", ".join(f"{k} = {v}" for k, v in st["parameters_from_card"].items()))
     L.append(f"  core: {st['core_margin_units']:.3g} units ({CORE_MARGIN_COARSE} coarse diameters) from wall, "
              "floor and surface; density = fraction x the pack's solid density")
     for g in st["groups"]:
         act = g.get("weight_percent_actual", g["weight_percent"])
-        L.append(f"  powder {g['label']}: {g['weight_percent']:g} wt % in the card, {act:.4g} wt % in the run, "
+        wr = g.get("weight_percent_run") or {}
+        got = (f"{wr['mean']:.4g} wt % in the packs (mean over {wr['n']} seeds"
+               + (f", +/- {wr['sd']:.2g}, {wr['min']:.4g} to {wr['max']:.4g}" if wr.get("sd") is not None else "")
+               + f"; {act:.4g} planned)") if wr.get("n") else f"{act:.4g} wt % planned (no pack saved)"
+        L.append(f"  powder {g['label']}: {g['weight_percent']:g} wt % in the card, {got}, "
                  f"{g['density_g_cm3']:g} g/cm3, {g['number_share'] * 100:.3g} % of the grains ({g['source']})")
     for g in st["groups"]:
         line = f"  grains of {g['label']}: {_shape_text(g)}"
@@ -551,7 +636,8 @@ def write(rep: dict, folder: str):
             "tapped_fraction", "tapped_density_g_cm3", "hausner", "poured_core_fraction",
             "poured_whole_fraction", "tapped_core_fraction", "tapped_whole_fraction",
             "solid_density_g_cm3", "taps_done", "tap_plateau_reached", "tap_state", "poured_settled",
-            "final_settled", "cohesion_step_ratio", "cohesion_step_limit", "program_poured_fraction", "program_final_fraction"]
+            "final_settled", "cohesion_step_ratio", "cohesion_step_limit", "program_poured_fraction", "program_final_fraction",
+            "disappeared_grains"]
     with open(os.path.join(folder, "seeds.csv"), "w", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh, lineterminator="\n")
         w.writerow(cols)
@@ -564,7 +650,8 @@ def write(rep: dict, folder: str):
                         po.get("whole_fraction"), ta.get("core_fraction"), ta.get("whole_fraction"),
                         (ta or po).get("solid_density_g_cm3"), r["taps_done"], r["tap_plateau_reached"],
                         r.get("tap_state"), r.get("poured_settled"), r.get("final_settled"),
-                        r.get("cohesion_step_ratio"), r.get("cohesion_step_limit"), r.get("poured_fraction"), r.get("final_fraction")])
+                        r.get("cohesion_step_ratio"), r.get("cohesion_step_limit"), r.get("poured_fraction"), r.get("final_fraction"),
+                        r.get("disappeared_grains")])
 
 
 def main(argv=None) -> int:
@@ -583,4 +670,9 @@ def main(argv=None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(_finite(rep), indent=2, allow_nan=False) if a.json else text(rep), end="" if not a.json else "\n")
+    missing = [r["seed"] for r in rep["seeds"] if not r["saved"]]
+    if missing:
+        print(f"no final pack from seed {', '.join(str(x) for x in missing)} ({len(missing)} of the "
+              f"{len(rep['seeds'])} seeds; see the warnings)", file=sys.stderr)
+        return 1
     return 0

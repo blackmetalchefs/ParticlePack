@@ -1,0 +1,12 @@
+# lib/milled-angular.toml (an invented powder for the README examples)
+name = "milled-angular"
+material = "made-up alloy B"
+density_g_cm3 = 7.9
+density_source = "handbook"
+size_source = "invented example"
+date = "2026-01-15"
+[size]
+lower_um = [20, 32, 45, 63]
+upper_um = [32, 45, 63, 90]
+percent = [10, 30, 40, 20]
+basis = "volume"

@@ -565,8 +565,12 @@ def sampled_rows(psd: PSD, *, multiplier: float = 1.0, offset: float = 0.0,
 
 def compare_pack(saved_diameters, psd: PSD, requested: int, *, edges=None,
                  max_classes: int = 12, multiplier: float = 1.0, offset: float = 0.0,
-                 volume_proportion: bool = False) -> dict:
+                 volume_proportion: bool = False, disappeared: int = 0) -> dict:
     """Expected and saved grain counts by size class.
+
+    disappeared: grains the program hid with `Disappear At Bottom` (RunInfo.json
+    `disappeared_grains`); they are accounted for, not lost: lost = requested - saved -
+    disappeared, and the expected counts are for the requested - disappeared grains that stay.
 
     expected = requested * number share of the class; sd = sqrt(requested * P * (1 - P)), the
     sampling spread of the class count under random deposition (multinomial draw of `requested`
@@ -580,6 +584,10 @@ def compare_pack(saved_diameters, psd: PSD, requested: int, *, edges=None,
         saved_diameters = read_results_diameters(saved_diameters)
     s = _reals(saved_diameters, "saved diameters")
     requested = int(_real(requested, "requested", positive=True))
+    if isinstance(disappeared, bool) or not isinstance(disappeared, (int, np.integer)) or not 0 <= disappeared <= requested:
+        raise ValueError(f"disappeared must be a whole number from 0 to requested ({requested}), "
+                         f"not {disappeared!r}")
+    kept = requested - int(disappeared)
     if isinstance(max_classes, bool) or not isinstance(max_classes, (int, np.integer)) or max_classes < 1:
         raise ValueError(f"max_classes must be a whole number of at least 1, not {max_classes!r}")
     scaled = sampled_rows(psd, multiplier=multiplier, offset=offset,
@@ -596,20 +604,35 @@ def compare_pack(saved_diameters, psd: PSD, requested: int, *, edges=None,
         n_saved = int(np.sum(cls_saved == k))
         if P == 0 and n_saved == 0:
             continue
-        exp = requested * P
-        sd = math.sqrt(requested * P * (1 - P))
+        exp = kept * P
+        sd = math.sqrt(kept * P * (1 - P))
         table.append({"lo": float(e[k]), "hi": float(e[k + 1]),
                       "share": P, "expected": exp, "saved": n_saved,
                       "shortfall": exp - n_saved, "sd": sd,
                       "z": (exp - n_saved) / sd if sd > 0 else float("nan")})
-    return {"requested": int(requested), "saved": int(len(s)), "lost": int(requested - len(s)),
+    return {"requested": int(requested), "disappeared": int(disappeared), "saved": int(len(s)),
+            "lost": int(kept - len(s)),
             "unmatched": int(np.sum(near > 1e-3)), "classes": table}
+
+
+def disappeared_from_run_info(path) -> int:
+    """RunInfo.json `disappeared_grains` (written by builds that know it, only when a group has
+    Disappear At Bottom on); 0 when the file or the key is absent."""
+    if not os.path.isfile(path):
+        return 0
+    with open(path, encoding="utf-8-sig") as fh:
+        info = json.load(fh)
+    v = info.get("disappeared_grains", 0) if isinstance(info, dict) else 0
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        raise ValueError(f"{path}: disappeared_grains {v!r} is not a whole number of 0 or more")
+    return v
 
 
 def format_compare(res: dict, unit_um: float | None = None) -> str:
     u = unit_um
     hdr = f"{'class (units)':>22} {'share':>9} {'expected':>9} {'saved':>7} {'short':>8} {'sd':>7} {'z':>6}"
-    out = [f"requested {res['requested']}  saved {res['saved']}  lost {res['lost']}  "
+    hidden = f"hidden by Disappear At Bottom {res['disappeared']}  " if res.get("disappeared") else ""
+    out = [f"requested {res['requested']}  {hidden}saved {res['saved']}  lost {res['lost']}  "
            f"saved diameters not within 0.1% of a PSD row: {res['unmatched']}", hdr]
     for r in res["classes"]:
         rng = f"{r['lo']:.4g}-{r['hi']:.4g}"
@@ -654,6 +677,9 @@ def main(argv=None) -> int:
     c.add_argument("--volume-proportion", action="store_true",
                    help="the run had Use Volume Proportion = True (file rows are volume shares)")
     c.add_argument("--classes", type=int, default=12)
+    c.add_argument("--disappeared", type=int, default=None,
+                   help="grains hidden by Disappear At Bottom (default: disappeared_grains from the "
+                        "RunInfo.json beside the results file, else 0)")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "make":
@@ -668,9 +694,13 @@ def main(argv=None) -> int:
             _print_description(describe(psd), psd, a.across)
         else:
             psd = read_psd(a.file, a.unit_um)
+            gone = a.disappeared
+            if gone is None:
+                gone = disappeared_from_run_info(os.path.join(os.path.dirname(os.path.abspath(a.results)),
+                                                              "RunInfo.json"))
             res = compare_pack(a.results, psd, a.requested, max_classes=a.classes,
                                multiplier=a.multiplier, offset=a.offset,
-                               volume_proportion=a.volume_proportion)
+                               volume_proportion=a.volume_proportion, disappeared=gone)
             print(format_compare(res, a.unit_um))
     except (ValueError, TypeError, OSError, KeyError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)

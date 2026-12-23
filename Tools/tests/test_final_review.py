@@ -1,0 +1,869 @@
+"""Tests for the rules added in the final review of the card tools: contained paths, hard limits,
+names, the tap rate, empty powders, values read back from the parameter file, the console, error
+exits and stopping runs. All powders and files are made up. Expected values are worked out by hand
+in the comments."""
+import io
+import json
+import math
+import os
+import subprocess
+import sys
+import threading
+import time
+
+import numpy as np
+import pytest
+
+from particula import card as C
+from particula import runner
+from particula import shapes as SH
+from particula.library import Library, LibraryError
+from particula.tomlio import dumps_key, dumps_value, loads_toml
+
+
+def powder_file(folder, name, diameters, density):
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, name + ".toml"), "w", encoding="utf-8") as fh:
+        fh.write(f'name = "{name}"\nmaterial = "made up"\ndensity_g_cm3 = {density}\ndensity_source = "made up"\n'
+                 f'size_source = "made up"\ndate = "2026-01-01"\n[size]\ndiameters_um = {list(diameters)}\n')
+
+
+def card_file(folder, body, name="c.toml"):
+    p = os.path.join(str(folder), name)
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    return p
+
+
+@pytest.fixture
+def lib(tmp_path):
+    d = str(tmp_path / "lib")
+    powder_file(d, "coarse", [40.0], 8.0)
+    powder_file(d, "fine", [20.0], 4.0)
+    return d
+
+
+MONO = 'library = "lib"\n[[powder]]\nname = "coarse"\nweight_percent = 100\n[run]\nmode = "pour+tap"\n'
+DIAMS = "Diameter (um)\n38\n40\n42\n"
+
+
+def file_card(tmp_path, file_line, extra=""):
+    return card_file(tmp_path, f'[[powder]]\n{file_line}\ndensity_g_cm3 = 4.4\nweight_percent = 100\n{extra}'
+                               '[run]\nmode = "pour"\ngrains = 200\n')
+
+
+# --- 2: files a card names stay inside its folder or the --library folder -----------------------
+def test_a_file_outside_the_card_folder_is_refused_unless_allowed(tmp_path):
+    (tmp_path / "secret").mkdir()
+    (tmp_path / "secret" / "d.csv").write_text(DIAMS, encoding="utf-8")
+    cards = tmp_path / "cards"
+    cards.mkdir()
+    (cards / "d.csv").write_text(DIAMS, encoding="utf-8")
+    assert C.read_card(file_card(cards, 'file = "d.csv"')).powders[0].size.diameters_um.tolist() == [38, 40, 42]
+    out = file_card(cards, 'file = "../secret/d.csv"')
+    with pytest.raises(C.CardError, match="outside the card's folder.*--allow-outside"):
+        C.read_card(out)
+    absolute = file_card(cards, f'file = {json.dumps(str(tmp_path / "secret" / "d.csv"))}')
+    with pytest.raises(C.CardError, match="outside the card's folder"):
+        C.read_card(absolute)
+    assert len(C.read_card(out, allow_outside=True).powders) == 1
+    # inside the --library folder is allowed too
+    assert len(C.read_card(out, library=str(tmp_path / "secret")).powders) == 1
+
+
+def test_a_shape_file_outside_is_refused_and_its_content_is_never_printed(tmp_path):
+    (tmp_path / "secret").mkdir()
+    (tmp_path / "secret" / "pts.csv").write_text("password = hunter2\n", encoding="utf-8")
+    cards = tmp_path / "cards"
+    cards.mkdir()
+    (cards / "d.csv").write_text(DIAMS, encoding="utf-8")
+    (cards / "pts.csv").write_text("x,y,z\npassword = hunter2\n", encoding="utf-8")
+    shape = 'shape = "polyhedron"\nshape_file = "{}"\n'
+    with pytest.raises(C.CardError, match="outside the card's folder"):
+        C.read_card(file_card(cards, 'file = "d.csv"', shape.format("../secret/pts.csv")))
+    with pytest.raises(C.CardError) as e:
+        C.read_card(file_card(cards, 'file = "d.csv"', shape.format("pts.csv")))
+    assert "line 2" in str(e.value) and "hunter2" not in str(e.value)
+    with pytest.raises(C.CardError) as e:
+        C.read_card(file_card(cards, 'file = "d.csv"', shape.format("../secret/pts.csv")), allow_outside=True)
+    assert "hunter2" not in str(e.value)
+
+
+def test_network_paths_are_refused_before_the_file_system_is_touched(tmp_path, monkeypatch):
+    card = file_card(tmp_path, 'file = "//127.0.0.1/share/x.csv"')
+    touched = []
+    for name in ("isfile", "exists", "realpath", "isdir"):
+        real = getattr(os.path, name)
+        monkeypatch.setattr(os.path, name, lambda p, *a, _r=real, **k: (touched.append(str(p)) if "127.0.0.1" in str(p)
+                                                                         else None) or _r(p, *a, **k))
+    with pytest.raises(C.CardError, match="network .UNC. or device path"):
+        C.read_card(card)
+    with pytest.raises(C.CardError, match="network"):
+        C.read_card(file_card(tmp_path, 'file = "\\\\\\\\.\\\\NUL"', ), )
+    assert touched == []
+    assert C.is_network_or_device_path("\\\\?\\C:\\x") and not C.is_network_or_device_path("C:/x")
+
+
+def test_allow_outside_is_a_command_line_switch_only(tmp_path, capsys):
+    from particula.__main__ import main
+    (tmp_path / "secret").mkdir()
+    (tmp_path / "secret" / "d.csv").write_text(DIAMS, encoding="utf-8")
+    (tmp_path / "cards").mkdir()
+    out = file_card(tmp_path / "cards", 'file = "../secret/d.csv"')
+    assert main(["card", "check", out]) == 2
+    assert main(["card", "check", out, "--allow-outside"]) == 0
+    with pytest.raises(C.CardError, match="unknown key 'allow_outside'"):
+        C.read_card(card_file(tmp_path / "cards", open(out).read().replace("[run]", "[run]\nallow_outside = true"), "a.toml"))
+    capsys.readouterr()
+
+
+def test_library_size_and_shape_files_are_bare_names(tmp_path):
+    lib = tmp_path / "L"
+    lib.mkdir()
+    (tmp_path / "x.csv").write_text(DIAMS, encoding="utf-8")
+    (lib / "ok.csv").write_text(DIAMS, encoding="utf-8")
+    head = 'material = "m"\ndensity_g_cm3 = 4\ndensity_source = "s"\nsize_source = "s"\ndate = "2026-01-01"\n'
+    for name, line in (("up", 'size_file = "../x.csv"'), ("sub", 'size_file = "sub/ok.csv"'),
+                       ("drive", 'size_file = "C:ok.csv"'), ("num", "size_file = 5"),
+                       ("sha", 'size_file = "ok.csv"\nsha256 = 5'),
+                       ("shp", 'size_file = "ok.csv"\nshape = "clump"\nshape_file = "../x.csv"'),
+                       ("good", 'size_file = "ok.csv"')):
+        (lib / f"{name}.toml").write_text(f'name = "{name}"\n{head}{line}\n', encoding="utf-8")
+    probs = Library(str(lib)).check()
+    # one problem per bad entry, the check goes on past each; the good entry has none
+    assert len(probs) == 6 and not any("good" in p for p in probs)
+    joined = "\n".join(probs)
+    assert joined.count("bare file name") == 4 and "size_file must be a file name" in joined
+    assert "sha256 must be the 64 hexadecimal digits" in joined
+
+
+# --- 12: hard limits ------------------------------------------------------------------------------
+@pytest.mark.parametrize("line,limit", [("grains = 50001", "50000 grains"), ("max_grains = 50001", "50000 grains"),
+                                        ("seeds = 21", "limit of 20"), ("timeout_minutes = 2881", "2880 minutes"),
+                                        ("parallel = 9", "limit of 8 runs at once")])
+def test_hard_limits_are_refused_by_card_check(tmp_path, lib, line, limit):
+    with pytest.raises(C.CardError, match=limit):
+        C.read_card(card_file(tmp_path, MONO + line + "\n"))
+    ok = line.replace("50001", "50000").replace("21", "20").replace("2881", "2880").replace("9", "8")
+    if "parallel" not in line:
+        C.read_card(card_file(tmp_path, MONO + ok + "\n", "ok.toml"))
+
+
+def test_parallel_never_exceeds_the_cores(tmp_path, lib, monkeypatch):
+    monkeypatch.setattr(C.os, "cpu_count", lambda: 2)
+    with pytest.raises(C.CardError, match="more than the 2 logical cores"):
+        C.read_card(card_file(tmp_path, MONO + "parallel = 3\n"))
+    assert C.read_card(card_file(tmp_path, MONO + "parallel = 2\n", "b.toml")).run["parallel"] == 2
+    with pytest.raises(C.CardError, match="--parallel = 3 is more than the 2"):
+        C.check_parallel(3, "--parallel")
+
+
+# --- 13: a console that cannot show every character ------------------------------------------
+def test_greek_letters_on_a_cp1252_console(tmp_path, lib, monkeypatch):
+    from particula.__main__ import main
+    card = card_file(tmp_path, 'title = "\u03b1-alloy \u2264 45 \u03bcm"\n' + MONO)
+    raw = io.BytesIO()
+    out = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+    monkeypatch.setattr(sys, "stdout", out)
+    assert main(["card", "check", card]) == 0
+    out.flush()
+    assert b"\\u03b1-alloy \\u2264 45 \\u03bcm" in raw.getvalue()
+
+
+def test_greek_letters_without_sitecustomize_in_a_fresh_python(tmp_path, lib):
+    # python -S skips sitecustomize (which hides the fault on this computer); numpy is found through
+    # PYTHONPATH instead
+    import site
+    card = card_file(tmp_path, 'title = "\u03b1 \u03bcm"\n' + MONO)
+    tools = os.path.dirname(os.path.dirname(os.path.abspath(C.__file__)))
+    env = dict(os.environ, PYTHONIOENCODING="cp1252",
+               PYTHONPATH=os.pathsep.join([tools] + site.getsitepackages()))
+    p = subprocess.run([sys.executable, "-S", "-m", "particula", "card", "check", card], env=env,
+                       capture_output=True, timeout=120)
+    assert p.returncode == 0, p.stderr.decode("cp1252", "replace")
+    assert b"\\u03b1 \\u03bcm" in p.stdout
+
+
+# --- 16: bad input is exit 2 with one line; a bug is exit 3 ---------------------------------------
+def test_deep_toml_and_bad_encoding_are_one_line_errors(tmp_path, capsys):
+    from particula.__main__ import main
+    deep = card_file(tmp_path, "a = " + "[" * 5000 + "]" * 5000 + "\n")
+    assert main(["card", "check", deep]) == 2
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and "nested too deeply" in err
+    bad = tmp_path / "b.toml"
+    bad.write_bytes(b'title = "\xb5m"\n')
+    assert main(["card", "check", str(bad)]) == 2
+    assert "not UTF-8 text" in capsys.readouterr().err
+
+
+def test_an_unexpected_error_is_exit_3_and_ctrl_c_is_130(tmp_path, lib, monkeypatch, capsys):
+    from particula.__main__ import main
+    card = card_file(tmp_path, MONO)
+    monkeypatch.setattr(C, "plan_card", lambda c: 1 / 0)
+    assert main(["card", "check", card]) == 3
+    err = capsys.readouterr().err
+    assert "unexpected ZeroDivisionError" in err and "--traceback" in err and err.count("\n") == 1
+    with pytest.raises(ZeroDivisionError):
+        main(["card", "check", card, "--traceback"])
+
+    def stop(c):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(C, "plan_card", stop)
+    assert main(["card", "check", card]) == 130
+
+
+# --- 14: library add keeps every text on one line, and leaves nothing behind on failure ----------
+def test_library_add_with_a_line_break_in_a_header(tmp_path, monkeypatch):
+    openpyxl = pytest.importorskip("openpyxl")
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    for row in (["Size\n(um)", "Volume\n%"], [10, 50], [20, 50]):
+        ws.append(row)
+    src = tmp_path / "wrap.xlsx"
+    wb.save(src)
+    L = Library(str(tmp_path / "L"))
+    opts = dict(columns={"size": 0, "diff": 1}, basis="volume")
+    # a line break the user typed is refused; one in the file (a header in the notes) is made one line
+    with pytest.raises(LibraryError, match="one line"):
+        L.add("p0", str(src), material="made\nup", density_g_cm3=4.5, density_source="s", date="2026-01-02", **opts)
+    L.add("p1", str(src), material="made up", density_g_cm3=4.5, density_source="made up", date="2026-01-02", **opts)
+    text = open(os.path.join(L.folder, "p1.toml"), encoding="utf-8").read()
+    loads_toml(text)
+    assert all(ln.startswith("#") or " = " in ln for ln in text.splitlines() if ln)
+    assert "Size (um)" in text and L.check() == []
+    # a failure after the files are in place removes them all: the name is free again
+    monkeypatch.setattr(Library, "get", lambda self, n: (_ for _ in ()).throw(LibraryError("read back failed")))
+    with pytest.raises(LibraryError, match="read back failed"):
+        L.add("p2", str(src), material="m", density_g_cm3=4.5, density_source="s", date="2026-01-02", **opts)
+    assert sorted(os.listdir(L.folder)) == ["p1.toml", "p1.xlsx"]
+
+
+def test_toml_strings_and_keys_stay_on_one_line():
+    for v in ("a\nb", "c\rd", "e\x01f", 'q"\\'):
+        t = "k = " + dumps_value(v)
+        assert "\n" not in t and "\r" not in t and loads_toml(t)["k"] == v
+    assert dumps_key("abc\n") == '"abc\\n"' and dumps_key("abc") == "abc"
+
+
+# --- 18, 19: names ------------------------------------------------------------------------------
+def test_names_with_a_trailing_line_break_or_a_device_name_are_refused(tmp_path):
+    (tmp_path / "d.csv").write_text(DIAMS, encoding="utf-8")
+    with pytest.raises(C.CardError, match="powder label 'abc\\\\n'"):
+        C.read_card(file_card(tmp_path, 'file = "d.csv"\nlabel = "abc\\n"'))
+    with pytest.raises(C.CardError, match="Windows device name"):
+        C.read_card(file_card(tmp_path, 'file = "d.csv"\nlabel = "nul"'))
+    lib = tmp_path / "L"
+    lib.mkdir()
+    with pytest.raises(LibraryError, match="must be lower-case"):
+        Library(str(lib)).add("p\n", str(tmp_path / "d.csv"), material="m", density_g_cm3=4, density_source="s",
+                              date="2026-01-01")
+    from particula.library import valid_date
+    assert valid_date("2026-01-01") and not valid_date("2026-01-01\n")
+
+
+def test_a_card_named_mix_tilde_1_gets_a_folder_the_program_takes(tmp_path, lib):
+    card = card_file(tmp_path, MONO, "mix~1.toml")
+    C.check_run_folder(card)                         # card check passes
+    out = C.default_out(card)
+    assert runner.ambiguous_part(out) is None and os.path.basename(out).startswith("mix_1-")
+    with pytest.raises(C.CardError, match="refuses it"):
+        C.check_out(str(tmp_path / "run~2"))
+
+
+def test_two_runs_started_in_the_same_second_get_two_folders(tmp_path, monkeypatch):
+    monkeypatch.setattr(C, "default_out", lambda p: str(tmp_path / "runs" / "c-20260101-000000"))
+    a, b = C.make_default_out("c.toml"), C.make_default_out("c.toml")
+    assert a != b and os.path.basename(b) == "c-20260101-000000-2" and os.path.isdir(a) and os.path.isdir(b)
+
+
+# --- 20: weight_column and unit_um in a card ------------------------------------------------------
+def test_unit_um_and_weight_column_per_powder(tmp_path):
+    (tmp_path / "d.csv").write_text("Diameter\n0.038\n0.040\n0.042\n", encoding="utf-8")
+    c = C.read_card(file_card(tmp_path, 'file = "d.csv"\nunit_um = 1000'))
+    assert c.powders[0].size.diameters_um == pytest.approx([38, 40, 42], rel=1e-12)
+    (tmp_path / "s.csv").write_text("Sieve (um),Retained (g),Retained %\n75,10,50\n45,10,25\npan,0,25\n",
+                                    encoding="utf-8")
+    with pytest.raises(C.CardError, match="weight_column"):
+        C.read_card(file_card(tmp_path, 'file = "s.csv"'))
+    c = C.read_card(file_card(tmp_path, 'file = "s.csv"\nweight_column = "Retained %"'))
+    assert c.powders[0].size.share.sum() == pytest.approx(1.0)
+    with pytest.raises(C.CardError, match="weight_column must be"):
+        C.read_card(file_card(tmp_path, 'file = "s.csv"\nweight_column = true'))
+
+
+# --- 23: the tap rate the program accepts ---------------------------------------------------------
+def test_a_tall_tap_gets_a_slower_tap_rate(tmp_path, lib):
+    # 1 unit = 40 um, tap height 1.5 units: one tap takes at least (1 + pi/2) sqrt(2 x 1.5 / 9.81)
+    # = 1.42164 s, so the program allows 0.703406 taps a second; 0.98 x that = 0.689338 -> 0.689
+    plan = C.plan_card(C.read_card(card_file(tmp_path, MONO + "taps = 20\ntap_height_coarse = 1.5\n")))
+    assert plan.tap_rate == 0.689 and float(plan.params.get("Tap Rate")) == 0.689
+    assert "0.689 per simulated second (lowered from 0.8" in dict(plan.choices)["Taps"]
+    assert "20 taps at 0.689/s" in plan.estimate["text"]
+    # the default tap of 1 unit allows 0.861493 a second: 0.8 stays
+    plan = C.plan_card(C.read_card(card_file(tmp_path, MONO + "taps = 20\n", "d.toml")))
+    assert plan.tap_rate == 0.8
+    with pytest.raises(C.CardError, match='"Tap Rate" = 0.8 is too fast.*at most 0.703'):
+        C.plan_card(C.read_card(card_file(tmp_path, MONO + 'taps = 20\ntap_height_coarse = 1.5\n'
+                                          '[parameters]\n"Tap Rate" = 0.8\n', "e.toml")))
+    plan = C.plan_card(C.read_card(card_file(tmp_path, MONO + 'taps = 20\n[parameters]\n"Tap Rate" = 0.4\n', "f.toml")))
+    assert plan.tap_rate == 0.4 and "0.4 per simulated second" in dict(plan.choices)["Taps"]
+    assert "20 taps at 0.4/s" in plan.estimate["text"]
+
+
+# --- 25: a powder with no grains ------------------------------------------------------------------
+def test_a_powder_the_program_gives_no_grains_is_refused(tmp_path):
+    # 92 wt % of 10 um and 8 wt % of 50 um, same density: number shares 92/1000 : 8/125000, so the
+    # coarse powder is 0.000695169 of the grains; 319 x that = 0.22, which rounds to 0. It needs
+    # more than 0.5 / 0.000695169 = 719.3 grains: at least 720.
+    lib = str(tmp_path / "lib")
+    powder_file(lib, "f10", [10.0], 4.43)
+    powder_file(lib, "c50", [50.0], 4.43)
+    body = ('library = "lib"\n[[powder]]\nname = "f10"\nweight_percent = 92\n[[powder]]\nname = "c50"\n'
+            'weight_percent = 8\n[run]\nmode = "pour"\ngrains = {}\n')
+    with pytest.raises(C.CardError, match="powder c50 gets no grains.*rounds to 0.*at least 720"):
+        C.plan_card(C.read_card(card_file(tmp_path, body.format(319))))
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body.format(720), "b.toml")))
+    g = [g for g in plan.groups if g["label"] == "c50"][0]
+    assert g["grains_expected"] == 1
+    w = [x for x in plan.warnings if x.startswith("powder c50 gets only 1 grains")][0]
+    assert "the same count in every seed" in w and "sizes drawn vary" in w
+
+
+# --- 26: values stated are those written -------------------------------------------------------
+def test_friction_and_tap_rate_from_parameters_are_stated_as_run(tmp_path, lib):
+    body = MONO + 'taps = 20\n[parameters]\n"Grain Dynamic Friction" = 0.1\n"Tap Rate" = 0.4\n'
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body)))
+    fr = dict(plan.choices)["Friction"]
+    assert "Grain Dynamic Friction 0.1 ([parameters])" in fr and "Grain Static Friction 0.5 ([run] friction)" in fr
+    d = plan.as_dict()
+    assert d["parameters_written"]["Bed 1 Grain 1 Dynamic Friction"] == "0.1"
+    assert d["parameters_written"]["Tap Rate"] == "0.4" and d["frictions"]["Grain Dynamic Friction"] == 0.1
+    assert d["parameters_from_card"] == {"Grain Dynamic Friction": 0.1, "Tap Rate": 0.4}
+
+
+# --- 27: shake keys -------------------------------------------------------------------------------
+@pytest.mark.parametrize("line,ok", [('"Shake After Deposition" = true', False), ('"Shake After Deposition" = false', True),
+                                     ('"Shake Duration" = 5', False), ('"Shake Duration" = 0', True),
+                                     ('"Shake Frequency" = 5', False), ('"Shake Rotationally" = true', False)])
+def test_shake_keys_are_refused_unless_they_turn_the_shake_off(tmp_path, lib, line, ok):
+    card = card_file(tmp_path, MONO.replace('"pour+tap"', '"pour"') + "[parameters]\n" + line + "\n")
+    if ok:
+        C.read_card(card)
+    else:
+        with pytest.raises(C.CardError, match="pour and taps only.*-params"):
+            C.read_card(card)
+
+
+# --- 28, 30, 24: messages and warnings ----------------------------------------------------------
+def test_a_fixed_grain_count_too_small_names_grains(tmp_path):
+    # 4 um dust beside 40 um coarse, 50:50 by weight: far more grains than 300 at 3 coarse diameters
+    lib = str(tmp_path / "lib")
+    powder_file(lib, "coarse", [40.0], 8.0)
+    powder_file(lib, "dust", [4.0], 8.0)
+    body = ('library = "lib"\n[[powder]]\nname = "coarse"\nweight_percent = 50\n[[powder]]\nname = "dust"\n'
+            'weight_percent = 50\n[run]\nmode = "pour"\nmax_fines_cut_percent = 0\n')
+    with pytest.raises(C.CardError) as e:
+        C.plan_card(C.read_card(card_file(tmp_path, body + "grains = 300\n")))
+    assert "raise [run] grains" in str(e.value) and "max_grains" not in str(e.value)
+    with pytest.raises(C.CardError, match="raise \\[run\\] max_grains"):
+        C.plan_card(C.read_card(card_file(tmp_path, body + "max_grains = 300\n", "m.toml")))
+
+
+def test_a_unit_far_from_the_coarse_diameter_is_warned(tmp_path, lib):
+    # coarse 40 um at unit_um = 400: 0.1 units, outside 0.7 to 1.5
+    plan = C.plan_card(C.read_card(card_file(tmp_path, MONO + "unit_um = 400\n")))
+    assert any("coarse diameter 0.1 units, outside 0.7 to 1.5" in w for w in plan.warnings)
+    for u, warned in ((28, False), (27, True), (60, False), (61, True)):    # 40/28 = 1.43, 40/27 = 1.48 ...
+        plan = C.plan_card(C.read_card(card_file(tmp_path, MONO + f"unit_um = {u}\n", f"u{u}.toml")))
+        dc = 40 / u
+        assert any("outside 0.7 to 1.5" in w for w in plan.warnings) == (not 0.7 <= dc <= 1.5), u
+
+
+def test_a_thin_core_is_warned_before_the_run(tmp_path, lib):
+    # one size, 1 unit = the grain: D43 = 1 unit. A pack 2.4 coarse diameters tall leaves a core of
+    # 2.4 - 2 x 1.5 < 0; a core needs 2 x 1.5 + 2 x 1 = 5 coarse diameters
+    plan = C.plan_card(C.read_card(card_file(tmp_path, MONO + "width_coarse = 11\nheight_coarse = 2.4\n")))
+    w = [x for x in plan.warnings if x.startswith("thin core likely")]
+    assert len(w) == 1 and "raise [run] height_coarse" in w[0] and "at least 5 coarse diameters" in w[0]
+    # 4 tall: a core of 4 - 3 = 1 coarse diameter, more than nothing but under 2 x D43 = 2: still warned
+    plan = C.plan_card(C.read_card(card_file(tmp_path, MONO + "width_coarse = 11\nheight_coarse = 4\n", "c.toml")))
+    assert any(x.startswith("thin core likely") for x in plan.warnings)
+    plan = C.plan_card(C.read_card(card_file(tmp_path, MONO + "height_coarse = 6\n", "b.toml")))
+    assert not any(x.startswith("thin core likely") for x in plan.warnings)
+
+
+# --- 8: every reader note is shown --------------------------------------------------------------
+def test_card_check_shows_every_reader_note(tmp_path):
+    (tmp_path / "d.csv").write_text("Diameter\n38\n40\n42\n", encoding="utf-8")
+    plan = C.plan_card(C.read_card(file_card(tmp_path, 'file = "d.csv"')))
+    txt = plan.choices_text()
+    assert "Size data, as read" in txt and "taken as microns" in txt
+
+
+# --- 9: optional packages -------------------------------------------------------------------------
+def test_shapes_without_scipy_say_what_to_install(monkeypatch):
+    import builtins
+    real = builtins.__import__
+
+    def no_scipy(name, *a, **k):
+        if name.split(".")[0] in ("scipy", "matplotlib"):
+            raise ImportError(name)
+        return real(name, *a, **k)
+    monkeypatch.setattr(builtins, "__import__", no_scipy)
+    with pytest.raises(SH.MissingDependency, match="need scipy.*pip install scipy"):
+        SH.hull_outer_radius(np.eye(4))
+    assert isinstance(SH.MissingDependency("x"), ValueError)       # exit 2 through main()
+
+
+def test_projected_outlines_need_no_matplotlib(monkeypatch):
+    import builtins
+    real = builtins.__import__
+
+    def no_mpl(name, *a, **k):
+        if name.split(".")[0] == "matplotlib":
+            raise ImportError(name)
+        return real(name, *a, **k)
+    monkeypatch.setattr(builtins, "__import__", no_mpl)
+    # a cube seen from random directions: solidity of a convex outline is about 1
+    cube = np.array([[x, y, z] for x in (0, 1) for y in (0, 1) for z in (0, 1)], float)
+    a, c, s = SH.projected_stats("poly", cube, views=4)
+    assert 0.95 < s <= 1.0 and a >= 1.0
+
+
+def test_inside_convex_polygon():
+    sq = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], float)
+    pts = np.array([[0.5, 0.5], [1.5, 0.5], [0.0, 0.5], [-0.1, -0.1]])
+    assert SH._inside_convex_polygon(sq, pts).tolist() == [True, False, True, False]
+    assert SH._inside_convex_polygon(sq[::-1], pts).tolist() == [True, False, True, False]
+
+
+# --- 11: stopping runs ----------------------------------------------------------------------------
+GRANDCHILD = ("import subprocess, sys, time\n"
+              "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+              "print(g.pid, flush=True)\n"
+              "time.sleep(120)\n")
+
+
+def _alive(pid):
+    try:
+        import psutil
+    except ImportError:
+        pytest.skip("psutil is not installed")
+    try:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:      # gone between the calls (ZombieProcess is one too)
+        return False
+
+
+def test_kill_takes_the_run_and_everything_it_started(tmp_path):
+    script = tmp_path / "g.py"
+    script.write_text(GRANDCHILD, encoding="utf-8")
+    out = tmp_path / "o.txt"
+    with open(out, "w") as fh:
+        real_popen = subprocess.Popen
+        try:
+            subprocess.Popen = lambda args, **k: real_popen(args, stdout=fh, **k)
+            ch = runner._Child([sys.executable, str(script)], str(tmp_path))
+        finally:
+            subprocess.Popen = real_popen
+        for _ in range(100):
+            if out.read_text().strip():
+                break
+            time.sleep(0.1)
+        gpid = int(out.read_text().split()[0])
+        assert _alive(ch.proc.pid) and _alive(gpid)
+        ch.kill()
+        ch.close()
+        for _ in range(50):
+            if not _alive(gpid):
+                break
+            time.sleep(0.1)
+        assert not _alive(ch.proc.pid) and not _alive(gpid)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the job object is Windows only")
+def test_closing_the_job_alone_ends_the_run_and_what_it_started(tmp_path):
+    # what happens when the Python process dies: Windows closes its handles, and the job's
+    # KILL_ON_JOB_CLOSE ends the run and its children without any kill call
+    script = tmp_path / "g.py"
+    script.write_text(GRANDCHILD, encoding="utf-8")
+    out = tmp_path / "o.txt"
+    with open(out, "w") as fh:
+        real_popen = subprocess.Popen
+        try:
+            subprocess.Popen = lambda args, **k: real_popen(args, stdout=fh, **k)
+            ch = runner._Child([sys.executable, str(script)], str(tmp_path))
+        finally:
+            subprocess.Popen = real_popen
+        for _ in range(100):
+            if out.read_text().strip():
+                break
+            time.sleep(0.1)
+        gpid = int(out.read_text().split()[0])
+        assert _alive(ch.proc.pid) and _alive(gpid)
+        ch.close()
+        for _ in range(50):
+            if not _alive(gpid) and not _alive(ch.proc.pid):
+                break
+            time.sleep(0.1)
+        assert not _alive(ch.proc.pid) and not _alive(gpid)
+
+
+def test_setting_stop_ends_a_running_run(tmp_path, monkeypatch):
+    # the run is a 60 s sleep in place of the program; stop is set after 1 s, so run() must return
+    # within the 0.5 s poll plus the kill, marked interrupted, with the process gone
+    from particula.params import Params
+    real = runner._Child
+    started = []
+
+    class Sleeper(real):
+        def __init__(self, args, cwd):
+            super().__init__([sys.executable, "-c", "import time; time.sleep(60)"], cwd)
+            started.append(self.proc.pid)
+
+    monkeypatch.setattr(runner, "_Child", Sleeper)
+    stop = threading.Event()
+    threading.Timer(1.0, stop.set).start()
+    t0 = time.monotonic()
+    r = runner.run(sys.executable, Params.template(), str(tmp_path / "w"), stop=stop, timeout=120)
+    assert r.interrupted and not r.timed_out and r.exit_code is None
+    assert time.monotonic() - t0 < 15
+    assert started and not _alive(started[0])
+
+
+def test_ctrl_c_stops_the_seeds_and_writes_the_report(tmp_path, lib, monkeypatch):
+    import _thread
+    plan = C.plan_card(C.read_card(card_file(tmp_path, MONO + "seeds = 3\nparallel = 1\n")))
+    calls = []
+
+    def fake_run(exe, params, wd, *, stop=None, seed=None, **k):
+        calls.append(seed)
+        os.makedirs(wd, exist_ok=True)
+        if seed == 1:
+            _thread.interrupt_main()            # Ctrl+C while seed 1 ends
+            return runner.RunResult(5, False, 0.1, wd, os.path.join(wd, "Output1"), os.path.join(wd, "run.log"))
+        stop.wait(10)
+        return runner.RunResult(None, False, 0.2, wd, os.path.join(wd, "Output1"), os.path.join(wd, "run.log"),
+                                interrupted=stop.is_set())
+    monkeypatch.setattr(runner, "run", fake_run)
+    rep = C.run_plan(plan, str(tmp_path / "run"), "x.exe", log=lambda *a: None)
+    assert rep["interrupted"] and 3 not in calls
+    assert rep["warnings"][0].startswith("stopped with Ctrl+C")
+    assert os.path.isfile(tmp_path / "run" / "report.txt")
+
+
+@pytest.mark.skipif(not os.environ.get("PARTICULA_EXE"), reason="needs PARTICULA_EXE")
+def test_ctrl_c_and_a_killed_parent_leave_no_program_running(tmp_path, lib):
+    """A real run: Ctrl+C in card run kills the program runs it started (checked by their PIDs,
+    never by name), and a Python process killed outright takes its runs with it (the job object)."""
+    import _thread
+    psutil = pytest.importorskip("psutil")
+    exe = os.environ["PARTICULA_EXE"]
+    body = MONO + "seeds = 2\ngrains = 3000\ntaps = 100\nmax_grains = 3000\n"
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body)))
+    pids = []
+    real = runner._Child.__init__
+
+    def spy(self, args, cwd):
+        real(self, args, cwd)
+        pids.append(self.proc.pid)
+    runner._Child.__init__ = spy
+    try:
+        threading.Timer(8.0, _thread.interrupt_main).start()
+        rep = C.run_plan(plan, str(tmp_path / "run"), exe, log=lambda *a: None)
+    finally:
+        runner._Child.__init__ = real
+    assert rep["interrupted"] and len(pids) == 2
+    time.sleep(1.0)
+    assert not any(_alive(p) for p in pids)
+    # a parent killed outright
+    card = card_file(tmp_path, body, "k.toml")
+    tools = os.path.dirname(os.path.dirname(os.path.abspath(C.__file__)))
+    parent = subprocess.Popen([sys.executable, "-m", "particula", "card", "run", card, "--exe", exe, "--out",
+                               str(tmp_path / "run2")], cwd=tools, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    kids = []
+    try:
+        for _ in range(300):
+            try:
+                kids = [c.pid for c in psutil.Process(parent.pid).children(recursive=True)
+                        if c.name().lower().startswith("particula")]
+            except psutil.NoSuchProcess:
+                break
+            if len(kids) == 2:
+                break
+            time.sleep(0.1)
+        assert len(kids) == 2
+        parent.kill()
+        parent.wait()
+        for _ in range(100):
+            if not any(_alive(k) for k in kids):
+                break
+            time.sleep(0.1)
+        assert not any(_alive(k) for k in kids)
+    finally:                              # never leave one behind, even when the test fails
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait()
+        for k in kids:
+            try:
+                psutil.Process(k).kill()
+            except psutil.Error:
+                pass
+
+
+@pytest.mark.skipif(not os.environ.get("PARTICULA_EXE"), reason="needs PARTICULA_EXE")
+def test_a_tall_tap_card_runs(tmp_path, lib):
+    plan = C.plan_card(C.read_card(card_file(tmp_path, MONO + "seeds = 1\ngrains = 200\ntaps = 3\n"
+                                             "tap_height_coarse = 1.5\n")))
+    rep = C.run_plan(plan, str(tmp_path / "run"), os.environ["PARTICULA_EXE"], log=lambda *a: None)
+    assert [r["saved"] for r in rep["seeds"]] == [True], rep["warnings"]
+    assert rep["seeds"][0]["taps_done"] == 3
+
+
+# --- review R3: the computed time limit is capped too ---------------------------------------------
+@pytest.mark.parametrize("extra,key", [('"Tap Rate" = 1e-6', '"Tap Rate"'), ('"Settle Max Time" = 1e7', '"Settle Max Time"'),
+                                       ('"Deposition Rate Per Sec" = 1e-4', '"Deposition Rate Per Sec"'),
+                                       ('"Fixed Delta Time" = 1e-6', '"Fixed Delta Time"')])
+def test_a_time_limit_over_the_cap_is_refused_and_names_the_key(tmp_path, lib, extra, key):
+    body = MONO + "grains = 300\ntaps = 20\n"
+    C.plan_card(C.read_card(card_file(tmp_path, body, "ok.toml")))           # the same card without it runs
+    card = card_file(tmp_path, body + "[parameters]\n" + extra + "\n")
+    with pytest.raises(C.CardError, match="time limit per run would be .*2880 minutes") as e:
+        C.plan_card(C.read_card(card))
+    assert key in str(e.value) and "timeout_minutes of at most 2880" in str(e.value)
+    # an explicit time limit within the cap runs (with the estimate-above-limit warning)
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body + "timeout_minutes = 2880\n[parameters]\n" + extra + "\n",
+                                             "t.toml")))
+    assert plan.timeout_s == 2880 * 60
+
+
+def test_taps_over_the_limit_are_refused(tmp_path, lib):
+    assert C.read_card(card_file(tmp_path, MONO + f"taps = {C.TAPS_MAX}\n", "a.toml")).run["taps"] == 5000
+    with pytest.raises(C.CardError, match="taps = 5001 is more than the limit of 5000"):
+        C.read_card(card_file(tmp_path, MONO + "taps = 5001\n"))
+    with pytest.raises(C.CardError, match="'Tap Count' is set by the tool; use \\[run\\] taps"):
+        C.read_card(card_file(tmp_path, MONO + '[parameters]\n"Tap Count" = 1000000\n', "b.toml"))
+
+
+# --- review R4: links out of the allowed folders are not followed ---------------------------------
+def _junction(link, target):
+    if os.name != "nt":
+        os.symlink(target, link, target_is_directory=True)
+        return
+    r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
+    if r.returncode != 0 or not os.path.isdir(link):
+        pytest.skip("a junction could not be made here")
+
+
+def test_a_junction_out_of_the_card_folder_is_refused(tmp_path):
+    (tmp_path / "secret").mkdir()
+    (tmp_path / "secret" / "d.csv").write_text(DIAMS, encoding="utf-8")
+    cards = tmp_path / "cards"
+    cards.mkdir()
+    _junction(cards / "link", tmp_path / "secret")
+    assert (cards / "link" / "d.csv").is_file()
+    with pytest.raises(C.CardError, match="outside the card's folder"):
+        C.read_card(file_card(cards, 'file = "link/d.csv"'))
+    # a junction that stays inside the folder is fine
+    (cards / "real").mkdir()
+    (cards / "real" / "d.csv").write_text(DIAMS, encoding="utf-8")
+    _junction(cards / "inner", cards / "real")
+    assert len(C.read_card(file_card(cards, 'file = "inner/d.csv"')).powders) == 1
+
+
+def test_library_folder_check_follows_junctions(tmp_path):
+    # file links need a privilege on Windows (the test below skips there); a junction does not, so
+    # the check itself (inside_folder) is tested through one
+    from particula.library import inside_folder
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "d.csv").write_text(DIAMS, encoding="utf-8")
+    L = tmp_path / "L"
+    L.mkdir()
+    _junction(L / "j", tmp_path / "outside")
+    with pytest.raises(LibraryError, match="link to a file outside the library folder"):
+        inside_folder(str(L / "j" / "d.csv"), str(L), "size_file", "p.toml")
+    (L / "d.csv").write_text(DIAMS, encoding="utf-8")
+    assert inside_folder(str(L / "d.csv"), str(L), "size_file", "p.toml") == str(L / "d.csv")
+
+
+def _file_link(link, target):
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("file links cannot be made here (no privilege)")
+
+
+@pytest.mark.parametrize("which", ["size_file", "ocf", "entry", "shape_file"])
+def test_library_files_that_link_out_of_the_library_are_refused(tmp_path, which):
+    out = tmp_path / "outside"
+    out.mkdir()
+    L = tmp_path / "L"
+    L.mkdir()
+    (out / "d.csv").write_text(DIAMS, encoding="utf-8")
+    (out / "s.txt").write_text("0 0 0 0.5\n", encoding="utf-8")
+    base = ('name = "p"\nmaterial = "m"\ndensity_g_cm3 = 4.5\ndensity_source = "s"\nsize_source = "s"\n'
+            'date = "2026-01-02"\nsize_file = "p.csv"\nformat = "diameters"\n')
+    (L / "p.csv").write_text(DIAMS, encoding="utf-8")
+    if which == "size_file":
+        (L / "p.csv").unlink()
+        _file_link(L / "p.csv", out / "d.csv")
+    elif which == "ocf":
+        (out / "x.ocf").write_text("std:1\n", encoding="utf-8")
+        _file_link(L / "p.ocf", out / "x.ocf")
+    elif which == "shape_file":
+        base += 'shape = "clump"\nshape_file = "s.txt"\n'
+        _file_link(L / "s.txt", out / "s.txt")
+    if which == "entry":
+        (out / "p.toml").write_text(base, encoding="utf-8")
+        _file_link(L / "p.toml", out / "p.toml")
+    else:
+        (L / "p.toml").write_text(base, encoding="utf-8")
+    with pytest.raises(LibraryError, match="link to a file outside the library folder"):
+        Library(str(L)).get("p")
+
+
+# --- review R5: import options are kept exactly, free text is made one line -------------------------
+def test_library_add_keeps_a_wrapped_header_and_a_double_space_in_options(tmp_path):
+    openpyxl = pytest.importorskip("openpyxl")
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Run  1"
+    for row in (["Size\n(um)", "Volume  %"], [10, 50], [20, 50]):
+        ws.append(row)
+    src = tmp_path / "wrap.xlsx"
+    wb.save(src)
+    L = Library(str(tmp_path / "L"))
+    p = L.add("p1", str(src), material="made up", density_g_cm3=4.5, density_source="made up", date="2026-01-02",
+              columns={"size": "Size\n(um)", "diff": "Volume  %"}, sheet="Run  1", basis="volume")
+    text = open(os.path.join(L.folder, "p1.toml"), encoding="utf-8").read()
+    assert all(ln.startswith("#") or " = " in ln for ln in text.splitlines() if ln)
+    e = loads_toml(text)
+    assert e["sheet"] == "Run  1" and e["columns"] == {"size": "Size\n(um)", "diff": "Volume  %"}
+    assert L.get("p1").size.volume_percentiles()[50] == p.size.volume_percentiles()[50] and L.check() == []
+
+
+# --- review R15: grains hidden by Disappear At Bottom ---------------------------------------------
+@pytest.mark.skipif(not os.environ.get("PARTICULA_EXE"), reason="needs PARTICULA_EXE")
+def test_grains_hidden_at_the_bottom_are_reported_by_a_build_that_counts_them(tmp_path, lib):
+    body = (MONO.replace('"pour+tap"', '"pour"') + "seeds = 1\ngrains = 200\n"
+            '[parameters]\n"Grain Disappear At Bottom" = true\n')
+    rep = C.run_card(card_file(tmp_path, body), os.environ["PARTICULA_EXE"], str(tmp_path / "run"),
+                     log=lambda *a: None)
+    info = json.load(open(tmp_path / "run" / "seed_1" / "Output1" / "RunInfo.json", encoding="utf-8-sig"))
+    if "disappeared_grains" not in info:
+        pytest.skip("this build does not write disappeared_grains")
+    row = rep["seeds"][0]
+    gone = info["disappeared_grains"]
+    assert gone > 0 and row["disappeared_grains"] == gone
+    assert row["saved_grains"] + gone == row["requested_grains"] and not row["lost_grains"]
+    assert f"seed 1: {gone} grains were hidden by Disappear At Bottom and are not in the saved pack" in rep["warnings"]
+    # every grain touches the bottom in turn (the next falls when one is hidden), so all may go
+    if row["saved_grains"]:
+        from particula import psd as P
+        res = str(tmp_path / "run" / "seed_1" / "Output1" / "Results.dat")
+        assert P.compare_pack(res, P.PSD([1.0], [1.0]), row["requested_grains"], disappeared=gone)["lost"] == 0
+
+
+# --- review R14: a failed start leaves no job handle and no suspended process ---------------------
+@pytest.mark.skipif(os.name != "nt", reason="the job object is Windows only")
+def test_failed_starts_leave_no_job_handle(tmp_path):
+    psutil = pytest.importorskip("psutil")
+    me = psutil.Process()
+    missing = str(tmp_path / "no-such-program.exe")
+    with pytest.raises(OSError):
+        runner._Child([missing], str(tmp_path))
+    before = me.num_handles()
+    for _ in range(60):
+        with pytest.raises(OSError):
+            runner._Child([missing], str(tmp_path))
+    assert me.num_handles() - before < 20          # 60 leaked job handles before the fix
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the job object is Windows only")
+def test_a_failed_resume_kills_the_suspended_process(tmp_path, monkeypatch):
+    import ctypes
+    real_dll, real_popen = ctypes.WinDLL, subprocess.Popen
+    started = []
+
+    class FakeNt:
+        class _F:
+            argtypes = restype = None
+
+            def __call__(self, h):
+                return -1073741823          # STATUS_UNSUCCESSFUL
+        NtResumeProcess = _F()
+
+    def dll(name, *a, **k):
+        return FakeNt() if name == "ntdll" else real_dll(name, *a, **k)
+
+    def popen(args, **k):
+        p = real_popen(args, **k)
+        started.append(p.pid)
+        return p
+    monkeypatch.setattr(ctypes, "WinDLL", dll)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    with pytest.raises(OSError, match="resuming it failed"):
+        runner._Child([sys.executable, "-c", "pass"], str(tmp_path))
+    monkeypatch.undo()
+    assert len(started) == 1 and not _alive(started[0])
+
+
+# --- review R8: library, shape and TOML messages do not repeat file content ------------------------
+def test_entry_values_in_messages_are_shown_only_when_short_and_plain(tmp_path):
+    from particula.tomlio import shown
+    assert shown(3.5) == "3.5" and shown(True) == "true" and shown("2026-13-01") == "'2026-13-01'"
+    assert shown("SECRETWORD " * 5) == "a text of 55 characters (not shown)"
+    assert shown("pass=x") == "a text of 6 characters (not shown)"
+    L = tmp_path / "L"
+    L.mkdir()
+    secret = "my password is hunter2; do not share"
+    (L / "p.toml").write_text(f'name = "p"\nmaterial = "m"\ndensity_g_cm3 = 4.5\ndensity_source = "s"\n'
+                              f'size_source = "s"\ndate = "{secret}"\n[size]\ndiameters_um = [10.0]\n', encoding="utf-8")
+    with pytest.raises(LibraryError, match="date a text of 36 characters \\(not shown\\)") as e:
+        Library(str(L)).get("p")
+    assert "hunter2" not in str(e.value)
+    (L / "p.toml").write_text(f'name = "p"\nmaterial = "m"\ndensity_g_cm3 = 4.5\ndensity_source = "s"\n'
+                              f'size_source = "s"\ndate = "2026-01-02"\n"{secret}" = 1\n[size]\ndiameters_um = [10.0]\n',
+                              encoding="utf-8")
+    with pytest.raises(LibraryError) as e:
+        Library(str(L)).get("p")
+    assert "hunter2" not in str(e.value) and "unknown key a text of" in str(e.value)
+    with pytest.raises(ValueError) as e:
+        SH.parse_shape({"shape": "clump", "shape_settings": {"Spheres": secret}}, "w", str(tmp_path))
+    assert "hunter2" not in str(e.value) and "Spheres must be a number" in str(e.value)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the job object is Windows only")
+def test_a_python_killed_outright_takes_every_process_it_started_after_the_first_run(tmp_path):
+    # a run caught between its suspended start and its own job is in this Python's session job
+    # from its creation; a plain Popen started after the first run stands in for it here
+    tools = os.path.dirname(os.path.dirname(os.path.abspath(runner.__file__)))
+    script = tmp_path / "parent.py"
+    script.write_text(
+        "import subprocess, sys, time\n"
+        f"sys.path.insert(0, {tools!r})\n"
+        "from particula import runner\n"
+        "ch = runner._Child([sys.executable, '-c', 'import time; time.sleep(120)'], '.')\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        "print(ch.proc.pid, p.pid, flush=True)\n"
+        "time.sleep(120)\n", encoding="utf-8")
+    parent = subprocess.Popen([sys.executable, str(script)], cwd=str(tmp_path), stdout=subprocess.PIPE, text=True)
+    pids = []
+    try:
+        pids = [int(x) for x in parent.stdout.readline().split()]
+        assert len(pids) == 2 and all(_alive(p) for p in pids)
+        parent.kill()
+        parent.wait()
+        for _ in range(50):
+            if not any(_alive(p) for p in pids):
+                break
+            time.sleep(0.1)
+        assert not any(_alive(p) for p in pids)
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+        for p in pids:
+            if _alive(p):
+                import psutil
+                psutil.Process(p).kill()

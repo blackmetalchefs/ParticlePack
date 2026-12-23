@@ -1,0 +1,16 @@
+# blend.toml
+title = "Coarse and fine spheres, 70:30 by weight"
+library = "lib"
+
+[[powder]]
+name = "atomised-coarse"
+weight_percent = 70
+
+[[powder]]
+name = "atomised-fine"
+weight_percent = 30
+
+[run]
+mode = "pour+tap"
+plateau = true
+max_grains = 1500          # a quick first look; leave it out for the default 12000

@@ -398,3 +398,32 @@ def test_cli_compare_takes_offset_and_volume_proportion(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "saved diameters not within 0.1% of a PSD row: 0" in out
     assert " 80.0 " in out and " 10.0 " in out
+
+
+def test_compare_pack_counts_grains_hidden_by_disappear_at_bottom_as_accounted_for(tmp_path, capsys):
+    # 100 requested, 20 hidden by Disappear At Bottom, 80 saved (40 + 40) from 50/50 rows: lost 0;
+    # expected 40 each from the 80 that stay, sd sqrt(80 x 0.5 x 0.5) = sqrt(20)
+    res_file = tmp_path / "Results.dat"
+    lines = ["Name PositionX PositionY PositionZ RotationEu1 RotationEu2 RotationEu3 ScaleX ScaleY "
+             "ScaleZ Mass Density Volume SurfaceArea"]
+    for i, d in enumerate([1.0] * 40 + [2.0] * 40):
+        lines.append(f"B1-G1-I{i} 0 0 0 0 0 0 {d} {d} {d} 1 1 1 1")
+    res_file.write_text("\n".join(lines) + "\n")
+    psd = P.PSD([1.0, 2.0], [0.5, 0.5])
+    assert P.compare_pack(str(res_file), psd, 100)["lost"] == 20          # without the key: lost
+    res = P.compare_pack(str(res_file), psd, 100, disappeared=20)
+    assert (res["saved"], res["lost"], res["disappeared"]) == (80, 0, 20)
+    assert [(c["expected"], c["shortfall"]) for c in res["classes"]] == [(40.0, 0.0), (40.0, 0.0)]
+    assert res["classes"][0]["sd"] == pytest.approx(math.sqrt(20))
+    assert "hidden by Disappear At Bottom 20" in P.format_compare(res)
+    with pytest.raises(ValueError, match="disappeared"):
+        P.compare_pack(str(res_file), psd, 100, disappeared=101)
+    # the command line reads the key from the RunInfo.json beside the results; absent = 0
+    pf = tmp_path / "Mix.txt"
+    P.write_psd(str(pf), psd)
+    (tmp_path / "RunInfo.json").write_text('{"requested_grains": 100, "disappeared_grains": 20}')
+    assert P.main(["compare", str(res_file), str(pf), "--requested", "100"]) == 0
+    assert "lost 0" in capsys.readouterr().out
+    (tmp_path / "RunInfo.json").write_text('{"requested_grains": 100}')
+    assert P.main(["compare", str(res_file), str(pf), "--requested", "100"]) == 0
+    assert "lost 20" in capsys.readouterr().out

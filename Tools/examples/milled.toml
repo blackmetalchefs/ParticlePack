@@ -1,0 +1,14 @@
+# milled.toml
+title = "Milled angular powder as polyhedra from SEM outlines"
+library = "lib"
+
+[[powder]]
+name = "milled-angular"
+weight_percent = 100
+shape_from = { aspect = 1.45, circularity = 0.74, solidity = 0.95, outlines = 250 }
+shape_settings = { Variation = 0.3 }      # overrides the suggested Variation
+
+[run]
+mode = "pour+tap"
+plateau = true
+max_grains = 1500

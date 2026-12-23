@@ -1,0 +1,12 @@
+# lib/atomised-coarse.toml
+name = "atomised-coarse"
+material = "made-up alloy A"
+density_g_cm3 = 4.43
+density_source = "handbook"
+size_source = "invented example"
+date = "2026-01-15"
+[size]
+lower_um = [45, 53, 63, 75, 90]
+upper_um = [53, 63, 75, 90, 106]
+percent = [10, 25, 35, 20, 10]
+basis = "volume"

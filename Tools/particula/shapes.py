@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .tomlio import shown
+
 UNIT_VOLUME = np.pi / 6
 
 
@@ -74,7 +76,7 @@ def read_shapes(path: str) -> ShapeSet:
     with open(path, encoding="utf-8-sig") as fh:
         doc = json.load(fh)
     if doc.get("version") != 1:
-        raise ValueError(f"{path}: unknown Shapes.json version {doc.get('version')!r}")
+        raise ValueError(f"{path}: unknown Shapes.json version {shown(doc.get('version'))}")
     shapes = {}
     for s in doc["shapes"]:
         sh = Shape(int(s["id"]), s["type"], s.get("group", ""), raw=s)
@@ -136,7 +138,7 @@ def read_clump_file(path: str) -> np.ndarray:
     blank lines are skipped; the first line is a header only when none of its fields is a number (nan
     and inf count as numbers, and a row with them is refused), as the program reads it."""
     rows, first = [], True
-    with open(path, encoding="utf-8-sig") as fh:
+    with open(path, encoding="utf-8-sig", errors="replace") as fh:
         for k, line in enumerate(fh, 1):
             text = line.split("#", 1)[0].strip()
             if not text:
@@ -150,7 +152,8 @@ def read_clump_file(path: str) -> np.ndarray:
                 if first and not rows and not any(_is_number(p) for p in parts):
                     first = False
                     continue
-                raise ValueError(f"{path} line {k}: expected x,y,z,r, got {line.strip()!r}")
+                raise ValueError(f"{path} line {k}: expected 4 finite numbers x,y,z,r (separated by "
+                                 "commas, spaces, tabs or ';'); the line is not shown")
             first = False
             rows.append(vals)
     if not rows:
@@ -377,6 +380,29 @@ def wall_excursion(pack) -> dict:
 
 
 # ---------------------------------------------------------------------------
+class MissingDependency(ValueError):
+    """An optional package a feature needs is not installed (the message names both)."""
+
+
+def _scipy_hull():
+    """scipy.spatial's ConvexHull and QhullError; MissingDependency without scipy."""
+    try:
+        from scipy.spatial import ConvexHull, QhullError
+    except ImportError:
+        raise MissingDependency("Polyhedron grains, shape files and shape_from need scipy (convex hulls): "
+                                "python -m pip install scipy") from None
+    return ConvexHull, QhullError
+
+
+def _inside_convex_polygon(hull, pts):
+    """Which points (k, 2) lie inside the convex polygon `hull` (its corners in order)."""
+    a = hull
+    b = np.roll(hull, -1, axis=0)
+    cross = (b[:, 0] - a[:, 0])[None, :] * (pts[:, 1:2] - a[None, :, 1]) - \
+            (b[:, 1] - a[:, 1])[None, :] * (pts[:, 0:1] - a[None, :, 0])
+    return (cross >= 0).all(1) | (cross <= 0).all(1)
+
+
 # Points inside a shape (for regions that cut a grain, density.py)
 # ---------------------------------------------------------------------------
 def inside_points(shape: Shape, spacing: float = 0.025) -> np.ndarray:
@@ -387,9 +413,14 @@ def inside_points(shape: Shape, spacing: float = 0.025) -> np.ndarray:
         return cache[spacing]
     R = shape.outer_radius
     g = np.arange(-R, R + spacing, spacing) + 0.25 * spacing
-    X, Y, Z = np.meshgrid(g, g, g, indexing="ij")
-    p = np.column_stack([X.ravel(), Y.ravel(), Z.ravel()])
-    p = p[contains(shape, p)]
+    # one x plane at a time: a long grain's full grid (and its faces x points test) would need GBs
+    Y, Z = np.meshgrid(g, g, indexing="ij")
+    yz = np.column_stack([Y.ravel(), Z.ravel()])
+    parts = []
+    for x in g:
+        q = np.column_stack([np.full(len(yz), x), yz])
+        parts.append(q[contains(shape, q)])
+    p = np.concatenate(parts) if parts else np.zeros((0, 3))
     cache[spacing] = p
     return p
 
@@ -507,7 +538,7 @@ def outline_stats(mask: np.ndarray):
     ellipse with the same second moments (ImageJ's AR), circularity = 4 pi A / P^2 with P the pixel-edge
     length times pi/4 (so a disk gives about 1; ImageJ's own perimeter gives other values: measure the
     lab's masks with this function so they compare with `suggest_settings`), solidity = A / convex A."""
-    from scipy.spatial import ConvexHull
+    ConvexHull, _ = _scipy_hull()
     ys, xs = np.nonzero(mask)
     A = len(xs)
     cx, cy = xs.mean(), ys.mean()
@@ -532,8 +563,7 @@ def projected_stats(kind: str, geom, views: int = 24, pixels: int = 96, rng=0):
     for _ in range(views):
         q, _r = np.linalg.qr(rng.normal(size=(3, 3)))
         if kind == "poly":
-            from scipy.spatial import ConvexHull
-            from matplotlib.path import Path
+            ConvexHull, _ = _scipy_hull()
             p2 = (np.asarray(geom) @ q.T)[:, :2]
             hull = p2[ConvexHull(p2).vertices]
             lo, hi = hull.min(0), hull.max(0)
@@ -541,7 +571,7 @@ def projected_stats(kind: str, geom, views: int = 24, pixels: int = 96, rng=0):
             gx = np.arange(lo[0], hi[0] + h, h)
             gy = np.arange(lo[1], hi[1] + h, h)
             X, Y = np.meshgrid(gx, gy)
-            mask = Path(hull).contains_points(np.column_stack([X.ravel(), Y.ravel()])).reshape(X.shape)
+            mask = _inside_convex_polygon(hull, np.column_stack([X.ravel(), Y.ravel()])).reshape(X.shape)
         else:
             s = np.asarray(geom, float)
             c = s[:, :3] @ q.T
@@ -688,16 +718,16 @@ def check_settings(kind: str, settings: dict, where: str = "shape_settings") -> 
             if _norm(k) == "file":
                 raise ValueError(f"{where}: give a shape file as shape_file = \"<path>\", not in shape_settings")
             near = _nearest(k, table)
-            raise ValueError(f"{where}: unknown {kind} setting {k!r}"
+            raise ValueError(f"{where}: unknown {kind} setting {shown(k)}"
                              + (f"; did you mean {near!r}?" if near else "")
                              + f" ({kind} takes {', '.join(table)})")
         if name in out:
-            raise ValueError(f"{where}: {name} is given twice ({k!r})")
+            raise ValueError(f"{where}: {name} is given twice ({shown(k)})")
         typ, lo, hi, _ = table[name]
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not np.isfinite(v):
-            raise ValueError(f"{where}: {name} must be a number, not {v!r}")
+            raise ValueError(f"{where}: {name} must be a number, not {shown(v)}")
         if typ is int and not float(v).is_integer():
-            raise ValueError(f"{where}: {name} must be a whole number, not {v!r}")
+            raise ValueError(f"{where}: {name} must be a whole number, not {shown(v)}")
         if not lo <= v <= hi:
             raise ValueError(f"{where}: {name} = {v:g} is outside {lo:g} to {hi:g}")
         out[name] = int(v) if typ is int else float(v)
@@ -721,7 +751,7 @@ def read_points_file(path: str) -> np.ndarray:
     """Points of a polyhedron file, rows `x,y,z`, read as the program reads them (as
     `read_clump_file`: '#' comments, blank lines, a header only when none of its fields is a number)."""
     rows, first = [], True
-    with open(path, encoding="utf-8-sig") as fh:
+    with open(path, encoding="utf-8-sig", errors="replace") as fh:
         for k, line in enumerate(fh, 1):
             text = line.split("#", 1)[0].strip()
             if not text:
@@ -735,7 +765,8 @@ def read_points_file(path: str) -> np.ndarray:
                 if first and not rows and not any(_is_number(p) for p in parts):
                     first = False
                     continue
-                raise ValueError(f"{path} line {k}: expected x,y,z, got {line.strip()!r}")
+                raise ValueError(f"{path} line {k}: expected 3 finite numbers x,y,z (separated by "
+                                 "commas, spaces, tabs or ';'); the line is not shown")
             first = False
             rows.append(vals)
     if len(rows) < 4:
@@ -747,7 +778,7 @@ def hull_outer_radius(points) -> float:
     """Outer radius (farthest corner from the centroid) of the convex hull of `points` scaled to
     unit volume (pi/6), as the program computes it (ShapeLibrary.PolyhedronFromPoints). ValueError
     for flat points or a hull of more than 255 faces."""
-    from scipy.spatial import ConvexHull, QhullError
+    ConvexHull, QhullError = _scipy_hull()
     p = np.asarray(points, float)
     try:
         hull = ConvexHull(p)
@@ -842,7 +873,7 @@ def draw_polyhedron(s: dict, r, with_radius: bool = False):
     normal clamped to [-2, 2]; corners spread over the unit sphere and stretched to (e f, f, 1). The
     point set is drawn again (same corner count, e and f) while the hull holds less than SLIVER_RATIO
     of the ellipsoid's volume. with_radius: (points, outer radius at unit volume)."""
-    from scipy.spatial import ConvexHull
+    ConvexHull, _ = _scipy_hull()
     v = s["Variation"]
     c = int(np.clip(round(s["Corners"] * np.exp(0.5 * v * _clamped_normal(r))), 4, 129))
     e = max(1.0, s["Elongation"] * np.exp(0.5 * v * _clamped_normal(r)))
@@ -974,10 +1005,11 @@ def _stat_values(v, name, where):
     return [float(x) for x in vals]
 
 
-def parse_shape(entry: dict, where: str, base: str) -> dict | None:
+def parse_shape(entry: dict, where: str, base: str, resolve=None) -> dict | None:
     """The grain shape of a powder from its `shape`, `shape_settings`, `shape_file` and `shape_from`
     keys (a card's [[powder]] or a library powder file); None when none is given. Paths are taken
-    relative to `base`. ValueError names the key and what to change.
+    relative to `base`; `resolve(path)`, when given, turns a shape_file into an absolute path or
+    raises ValueError (the caller's containment rule). ValueError names the key and what to change.
 
     Returns {"type": "Sphere" | "Polyhedron" | "Clump", "settings": {...} (every setting, defaults
     filled in) or None, "files": [absolute paths] or None, "from": the statistics or None,
@@ -987,7 +1019,7 @@ def parse_shape(entry: dict, where: str, base: str) -> dict | None:
     raw = entry.get("shape")
     if raw is not None and (not isinstance(raw, str) or raw.strip().lower() not in SHAPE_TYPES):
         near = _nearest(str(raw), list(SHAPE_TYPES)) if isinstance(raw, str) else None
-        raise ValueError(f"{where}: shape = {raw!r} is not one of \"sphere\", \"polyhedron\", \"clump\""
+        raise ValueError(f"{where}: shape = {shown(raw)} is not one of \"sphere\", \"polyhedron\", \"clump\""
                          + (f"; did you mean {near!r}?" if near else ""))
     kind = SHAPE_TYPES[raw.strip().lower()] if raw is not None else None
     settings_in = entry.get("shape_settings")
@@ -1009,7 +1041,7 @@ def parse_shape(entry: dict, where: str, base: str) -> dict | None:
             raise ValueError(f"{where}: shape_file must be a path in quotes or a list of them")
         paths = []
         for f in names:
-            fp = os.path.normpath(f if os.path.isabs(f) else os.path.join(base, f))
+            fp = resolve(f) if resolve is not None else os.path.normpath(f if os.path.isabs(f) else os.path.join(base, f))
             if not os.path.isfile(fp):
                 raise ValueError(f"{where}: shape_file {f!r} not found (looked for {fp})")
             try:
@@ -1027,7 +1059,7 @@ def parse_shape(entry: dict, where: str, base: str) -> dict | None:
         for k in stats:
             if k not in STAT_KEYS + ("outlines",):
                 near = _nearest(k, STAT_KEYS + ("outlines",))
-                raise ValueError(f"{where}: shape_from: unknown key {k!r}" + (f"; did you mean {near!r}?" if near else "")
+                raise ValueError(f"{where}: shape_from: unknown key {shown(k)}" + (f"; did you mean {near!r}?" if near else "")
                                  + " (it takes aspect, circularity, solidity and outlines)")
         if "aspect" not in stats:
             raise ValueError(f"{where}: shape_from needs aspect (major / minor axis of the outlines)")

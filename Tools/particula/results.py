@@ -264,6 +264,10 @@ def run_info_notes(info: dict | None, poured: bool = False) -> list[str]:
     if info.get("settled") is False:
         out.append("RunInfo.json: settled is false: grains were still moving when the pack was "
                    "saved (Settle Max Time ran out, or was 0)")
+    gone = info.get("disappeared_grains")
+    if isinstance(gone, int) and not isinstance(gone, bool) and gone > 0:
+        out.append(f"RunInfo.json: {gone} grains were hidden by Disappear At Bottom and are not in the "
+                   "saved pack (accounted for, not lost)")
     lost = info.get("lost_grains")
     if isinstance(lost, (int, float)) and not isinstance(lost, bool) and lost > 0:
         req = info.get("requested_grains")

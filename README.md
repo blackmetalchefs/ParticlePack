@@ -170,8 +170,16 @@ run with exit code 3, naming the file and line.
 | `results.py` | Read `Results.dat`, `Results_poured.dat` and `RunInfo.json`; container geometry; notes about overfilled, unsettled or lost grains |
 | `density.py` | Packing fraction of a sphere pack: whole pack, height slices, and a core region away from the walls |
 | `psd.py` | Build PSD files from sieve-cut weight fractions and measured diameters or laser-diffraction data; compare a saved pack with its PSD |
+| `card.py` | Powder cards: read a card, make every automatic choice, write the run folder, run the seeds |
+| `importers.py` | Read size data: WingSALD `.dat`/`.csv` and WingSALD II Excel reports, LS 230 tables, CSV/TSV/Excel size tables, sieve analyses, lists of measured diameters |
+| `library.py` | A folder of powders, each stored once with its size data, density and shape, used by name in cards |
+| `report.py` | The tap-density report of a card run: poured and tapped density, Hausner ratio, spread over seeds, warnings |
+| `physical.py` | Physical values (microns, g/cm3, surface energy, Hamaker constant) to simulation units and back |
+| `shapes.py` | Grain shapes: settings, shape files, suggestions from SEM outline statistics, true-shape volumes |
 
-They need Python 3.9 or newer, with **numpy** and **pandas** (and **pytest** for the tests):
+They need Python 3.9 or newer, with **numpy** and **pandas**, **openpyxl** for Excel size tables and
+**scipy** for Polyhedron grains, shape files and `shape_from` (and **pytest** for the tests). Without
+openpyxl or scipy only the feature that needs it stops, with exit code 2 and the package to install:
 
 ```
 python -m pip install -r Tools/requirements.txt
@@ -203,7 +211,7 @@ grain count and seeds from the size data, run the seeds and write a report. From
 ```toml
 # mix.toml
 title = "Coarse with 30 % fines"
-library = "../powders"            # folder of powders added with `library add`
+library = "powders"               # folder of powders added with `library add`, inside the card's folder
 
 [[powder]]
 name = "coarse-45"
@@ -220,20 +228,54 @@ mode = "pour+tap"                 # or "pour"
 
 ```
 python -m particula import sample-a.dat                      # show what a size file holds
-python -m particula library add sample-a.dat --library ../powders --name coarse-45 \
+python -m particula library add sample-a.dat --library powders --name coarse-45 \
     --material "CP-Ti" --density 4.51 --density-source handbook
 python -m particula card check mix.toml                      # every automatic choice, in words
 python -m particula card run mix.toml --exe /path/to/Particula.x86_64
 python -m particula report runs/mix-20261222-101500
 ```
 
-Size files can be Shimadzu WingSALD `.dat` or `.csv` exports, CSV or Excel tables of size
+**Files a card may name.** `file`, `shape_file` and `library` must lie inside the card's folder
+or inside the folder given with `--library` (or `PARTICULA_LIBRARY`); a library entry names only
+files beside it (`size_file` and `shape_file` are bare file names), and links or junctions are
+followed: a link out of these folders is refused like a path. Network (UNC) and device paths
+are refused before anything is opened. For a card you wrote yourself, `--allow-outside` on the
+command line of `card check` and `card run` lifts this (it is never a card key). Errors and notes
+about a file name the file, the line and what was expected. Of a size file they show only column
+headers, sheet names and sieve labels, cut to 40 printable characters, and nothing of an `.ocf`
+file but a `std:` value of up to three digits; a value from a library powder file or a shape
+setting is shown only when it is a number or a short plain text (up to 40 letters, digits, spaces
+and `. _ ( ) % / + -`). A size file may be at most 20 MB, 200,000 rows and 500 columns (an Excel
+workbook also at most 100 MB unpacked and 2 million cells); a card at most 50,000 grains, 20 seeds,
+`parallel` up to 8 and the logical cores, `taps` up to 5,000, and `timeout_minutes` up to 2,880;
+the time limit the tool works out for a run (from the grains, taps, time step and rates) must stay
+under 2,880 minutes too, or the card names what drives it (give `timeout_minutes` to run with a
+shorter limit). `card check` prints
+what each size reader read and assumed (unit, lines and blocks skipped, sheet and columns used, blank
+sieve amounts counted as 0).
+
+Exit codes of `python -m particula`: 0 done; 1 a run failed, a seed has no final pack, or `library
+check` found problems; 2 bad input (the message names the file, key or line); 3 an unexpected
+error in the tool (run again with `--traceback`); 130 stopped with Ctrl+C. On Ctrl+C `card run`
+starts no more seeds, stops the program runs it started (with everything they started) and writes
+the report for the seeds that finished; on Windows the runs also stop when the Python process is
+killed.
+
+Size files can be Shimadzu WingSALD `.dat` or `.csv` exports, WingSALD II Excel reports, CSV or Excel tables of size
 channels (differential or cumulative), sieve analyses and lists of measured diameters (see
 `Tools/particula/importers.py`). The run folder holds `choices.txt` (each automatic choice and the
 card key that overrides it), the size and parameter files, one folder per seed and
 `report.txt`/`report.json`/`seeds.csv`: poured and tapped packing fraction and density in g/cm3,
-the Hausner ratio and the spread over seeds. As the report says, these are comparisons between runs
-set up the same way, not validated predictions of a measured tap density.
+the Hausner ratio, the spread over seeds and each powder's weight share in the packs per seed. As the
+report says, these are comparisons between runs set up the same way, not predictions of a measured
+tap density (see "What has been validated" below). Values the report and `choices.txt` state are
+read back from the parameter file written, so a `[parameters]` override shows as run, and the
+report lists the overrides. Cards model a pour and taps: shake keys in `[parameters]` are refused
+unless they turn the shake off. The tap rate is 0.8 a second unless the tap height needs a slower
+one (the program needs (1 + pi/2) sqrt(2 h / g) a tap); a `[parameters] "Tap Rate"` the program
+would refuse is refused by `card check`. A powder that the program's rounding gives no grains is
+refused, and `card check` warns when the pack is too short for the report's core (it then uses the
+whole pack) and when `unit_um` puts the coarse diameter outside 0.7 to 1.5 units.
 
 **Grain shape.** Each `[[powder]]` (or library powder, as a default the card can replace) may
 carry a shape. `shape = "sphere"` is the default; `"polyhedron"` (angular, for milled or
@@ -361,12 +403,14 @@ python -m particula card run blend.toml --exe /path/to/Particula.x86_64
 ```
 
 `card check` says the coarse diameter is the blend's volume D90, 82 um, which becomes one
-simulation unit, and that 1500 grains fill a container only 5.8 coarse diameters wide (a warning:
-leave `max_grains` out for 8). With one job worker per run, the three seeds at once and the
-computer shared with other runs, they took 1.6 to 1.8 minutes each (`card check` said about 3). The report used the whole pack (the narrow container leaves
-no core wide enough), gave a poured fraction of 58.1 % +/- 1.2 and a tapped one of 59.8 % +/- 0.4,
-a Hausner ratio of 1.03 +/- 0.02; every seed settled before and after tapping and reached the
-plateau (after 23 to 33 taps).
+simulation unit, and that 1500 grains fill a container only 4.5 coarse diameters wide (a warning:
+leave `max_grains` out for 8). The cards and library files of these examples are in
+`Tools/examples`. With one job worker per run, the three seeds at once and the computer shared with
+other runs, they took 2.0 to 2.4 minutes each (`card check` said about 3). The report used the whole
+pack (the narrow container leaves no core wide enough), gave a poured fraction of 59.6 % +/- 1.1 and
+a tapped one of 61.7 % +/- 0.4, a Hausner ratio of 1.04 +/- 0.02; every seed settled before and
+after tapping and reached the plateau (after 31 to 45 taps). Each powder's weight share in the packs
+came out within 2.4 wt % of the card's in every seed.
 
 **2. An angular milled powder as polyhedra, from SEM outline statistics.**
 
@@ -390,12 +434,12 @@ max_grains = 1500
 No `rolling_resistance` here: it acts on Sphere grains only, so on polyhedra it would do nothing
 (`card check` says so when it is given). `card check` shows the suggestion (solidity 0.95 is convex, so a Polyhedron: Corners = 8,
 Elongation = 1.5), the statistics it came from and the warning that the map from outlines to 3D
-shapes is rough; the longest grain (about 3.0 units, an estimate from 6000 drawn shapes) is more
-than half of the 5.9 coarse diameters that 1500 grains allow, so the tool widens the container to 6.1
-and says so. With one job worker per run, the three seeds at once and other runs sharing the
-computer, the seeds took 3.6 to 3.9 minutes each (`card check` said about 4.5). Every seed settled and reached the
-plateau (after 49 to 55 taps); the report (core) gave poured 60.4 % +/- 0.9, tapped 64.6 % +/- 0.4
-(whole pack 49.6 % and 56.1 %), Hausner ratio 1.07 +/- 0.02. The packing fractions are from the
+shapes is rough. 1500 grains allow a container 6.6 coarse diameters wide, more than twice the
+longest grain (about 3.0 units, an estimate from 6000 drawn shapes), so no widening is needed. With
+one job worker per run, the three seeds at once and other runs sharing the computer, the seeds took
+4.2 to 4.6 minutes each (`card check` said about 4.5). Every seed settled and reached the plateau
+(after 57 to 64 taps); the report (core) gave poured 59.5 % +/- 0.7, tapped 64.4 % +/- 0.6 (whole
+pack 49.2 % and 55.8 %), Hausner ratio 1.08 +/- 0.01. The packing fractions are from the
 polyhedra's true volumes (`Shapes.json`). The largest outer radius the program drew was 1.18 to 1.40
 per seed, against the tool's estimate of 1.51.
 
@@ -425,7 +469,7 @@ surface_energy_J_m2 = 0.0005     # an effective value for rough grains, far belo
 rolling_resistance = 0.1
 ```
 
-This card is kept small (about 400 grains, a narrow 45 to 106 um blend, at most 60 taps) so it
+This card is kept small (390 grains, a narrow 45 to 106 um blend, at most 60 taps) so it
 finishes in minutes; it shows the steps, not a tap density to quote. `card check` shows the
 ladder, powder by powder. The 49 um grains of both powders have a cohesion step ratio of 1.06 at the
 default step. For the atomised spheres (limit 0.5) a step of 0.0065 would do, but the satellited
@@ -435,13 +479,15 @@ time), and even there the clumps need the cohesion capped, at 67.5 % of the valu
 every size is still sticky, only less so. `choices.txt` names the satellited powder as the one that
 sets both the step and the cap. It also warns that rolling resistance reaches only the atomised
 spheres, makes the container taller for a loose sticky pour (packing 0.30), and raises Max Angular
-Velocity to 67 rad/s. `card check` estimates about 13 minutes a seed; with one job worker per run,
-3 seeds at once and other runs sharing the computer, the seeds took 6.2 to 6.6 minutes. The report
-used the whole pack (the narrow container leaves no core wide enough): poured 43.8 % +/- 0.7,
-tapped 49.3 % +/- 0.1, Hausner ratio 1.13 +/- 0.02. Every seed hit the 60-tap limit before the
+Velocity to 67 rad/s. The container is 5.5 coarse diameters wide and 20 units tall. `card check`
+estimates about 13 minutes a seed; with one job worker per run, 3 seeds at once and other runs
+sharing the computer, the seeds took 5.9 to 6.0 minutes. The report used the whole pack (the
+narrow container leaves no core wide enough): poured 44.1 % +/- 1.0, tapped 48.9 % +/- 0.5,
+Hausner ratio 1.11 +/- 0.01. Every seed hit the 60-tap limit before the
 plateau, so the report marks the tapped values as lower bounds. The program's cohesion step ratio
 was 0.0449 of its limit 0.05, as planned, and the largest clump it drew had an outer radius of 0.81
-to 0.82 against the tool's estimate of 0.88.
+to 0.82 against the tool's estimate of 0.88. These numbers are the output of the cards in
+`Tools/examples` on one Windows build; another computer or build gives somewhat different values.
 
 A fine sticky powder (for example 10 % of 15 to 45 um fines) needs the time-step floor 0.0025 and a
 capped cohesion, and many more taps: on an earlier build (before one job worker per run) a 1500-grain
@@ -470,9 +516,10 @@ walls), that packs settle before they are saved, that the same seed repeats the 
 their order, that a run with a window agrees with the same run without one, and that the parameter and PSD rules and exit codes work as described. It does
 not show that the packing fractions are right as absolute tap densities. Packing fractions from
 these runs depend strongly on the container's width compared with the grains and on the number of
-grains, and the tap motion is a simplified model of a tap-density tester; predicted values have not
-been validated against measured tap densities. Treat them as comparisons between runs set up the
-same way, not as predictions of a measured value.
+grains, and the tap motion is a simplified model of a tap-density tester. In the one comparison done
+so far, tapped fractions from narrow, fines-cut whole-pack runs read low by roughly 5 to 15
+percentage points against measured tap density, and no contact setting closed the gap. Treat the
+values as comparisons between runs set up the same way, not as predictions of a measured value.
 
 ---
 

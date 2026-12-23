@@ -7,13 +7,26 @@
     r = run(exe, p, workdir, psd={"Mono": [(1.0, 1.0)]}, timeout=180)
     r.exit_code, r.timed_out, r.saved, r.results_path, r.events("LOST")
 
-Before a run starts, the output files of an earlier run in the same save folder (Results.dat,
-Results_poured.dat, RunInfo.json) are deleted, so every file found afterwards is this run's.
+Before a run starts, run.log in the work folder and the output files of an earlier run in the
+same save folder (OUTPUT_FILES: Results.dat, Results_poured.dat, RunInfo.json, Shapes.json,
+TapCurve.csv) are deleted, so every file found afterwards is this run's.
 Before anything is written or deleted, the save folder, the PSD folder and every PSD file to be
 written are resolved (real paths, links followed) and must lie strictly inside the work folder;
 a name part the program refuses (ending in a dot or a space, '~' and a digit, a ':' that is not
 a drive letter's on Windows) is refused here too. Otherwise run() raises ValueError and nothing
 on disk has changed.
+
+The program and everything it starts are stopped with it: at the time limit, when `stop` (a
+threading.Event) is set, and when this Python process dies. On Windows each run is started
+suspended inside its own job object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (ctypes, no extra
+package), so the player's crash handler is in the job too, and the job is ended as a whole. The
+first run also puts this Python process in a session job with the same limit, held only here:
+a process this Python starts is in it from its creation, so when Python dies even a run caught
+between its start and its own job (still suspended) ends with it; so does any other process this
+Python started after the first run. On
+Linux each run gets its own session and its process group is killed. (PR_SET_PDEATHSIG is not
+used: it would need preexec_fn, which is unsafe with the threads that run seeds at once, so on
+Linux a parent killed with SIGKILL leaves its runs going until their own Max Run Time.)
 
 Two builds are supported (docs/FANG_LAB_SPEC.md):
 - the lab build takes `-params` and `-project`, so nothing is written next to the program;
@@ -26,6 +39,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import signal
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -46,6 +60,7 @@ class RunResult:
     save_folder: str
     log_path: str
     log_events: list[tuple[str, dict]] = field(default_factory=list)
+    interrupted: bool = False      # stopped through `stop` (Ctrl+C in card run)
 
     @property
     def results_path(self) -> str:
@@ -155,6 +170,116 @@ def resolve_inside(base: str, value: str, what: str, suffix: str = "") -> str:
     return full
 
 
+class _Child:
+    """A started program run that can be killed with everything it started (see the module text)."""
+
+    def __init__(self, args, cwd):
+        self.job = None
+        if os.name == "nt":
+            self.proc = self._start_in_job(args, cwd)
+        else:
+            self.proc = subprocess.Popen(args, cwd=cwd, start_new_session=True)
+
+    _session = None          # this Python's session job (see the module text): None not tried, 0 failed
+
+    @classmethod
+    def _session_job(cls, k32, make_job):
+        if cls._session is None:
+            job = make_job()
+            if job and k32.AssignProcessToJobObject(job, k32.GetCurrentProcess()):
+                cls._session = job
+            else:
+                if job:
+                    k32.CloseHandle(job)
+                cls._session = 0
+        return cls._session
+
+    def _start_in_job(self, args, cwd):
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+
+        class BASIC(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class IO(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint64) for n in ("ReadOperationCount", "WriteOperationCount",
+                                                       "OtherOperationCount", "ReadTransferCount",
+                                                       "WriteTransferCount", "OtherTransferCount")]
+
+        class EXTENDED(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", BASIC), ("IoInfo", IO), ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        def make_job():
+            j = k32.CreateJobObjectW(None, None)
+            info = EXTENDED()
+            info.BasicLimitInformation.LimitFlags = 0x2000      # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if j and not k32.SetInformationJobObject(j, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                k32.CloseHandle(j)
+                j = None
+            return j
+
+        self._session_job(k32, make_job)
+        job = make_job()
+        if not job:
+            return subprocess.Popen(args, cwd=cwd)              # no job: started as before
+        try:
+            proc = subprocess.Popen(args, cwd=cwd, creationflags=0x4)   # CREATE_SUSPENDED
+        except BaseException:
+            k32.CloseHandle(job)                                 # a failed start leaves no handle behind
+            raise
+        ok = k32.AssignProcessToJobObject(job, int(proc._handle))
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        ntdll.NtResumeProcess.restype = ctypes.c_long            # NTSTATUS: 0 or more is success
+        status = ntdll.NtResumeProcess(int(proc._handle))
+        if status < 0:
+            if ok:
+                k32.TerminateJobObject(job, 1)
+            proc.kill()
+            proc.wait()
+            k32.CloseHandle(job)
+            raise OSError(f"the program could not be started: resuming it failed (NTSTATUS {status & 0xffffffff:#010x})")
+        if ok:
+            self.job, self._k32 = job, k32
+        else:
+            k32.CloseHandle(job)
+        return proc
+
+    def kill(self):
+        """End the run and every process it started."""
+        if self.job is not None:
+            self._k32.TerminateJobObject(self.job, 1)
+        elif os.name != "nt":
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            self.proc.kill()
+        except OSError:
+            pass
+        self.proc.wait()
+
+    def close(self):
+        if self.job is not None:
+            self._k32.CloseHandle(self.job)      # KILL_ON_JOB_CLOSE: ends anything still in the job
+            self.job = None
+
+
 def write_psd(folder: str, name: str, rows) -> str:
     """Write one PSD file: rows of (diameter, proportion)."""
     os.makedirs(folder, exist_ok=True)
@@ -167,7 +292,7 @@ def write_psd(folder: str, name: str, rows) -> str:
 
 def run(exe: str, params: Params | str, workdir: str, *, psd: dict | None = None,
         timeout: float = 600, legacy: bool = False, seed: int | None = None,
-        extra_args: list[str] | None = None, workers: int | None = 1) -> RunResult:
+        extra_args: list[str] | None = None, workers: int | None = 1, stop=None) -> RunResult:
     """Run the program once in `workdir` and wait for it.
 
     params: a Params object, or the path of a parameter file.
@@ -179,6 +304,8 @@ def run(exe: str, params: Params | str, workdir: str, *, psd: dict | None = None
         same files. The program limits itself to one without a window, but threads the player made
         before that keep running, so the option at start-up is faster still. An explicit
         -job-worker-count in extra_args wins.
+    stop: a threading.Event; when it is set the run is killed (with everything it started) and the
+        result has interrupted = True. If set before the start, nothing is started.
     """
     exe = os.path.abspath(exe)
     p = params if isinstance(params, Params) else Params.load(params)
@@ -214,14 +341,32 @@ def run(exe: str, params: Params | str, workdir: str, *, psd: dict | None = None
         args += ["-job-worker-count", str(int(workers))]
 
     start = time.monotonic()
-    proc = subprocess.Popen(args, cwd=workdir)
-    timed_out = False
+    if stop is not None and stop.is_set():
+        r = RunResult(None, False, 0.0, workdir, save_folder, log_path, interrupted=True)
+        return r
+    child = _Child(args, workdir)
+    timed_out = interrupted = False
     try:
-        code = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-        code, timed_out = None, True
-    result = RunResult(code, timed_out, time.monotonic() - start, workdir, save_folder, log_path)
+        while True:
+            left = timeout - (time.monotonic() - start)
+            try:
+                code = child.proc.wait(timeout=max(0.0, min(0.5, left)))
+                break
+            except subprocess.TimeoutExpired:
+                if stop is not None and stop.is_set():
+                    child.kill()
+                    code, interrupted = None, True
+                    break
+                if left <= 0:
+                    child.kill()
+                    code, timed_out = None, True
+                    break
+    except BaseException:
+        child.kill()
+        raise
+    finally:
+        child.close()
+    result = RunResult(code, timed_out, time.monotonic() - start, workdir, save_folder, log_path,
+                       interrupted=interrupted)
     result.log_events = parse_events(result.log_text())
     return result

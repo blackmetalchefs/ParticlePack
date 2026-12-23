@@ -1,0 +1,21 @@
+# satellites_small.toml
+title = "Satellited powder with atomised spheres, sticky (small demonstration)"
+library = "lib"
+
+[[powder]]
+name = "satellited"              # a clump in the library file
+weight_percent = 70
+
+[[powder]]
+name = "atomised-coarse"         # spheres: rolling resistance acts on these
+weight_percent = 30
+
+[run]
+mode = "pour+tap"
+plateau = true
+taps = 60                        # a short demonstration: the plateau may not come this soon
+max_grains = 400
+
+[contact]
+surface_energy_J_m2 = 0.0005     # an effective value for rough grains, far below the smooth-sphere one
+rolling_resistance = 0.1
