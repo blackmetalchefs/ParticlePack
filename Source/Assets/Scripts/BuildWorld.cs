@@ -101,6 +101,16 @@ public class BuildWorld : MonoBehaviour {
     public float shakeDuration = 0;             // simulated seconds
     public float shakeFrequency = 5;            // cycles per simulated second
     public bool lidDuringAgitation = true;
+    public bool tapUntilPlateau = false;        // tap until the packing fraction stops rising; Tap Count is then the most taps
+    public float tapPlateauChange = 0.002f;     // plateau: mean of the last window above the one before by less than this share of it
+    public int tapPlateauWindow = 10;           // taps in each of the two windows compared
+
+    // Contact parameters (docs/FANG_LAB_SPEC.md, section 9.1; ContactPhysics.cs)
+    [Header("Contact Parameters")]
+    public float rollingResistance = 0f;        // coefficient; torque mu_r x reduced radius x normal force (Sphere grains of uniform scale)
+    public float cohesion = 0f;                 // pull-off force / reduced radius, simulation units
+    public float cohesionRange = 0.02f;         // gap over which the attraction falls to zero
+    public float maxAngularVelocity = ContactPhysics.PrefabMaxAngularVelocity;   // rad/s, every grain's Rigidbody
 
     public const string Version = "1.4-fl";
     string parameterFilePath = "";
@@ -131,6 +141,11 @@ public class BuildWorld : MonoBehaviour {
     string checkedPdfFolderPath = null;         // full path of the PSD folder, checked to be inside the project
     bool pouredSaved = false;
     bool finalSaved = false;
+    // Tapping: taps measured so far and their (height, fraction); entry 0 is the poured pack
+    int tapsMeasured = 0;
+    bool tapPlateau = false;
+    readonly System.Collections.Generic.List<float> tapHeights = new System.Collections.Generic.List<float>();
+    readonly System.Collections.Generic.List<float> tapFractions = new System.Collections.Generic.List<float>();
 
     // UI
     GameObject uiText;
@@ -248,6 +263,7 @@ public class BuildWorld : MonoBehaviour {
         {
             throw new ParameterException("Grain Count Goal = " + grainCountGoal + " gives 0 grains once each bed's and grain group's share is rounded to whole grains");
         }
+        CheckContactParameters();
 
         // Construct container
         string ContainerName = containerType.ToString();
@@ -295,6 +311,18 @@ public class BuildWorld : MonoBehaviour {
         shaker.container = Container;
         shaker.rock = rock;
         shaker.SetSeed(Rock.seed);
+
+        // Rolling resistance and cohesion (ContactPhysics.cs): only in the scene when asked for, so a
+        // run with both at 0 is computed exactly as before
+        ContactPhysics.RollingResistance = rollingResistance;
+        ContactPhysics.Cohesion = cohesion;
+        ContactPhysics.CohesionRange = cohesionRange;
+        ContactPhysics.MaxAngularVelocity = maxAngularVelocity;
+        ContactPhysics.ApplyGravityOption();
+        if (rollingResistance > 0 || cohesion > 0 || maxAngularVelocity != ContactPhysics.PrefabMaxAngularVelocity || ContactPhysics.TestOptionsGiven())
+        {
+            ContactPhysics.Attach(gameObject, rock, Container);
+        }
 
         OnValidate();
 
@@ -514,10 +542,20 @@ public class BuildWorld : MonoBehaviour {
         if (RunState.Phase == "settle")
         {
             EndPhase();
-            if (savePouredState == true)
+            // The poured pack's height and fraction (PackMeasure.cs): tap 0 of the tap curve. Measured
+            // before Results_poured.dat is saved (SavePoured measures after the lost-grain pass), so
+            // its RunInfo.json carries poured_fraction.
+            bool pouredSaving = savePouredState == true && saveRockAutomatically == true;
+            if (savePouredState == true && saveRockAutomatically == false)
             {
-                if (saveRockAutomatically == true) { SavePoured(); }
-                else { Debug.Log("Save Poured State = True is skipped: Save Rock Automatically = False, so nothing is saved automatically (F5 saves the pack as it is then)"); }
+                Debug.Log("Save Poured State = True is skipped: Save Rock Automatically = False, so nothing is saved automatically (F5 saves the pack as it is then)");
+            }
+            if (pouredSaving) { SavePoured(); }
+            else { MeasurePoured(); }
+            if (tapCount > 0)
+            {
+                LogTap(0);
+                WriteTapCurve();
             }
             if (tapCount > 0) { BeginAgitation("tap"); }
             else if (shakeAfterDeposition == true && shakeDuration > 0) { BeginAgitation("shake"); }
@@ -530,13 +568,51 @@ public class BuildWorld : MonoBehaviour {
         return true;
     }
     //===================================================================
-    // Tapping: Tap Count taps of Tap Height at Tap Rate (one tap is described in Shaker.TapOffset)
+    // Tapping: Tap Count taps of Tap Height at Tap Rate (one tap is described in Shaker.TapOffset).
+    // A tap ends when its period is over, with the container back at rest: then the pack is measured
+    // (PackMeasure.cs: height and fraction), logged (PARTICULA TAP), TapCurve.csv is written again
+    // and, with Tap Until Plateau, the run stops tapping once the mean fraction of the last Tap Plateau
+    // Window taps is above the mean of the window before by less than Tap Plateau Change x that mean.
+    // Measuring only reads positions, so the taps are what they were.
     bool StepTap(float dt)
     {
         float period = 1f / tapRate;
         double tapPhaseLength = tapCount * (double)period;
-        if (simTime - phaseStart >= tapPhaseLength - 1e-6)
+        while (tapsMeasured < tapCount && simTime - phaseStart >= (tapsMeasured + 1) * (double)period - 1e-6)
         {
+            tapsMeasured++;
+            float h, f;
+            PackMeasure.Measure(rock, out h, out f);
+            tapHeights.Add(h);
+            tapFractions.Add(f);
+            RunState.TapsDone = tapsMeasured;
+            LogTap(tapsMeasured);
+            WriteTapCurve();        // after every tap, so a run stopped by Max Run Time keeps its curve
+            // Plateau, judged on window means (W = Tap Plateau Window): after tap n >= 2W, the mean of
+            // taps n-W+1..n against the mean of taps n-2W+1..n-W (tap 0, the poured pack, is in neither)
+            int w = tapPlateauWindow;
+            if (tapUntilPlateau == true && tapsMeasured >= 2 * w)
+            {
+                double later = 0, earlier = 0;
+                for (int k = tapsMeasured - w + 1; k <= tapsMeasured; k++) { later += tapFractions[k]; }
+                for (int k = tapsMeasured - 2 * w + 1; k <= tapsMeasured - w; k++) { earlier += tapFractions[k]; }
+                later /= w; earlier /= w;
+                if (later - earlier < tapPlateauChange * earlier)
+                {
+                    tapPlateau = true;
+                    RunState.TapPlateauReached = true;
+                    Debug.Log("Tap Until Plateau: plateau after " + tapsMeasured + " taps, the mean fraction of the last " + w + " taps changed from "
+                              + earlier.ToString("0.#####", CultureInfo.InvariantCulture) + " to " + later.ToString("0.#####", CultureInfo.InvariantCulture)
+                              + " against the " + w + " taps before (a rise of less than " + tapPlateauChange.ToString(CultureInfo.InvariantCulture) + " of the earlier mean)");
+                }
+            }
+        }
+        if (simTime - phaseStart >= tapPhaseLength - 1e-6 || tapPlateau == true)
+        {
+            if (tapUntilPlateau == true && tapPlateau == false)
+            {
+                Debug.Log("Tap Until Plateau: Tap Count = " + tapCount + " taps done without reaching the plateau");
+            }
             EndPhase();
             if (shakeAfterDeposition == true && shakeDuration > 0) { BeginAgitation("shake"); }
             else { EndAgitation(); }
@@ -565,6 +641,30 @@ public class BuildWorld : MonoBehaviour {
         shaker.MoveTo(containerRestPosition, containerRestRotation, new Vector3(Shaker.ShakeOffset(t, shakeDuration, amplitude, shakeFrequency), 0, 0));
         return false;
     }
+    //===================================================================
+    // PARTICULA TAP n=<taps so far> height=<pack height above the floor> fraction=<packing fraction>
+    void LogTap(int n)
+    {
+        Debug.Log("PARTICULA TAP n=" + n + " height=" + Measured(tapHeights[n], "0.#####") + " fraction=" + Measured(tapFractions[n], "0.######"));
+    }
+
+    static string Measured(float value, string format)
+    {
+        return float.IsNaN(value) || float.IsInfinity(value) ? "nan" : value.ToString(format, CultureInfo.InvariantCulture);
+    }
+
+    // TapCurve.csv in the save folder: tap,height,fraction, one row per tap, row 0 the poured pack
+    void WriteTapCurve()
+    {
+        string folder = PrepareSaveFolder();
+        System.Text.StringBuilder csv = new System.Text.StringBuilder("tap,height,fraction\n");
+        for (int i = 0; i < tapFractions.Count; i++)
+        {
+            csv.Append(i.ToString(CultureInfo.InvariantCulture)).Append(',').Append(Measured(tapHeights[i], "R")).Append(',').Append(Measured(tapFractions[i], "R")).Append('\n');
+        }
+        File.WriteAllText(Path.Combine(folder, "TapCurve.csv"), csv.ToString());
+    }
+
     //===================================================================
     void BeginAgitation(string phase)
     {
@@ -865,9 +965,17 @@ public class BuildWorld : MonoBehaviour {
         for (int i = 0; i < args.Length; i++)
         {
             string a = args[i];
-            if (a != "-wallDiag" && a != "-launchGrain" && a != "-containmentOff") { continue; }
+            bool contactOption = Array.IndexOf(ContactPhysics.OptionNames, a) >= 0;
+            if (a != "-wallDiag" && a != "-launchGrain" && a != "-containmentOff" && contactOption == false) { continue; }
             if (allowed == false) { throw new ParameterException("command line " + a + " is a test option: add -testOptions to use it"); }
             string value = i + 1 < args.Length ? args[i + 1] : "";
+            if (contactOption)
+            {
+                // ContactPhysics.cs test options (-gravity, -placeGrains, -contactDiag)
+                string refused = ContactPhysics.CheckOption(a, value);
+                if (refused != null) { throw new ParameterException(refused); }
+                continue;
+            }
             float number;
             if (a == "-wallDiag" && (TestNumber(value, out number) == false || number <= 0f))
             {
@@ -936,6 +1044,52 @@ public class BuildWorld : MonoBehaviour {
         }
     }
     //===================================================================
+    // Contact parameters once the grain sizes are known (before the save folder is touched).
+    // Cohesion: the cohesion step ratio (ContactPhysics.StepRatio) above ContactPhysics.MaxStepRatio is
+    // exit 2, with the three ways back under it. Rolling Resistance: one line when a grain group gets
+    // none (only Sphere grains of uniform scale do).
+    private void CheckContactParameters()
+    {
+        string where; float size;
+        double s = ContactPhysics.StepRatio(beds, cohesion, cohesionRange, FixedDeltaTime, out where, out size);
+        RunState.CohesionStepRatio = s;
+        if (!double.IsNaN(s))
+        {
+            bool bouncy = containerBounciness > 0;
+            for (int b = 0; b < beds.Length; b++)
+            {
+                for (int g = 0; g < beds[b].grains.Length; g++) { if (beds[b].grains[g].bounciness > 0) { bouncy = true; } }
+            }
+            float limit = ContactPhysics.StepRatioLimit(bouncy);
+            Debug.Log("Cohesion = " + cohesion.ToString(CultureInfo.InvariantCulture) + ": cohesion step ratio " + s.ToString("0.####", CultureInfo.InvariantCulture)
+                      + " (" + where + ", smallest size " + size.ToString(CultureInfo.InvariantCulture) + "), the limit is " + limit.ToString(CultureInfo.InvariantCulture));
+            if (s > limit)
+            {
+                double share = limit / s * (1 - 1e-4);    // a little inside, so the rounded numbers pass
+                throw new ParameterException("Cohesion = " + cohesion.ToString(CultureInfo.InvariantCulture) + " is too strong for the time step: its cohesion step ratio (C R*/m) dt^2 / Cohesion Range is "
+                    + s.ToString("0.###", CultureInfo.InvariantCulture) + " for " + where + " (smallest size " + size.ToString(CultureInfo.InvariantCulture) + "), above the limit of "
+                    + limit.ToString(CultureInfo.InvariantCulture) + (bouncy ? " (the limit with a Bounciness above 0; " + ContactPhysics.MaxStepRatio.ToString(CultureInfo.InvariantCulture) + " with every Bounciness at 0)" : "")
+                    + ", so such grains would cross the attraction range in a step and gain energy."
+                    + " Lower Cohesion to at most " + ((float)(cohesion * share)).ToString("G6", CultureInfo.InvariantCulture)
+                    + ", or Fixed Delta Time to at most " + ((float)(FixedDeltaTime * Math.Sqrt(share))).ToString("G6", CultureInfo.InvariantCulture)
+                    + ", or raise Cohesion Range to at least " + ((float)(cohesionRange / share)).ToString("G6", CultureInfo.InvariantCulture));
+            }
+        }
+        if (rollingResistance > 0)
+        {
+            for (int b = 0; b < beds.Length; b++)
+            {
+                for (int g = 0; g < beds[b].grains.Length; g++)
+                {
+                    Grain grain = beds[b].grains[g];
+                    if (grain.Type == Grain.GrainType.Sphere && grain.scale == new Vector3(1, 1, 1)) { continue; }
+                    Debug.Log("Rolling Resistance = " + rollingResistance.ToString(CultureInfo.InvariantCulture) + " acts on Sphere grains of uniform scale only: Bed " + (b + 1) + " Grain " + (g + 1)
+                              + " ('" + grain.grainName + "', Type " + grain.Type + ", Scale " + Vector(grain.scale) + ") gets none, nor its contacts with spheres");
+                }
+            }
+        }
+    }
+    //===================================================================
     // The save folder is checked (and emptied when Override Output Folder = True) once per run,
     // at the start, so Results_poured.dat survives the final save. A folder that cannot be used is exit 4.
     private string PrepareSaveFolder()
@@ -977,6 +1131,19 @@ public class BuildWorld : MonoBehaviour {
         return preparedSaveFolder;
     }
     //===================================================================
+    // The poured pack (PackMeasure.cs): RunInfo.json's poured_fraction, and tap 0 of the tap curve
+    private void MeasurePoured()
+    {
+        float pouredHeight, pouredFraction;
+        PackMeasure.Measure(rock, out pouredHeight, out pouredFraction);
+        RunState.PouredFraction = pouredFraction;
+        if (tapCount > 0 && tapFractions.Count == 0)
+        {
+            tapHeights.Add(pouredHeight);
+            tapFractions.Add(pouredFraction);
+        }
+    }
+    //===================================================================
     // Save Poured State: Results_poured.dat (same format as Results.dat) after the first settle
     private void SavePoured()
     {
@@ -985,6 +1152,7 @@ public class BuildWorld : MonoBehaviour {
         string poured = Path.Combine(saveFolder, "Results_poured.dat");
         ContainerFrame.Set(Container.GetComponent<Transform>(), containerRestPosition, containerRestRotation);
         LostGrains.FinalPass();     // grains outside the container now are lost, not saved
+        MeasurePoured();
         DataSaver.saveLocationData(rock, saveFolder);
         if (File.Exists(poured)) { File.Delete(poured); }
         File.Move(results, poured);
@@ -1001,6 +1169,10 @@ public class BuildWorld : MonoBehaviour {
         if(saveDataFile) DataSaver.saveLocationData(rock, saveFolder);
         if (saveGrainsFile) DataSaver.saveSingleGrainsMesh(rock, saveFolder);
         if (saveRockFile) DataSaver.saveMeshData(rock, saveFolder);
+        float finalHeight, finalFraction;
+        PackMeasure.Measure(rock, out finalHeight, out finalFraction);
+        RunState.FinalFraction = finalFraction;
+        ContactPhysics.LogCost();
         WriteRunInfoAndLog("final", saveFolder);
         finalSaved = true;
         resetText();
@@ -1072,7 +1244,8 @@ public class BuildWorld : MonoBehaviour {
 
     // Options of this program and of Unity's player that may follow an option whose value is missing
     static readonly string[] KnownOptions = { "-params", "-project", "-seed", "-logFile", "-batchmode", "-nographics",
-                                              "-testOptions", "-containmentOff", "-launchGrain", "-wallDiag" };
+                                              "-testOptions", "-containmentOff", "-launchGrain", "-wallDiag",
+                                              "-gravity", "-placeGrains", "-contactDiag", "-rollingDrive", "-maxStepRatio" };
 
     // The value after a command-line option, or null when the option is not given. An option
     // that is last, or followed by another option (a known one, or '-' and a letter), has no value: exit 2.
@@ -1248,6 +1421,15 @@ public class BuildWorld : MonoBehaviour {
         shakeDuration = configFile.getFloat("Shake Duration", 0);
         shakeFrequency = configFile.getFloat("Shake Frequency", 5);
         lidDuringAgitation = configFile.getBoolean("Lid During Agitation", true);
+        tapUntilPlateau = configFile.getBoolean("Tap Until Plateau", false);
+        tapPlateauChange = configFile.getFloat("Tap Plateau Change", 0.002f);
+        tapPlateauWindow = configFile.getInteger("Tap Plateau Window", 10);
+
+        // Contact Parameters (new, optional)
+        rollingResistance = configFile.getFloat("Rolling Resistance", 0f);
+        cohesion = configFile.getFloat("Cohesion", 0f);
+        cohesionRange = configFile.getFloat("Cohesion Range", 0.02f);
+        maxAngularVelocity = configFile.getFloat("Max Angular Velocity", ContactPhysics.PrefabMaxAngularVelocity);
 
         // Every key in the file must be one the program reads
         configFile.CheckUnknownKeys();
@@ -1307,6 +1489,23 @@ public class BuildWorld : MonoBehaviour {
                     + " simulated s, so Tap Rate must be at most " + (1f / shortestPeriod).ToString("0.###", CultureInfo.InvariantCulture));
             }
         }
+        // Tapping to a plateau
+        CheckNotNegative("Tap Plateau Change", tapPlateauChange);
+        if (tapPlateauWindow < 1) { throw new ParameterException("Tap Plateau Window = " + tapPlateauWindow + ", it must be at least 1"); }
+        if (tapUntilPlateau == true)
+        {
+            if (tapCount < 1) { throw new ParameterException("Tap Until Plateau = True with Tap Count = " + tapCount + ": Tap Count is the most taps allowed, so it must be at least 1"); }
+            if (2L * tapPlateauWindow > tapCount)
+            {
+                throw new ParameterException("Tap Plateau Window = " + tapPlateauWindow + " needs at least " + (2L * tapPlateauWindow) + " taps (two windows are compared) but Tap Count = " + tapCount
+                    + ": with Tap Until Plateau = True the plateau could never be judged; raise Tap Count to at least twice the window or lower the window");
+            }
+        }
+        // Contact parameters
+        CheckNotNegative("Rolling Resistance", rollingResistance);
+        CheckNotNegative("Cohesion", cohesion);
+        if (!(cohesionRange > 0)) { throw new ParameterException("Cohesion Range = " + cohesionRange.ToString(CultureInfo.InvariantCulture) + ", it must be above 0"); }
+        if (!(maxAngularVelocity > 0) || float.IsInfinity(maxAngularVelocity)) { throw new ParameterException("Max Angular Velocity = " + maxAngularVelocity.ToString(CultureInfo.InvariantCulture) + ", it must be above 0 (rad/s)"); }
     }
 
     private static void CheckNotNegative(string what, float value)
@@ -1453,6 +1652,16 @@ public class BuildWorld : MonoBehaviour {
         Line(rawData, "Shake Frequency", Number(shakeFrequency));
         Line(rawData, "Shake Duration", Number(shakeDuration));
         Line(rawData, "Lid During Agitation", lidDuringAgitation.ToString());
+        Line(rawData, "Tap Until Plateau", tapUntilPlateau.ToString());
+        Line(rawData, "Tap Plateau Change", Number(tapPlateauChange));
+        Line(rawData, "Tap Plateau Window", Whole(tapPlateauWindow));
+        rawData.AppendLine(rule);
+
+        rawData.AppendLine("- Contact Parameters");
+        Line(rawData, "Rolling Resistance", Number(rollingResistance));
+        Line(rawData, "Cohesion", Number(cohesion));
+        Line(rawData, "Cohesion Range", Number(cohesionRange));
+        Line(rawData, "Max Angular Velocity", Number(maxAngularVelocity));
         rawData.AppendLine(rule);
 
         System.IO.File.WriteAllText(parameterFilePath, rawData.ToString());

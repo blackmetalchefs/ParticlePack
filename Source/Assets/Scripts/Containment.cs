@@ -284,35 +284,8 @@ public class Containment : MonoBehaviour
                && !float.IsNaN(value) && !float.IsInfinity(value);
     }
 
-    // RunInfo.json "test_options": each test option in force, with its value, as a JSON list
-    // (["-containmentOff", "-wallDiag 0.5"]); [] in a normal run. Without -testOptions none is in force
-    // (the run stopped with exit 2 and saved nothing).
-    public static string TestOptionsJson()
-    {
-        string[] args = Environment.GetCommandLineArgs();
-        if (Array.IndexOf(args, "-testOptions") < 0) return "[]";
-        List<string> active = new List<string>();
-        for (int i = 0; i < args.Length; i++)
-        {
-            string a = args[i];
-            if (a == "-containmentOff") active.Add(a);
-            else if ((a == "-wallDiag" || a == "-launchGrain") && i + 1 < args.Length) active.Add(a + " " + args[i + 1]);
-        }
-        System.Text.StringBuilder json = new System.Text.StringBuilder("[");
-        for (int i = 0; i < active.Count; i++)
-        {
-            if (i > 0) json.Append(", ");
-            json.Append('"');
-            foreach (char ch in active[i])
-            {
-                if (ch == '"' || ch == '\\') json.Append('\\').Append(ch);
-                else if (ch < ' ') json.Append("\\u").Append(((int)ch).ToString("x4"));
-                else json.Append(ch);
-            }
-            json.Append('"');
-        }
-        return json.Append(']').ToString();
-    }
+    // RunInfo.json "test_options" is written by TestOptions.Json (ContactPhysics.cs), which lists this
+    // file's test options too.
 
     // For the container scripts, which build the walls before this component exists
     public static bool ContainmentOffRequested()
@@ -330,6 +303,29 @@ public class Containment : MonoBehaviour
             yield return wait;
             Contain();
         }
+    }
+
+    //===================================================================
+    // Read-only view of the inner surfaces for ContactPhysics.cs (cohesion with the container) and
+    // PackMeasure.cs (pack height and fraction), in the scaled container frame, as ReadGeometry found
+    // them. False before Start has read them. box = (minX, maxX, minZ, maxZ). lidUnder is the lid's
+    // underside (+infinity without a lid); lidClosed whether the lid is in the scene now.
+    public static bool Surfaces(out bool cylinder, out float floor, out float rim, out Vector2 axisXZ, out float wallRadius,
+                                out Vector4 box, out bool lidClosed, out float lidUnder)
+    {
+        Containment c = active;
+        cylinder = false; floor = 0f; rim = 0f; axisXZ = Vector2.zero; wallRadius = 0f; box = Vector4.zero; lidClosed = false; lidUnder = float.PositiveInfinity;
+        if (c == null || c.ops == null) return false;
+        cylinder = c.isCylinder; floor = c.floorY; rim = c.rimY; axisXZ = c.axis; wallRadius = c.radius;
+        box = new Vector4(c.minX, c.maxX, c.minZ, c.maxZ);
+        lidClosed = c.ops.Lid != null && c.ops.Lid.activeInHierarchy;
+        if (c.ops.Lid != null)
+        {
+            Transform lid = c.ops.Lid.transform;
+            float under = lid.GetComponent<MeshFilter>().sharedMesh.bounds.min.y;
+            lidUnder = c.transform.InverseTransformPoint(lid.TransformPoint(new Vector3(0, under, 0))).y * c.transform.lossyScale.y;
+        }
+        return true;
     }
 
     //===================================================================

@@ -26,8 +26,16 @@ public static class RunReport
         json.Append("  \"overfilled\": " + (Containment.Overfilled() ? "true" : "false") + ",\n");
         json.Append("  \"phases\": " + RunState.PhasesJson(RunState.SimTime) + ",\n");
         json.Append("  \"settled\": " + (RunState.Settled ? "true" : "false") + ",\n");
-        // Test options in force (Containment.cs; refused without -testOptions): [] in a normal run
-        json.Append("  \"test_options\": " + Containment.TestOptionsJson() + ",\n");
+        // Tapping (section 9.2): the program's own whole-container fractions (PackMeasure.cs)
+        json.Append("  \"poured_fraction\": " + Number(RunState.PouredFraction) + ",\n");
+        json.Append("  \"final_fraction\": " + Number(RunState.FinalFraction) + ",\n");
+        json.Append("  \"taps_done\": " + RunState.TapsDone.ToString(CultureInfo.InvariantCulture) + ",\n");
+        json.Append("  \"tap_plateau_reached\": " + (RunState.TapPlateauReached ? "true" : "false") + ",\n");
+        // Cohesion (section 9.1): (C R*/m) dt^2 / Cohesion Range of the smallest grains; null without cohesion
+        json.Append("  \"cohesion_step_ratio\": " + (double.IsNaN(RunState.CohesionStepRatio) || double.IsInfinity(RunState.CohesionStepRatio)
+                    ? "null" : RunState.CohesionStepRatio.ToString("R", CultureInfo.InvariantCulture)) + ",\n");
+        // Test options in force (Containment.cs, ContactPhysics.cs; refused without -testOptions): [] in a normal run
+        json.Append("  \"test_options\": " + TestOptions.Json() + ",\n");
         json.Append("  \"parameters\": {");
         if (parameters != null)
         {

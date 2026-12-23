@@ -25,6 +25,15 @@ public static class RunState
     // True when the latest settle phase met the speed rule, false when Settle Max Time ran out
     public static bool Settled = false;
 
+    // Tapping (docs/FANG_LAB_SPEC.md, section 9.2), for RunInfo.json. Fractions are the program's own
+    // whole-container values (PackMeasure); NaN until measured (written as null).
+    public static float PouredFraction = float.NaN;   // after the first settle
+    public static float FinalFraction = float.NaN;    // at the final save
+    public static int TapsDone = 0;
+    public static bool TapPlateauReached = false;
+    // Cohesion step ratio (ContactPhysics.StepRatio, section 9.1); NaN (null) when Cohesion is 0
+    public static double CohesionStepRatio = double.NaN;
+
     //===================================================================
     // The phases as a JSON list: [{"name": "deposit", "t_start": 0.0, "t_end": 3.0}, ...].
     // A phase still running ends now.
