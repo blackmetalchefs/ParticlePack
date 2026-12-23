@@ -376,6 +376,8 @@ public class CylinderOperations : ContainerOperations {
         ShapedGrain shaped = grainPrefab.GetComponent<ShapedGrain>();
         if (shaped != null) { hitColliderSearch = shaped.outerRadius * maxScale; lateral = 2f * hitColliderSearch; }
         float heightCap = 4f * maximumDistanceToContainer + 2f * lateral;   // shaped grains only
+        float packCap = float.NaN;                                           // heightCap above the pack's top
+        float packFloor = float.NegativeInfinity;                            // lowest centre clear of the pack
 
         float phiLocation = Random.Range(0, 2f * Mathf.PI);
         float yLocation = Random.Range(scale.y + minimumDistanceToContainer, scale.y + maximumDistanceToContainer);
@@ -392,7 +394,8 @@ public class CylinderOperations : ContainerOperations {
         while (hitColliders.Length != 0 & nTrys <= 1000)
         {
              phiLocation = Random.Range(0, 2f * Mathf.PI);
-             yLocation = Random.Range(scale.y + minimumDistanceToContainer, scale.y + maximumDistanceToContainer);
+             float yLow = Mathf.Max(scale.y + minimumDistanceToContainer, packFloor);
+             yLocation = Random.Range(yLow, Mathf.Max(scale.y + maximumDistanceToContainer, yLow));
             maxX = Mathf.Abs((scale.x - lateral) / 2 * Mathf.Cos(phiLocation)) - bufferLength;
             maxZ = Mathf.Abs((scale.z - lateral) / 2 * Mathf.Sin(phiLocation)) - bufferLength;
             xLocation = Random.Range(-maxX, maxX);
@@ -405,8 +408,33 @@ public class CylinderOperations : ContainerOperations {
             if (nTrys > 500)
             {
                 maximumDistanceToContainer *= 2;
-                if (shaped != null) { maximumDistanceToContainer = Mathf.Min(maximumDistanceToContainer, heightCap); }
+                if (shaped != null)
+                {
+                    // The band tried is measured from the top of the pack once it stands above the rim:
+                    // it starts one search radius above the pack and reaches heightCap above it
+                    if (float.IsNaN(packCap))
+                    {
+                        float packTop = Containment.RestingTop();
+                        packCap = Mathf.Max(heightCap, packTop - scale.y + heightCap);
+                        packFloor = packTop + hitColliderSearch;
+                    }
+                    maximumDistanceToContainer = Mathf.Min(maximumDistanceToContainer, packCap);
+                }
             }
+        }
+        // A Polyhedron or Clump grain with no free place after the tries: when only falling grains fill
+        // the band (a narrow container rained on fast) the last place tried is used, as in 1.3, and the
+        // grains move apart as they fall; when the last place is inside the pack, exit 4.
+        if (shaped != null && hitColliders.Length != 0)
+        {
+            bool inPack = false;
+            foreach (Collider c in hitColliders) { if (Containment.OnPack(c)) inPack = true; }
+            float packTop = Containment.RestingTop();
+            if (inPack)
+                throw new RunStopException(4, "no free place to make a grain above the pack after " + nTrys + " tries: the container is too short for this many grains"
+                    + " (the pack stands " + (packTop - scale.y).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)
+                    + " above the rim). Use a taller container, fewer grains (Grain Count Goal) or Modify Scale Automatically = True");
+            NoteSpawnFallback(nTrys);
         }
 
         return grainLocation;

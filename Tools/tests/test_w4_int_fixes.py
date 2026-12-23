@@ -77,7 +77,7 @@ DIAG = ["-testOptions", "-contactDiag", "0.05"]
 
 def test_disappear_at_bottom_hides_the_first_grain(exe, tmp_path):
     """One grain with Disappear At Bottom = True falls on the bottom and is hidden: 0 active grains at the
-    end (still saved: 1 row). Then one plain group and one Disappear group of one grain each, seeds 1 to
+    end (it has left the pack, so it is not saved: 0 rows, disappeared_grains 1). Then one plain group and one Disappear group of one grain each, seeds 1 to
     4: the Disappear grain is hidden whichever is made first, 1 active grain. The build that added the
     callback when the first such grain was made, before the container had its tag, ended with 1 (one
     grain) and with 2 in seeds 1 and 3 (that grain made first); out/snap had the callback on every
@@ -86,7 +86,9 @@ def test_disappear_at_bottom_hides_the_first_grain(exe, tmp_path):
             psd={"Mono": [(1.0, 1.0)]}, timeout=300, seed=1, extra_args=DIAG)
     assert r.exit_code == 0, r.log_text()[-1500:]
     assert active_at_end(r) == 0
-    assert len(results.read_results(r.results_path)) == 1
+    with open(r.results_path) as fh:
+        assert len(fh.read().splitlines()) == 1                  # the header only
+    assert json.load(open(r.run_info_path))["disappeared_grains"] == 1
     for seed in (1, 2, 3, 4):
         r = run(exe, small({"Grain Count Goal": 2}, [{}, {"Disappear At Bottom": True}]), str(tmp_path / f"two{seed}"),
                 psd={"Mono": [(1.0, 1.0)]}, timeout=300, seed=seed, extra_args=DIAG)

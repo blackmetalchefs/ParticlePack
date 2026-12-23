@@ -758,6 +758,54 @@ public class Containment : MonoBehaviour
         return active.CountAboveRim() > 0;
     }
 
+    // The top of the pack for the spawn search (CylinderOperations, BoxOperations): the highest point of
+    // a grain on the pack, its centre's height plus its extent (a Polyhedron's or Clump's outer radius
+    // x its largest scale axis, which holds it at any turn; else the larger of its wall radius and its
+    // collider's half height), above the container's position,
+    // vertical in the world. On the pack: cemented, or not just made (JustMadeAge) and slower than
+    // PackSpeed. A grain falling freely passes 2 units/s 0.2 s after it starts, so after 0.5 s only a
+    // grain that something below has stopped is that slow; a pack that is still being rained on moves
+    // faster than AtRestSpeed but stays below this. Negative infinity when no grain is on the pack.
+    // Only called when the spawn search has failed 500 times.
+    const float PackSpeed = 2f;
+
+    // True when the collider belongs to a grain on the pack (as RestingTop counts it)
+    public static bool OnPack(Collider c)
+    {
+        if (c == null) return false;
+        GrainOperations g = c.GetComponentInParent<GrainOperations>();
+        if (g == null) return false;
+        foreach (Item it in items)
+        {
+            if (it.grain != g) continue;
+            bool justSpawned = it.bornAt < 0f || Time.time - it.bornAt < JustMadeAge;
+            return it.body.isKinematic || (!justSpawned && it.body.velocity.magnitude < PackSpeed);
+        }
+        return false;
+    }
+    public static float RestingTop()
+    {
+        if (active == null) return float.NegativeInfinity;
+        float pos = active.containerBody.position.y;
+        float top = float.NegativeInfinity;
+        foreach (Item it in items)
+        {
+            if (it.grain == null || it.grain.gameObject.activeInHierarchy == false) continue;
+            bool justSpawned = it.bornAt < 0f || Time.time - it.bornAt < JustMadeAge;
+            if (!it.body.isKinematic && (justSpawned || it.body.velocity.magnitude >= PackSpeed)) continue;
+            ShapedGrain sg = it.grain as ShapedGrain;
+            float extent;
+            if (sg != null)
+            {
+                Vector3 s = sg.transform.lossyScale;
+                extent = sg.outerRadius * Mathf.Max(Mathf.Abs(s.x), Mathf.Max(Mathf.Abs(s.y), Mathf.Abs(s.z)));
+            }
+            else extent = Mathf.Max(it.radius, it.collider != null ? it.collider.bounds.extents.y : 0f);
+            top = Mathf.Max(top, it.body.position.y - pos + extent);
+        }
+        return top;
+    }
+
     int CountAboveRim()
     {
         Vector3 pos = containerBody.position;

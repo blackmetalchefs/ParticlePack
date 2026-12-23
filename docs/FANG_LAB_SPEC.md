@@ -40,11 +40,11 @@ Particula.exe -batchmode -nographics -logFile <log> [-params <file>] [-project <
 
 | Code | Meaning |
 |---|---|
-| 0 | Ran to the end and saved every file the parameters asked for |
+| 0 | Ran to the end and saved every file the parameters asked for. When every grain disappeared at the bottom (`Disappear At Bottom`) the run is still exit 0, with one log line saying so: Results.dat holds the header only, MeshData.stl is not written, the fractions are null (section 5) |
 | 2 | Parameter file or command-line problem: file missing, duplicate key, unknown key, value that does not parse or is out of range (`Grain Count Goal` below 1, a negative proportion, proportions that sum to 0, `Estimated Porosity` outside [0, 1), a negative `Max Run Time`), a bed or grain section that `Number of Beds` / `Number of Grains` promises but the file lacks |
 | 3 | PSD file problem: file missing, a row that does not parse, a diameter of 0 or less with a positive proportion, a negative proportion, no row with a positive proportion |
 | 4 | Any other error during the run. The save folder is created or emptied only after every check has passed (parameters, start-up checks and every PSD file) and before any grain is made; a folder that cannot be used, or that holds a symbolic link or junction, is exit 4 at once with nothing deleted. A run ending in exit 2 or 3 changes nothing on disk |
-| 5 | `Max Run Time` reached before the save finished (reached after a complete save is exit 0) |
+| 5 | `Max Run Time` reached before the save finished (reached after a complete save is exit 0); the clock is also read before each Polyhedron or Clump shape is built, so a slow library is stopped too |
 
 The program never stays open after an error. Before a non-zero exit it logs one line
 `PARTICULA ERROR code=<n> msg="<what and where>"`.
@@ -52,7 +52,13 @@ The program never stays open after an error. Before a non-zero exit it logs one 
 Also exit 2: `Deposition Rate Per Sec`, `Time Scale` or `Fixed Delta Time` of 0 or less; a grain
 size of 0 or less after `PDF Multiplier` and `PDF Offset`; a Cylinder whose `Container Scale` x and
 z differ (an elliptical container: use a round cylinder or a Box); a `Grain Count Goal` that rounds
-to 0 grains; and, without a window, `Automatic Deposition = False`.
+to 0 grains; a grain group's `Scale` with an axis of 0 or less, or a `Density` of 0 or less (any
+type); a Realistic or DeformedCube `Parameters` string that is not right (section 9.3), checked at
+start for every group (a group at `Proportion` 0 makes no grains, and its Scale, Density and
+Realistic or DeformedCube Parameters are not checked); and, without a window, `Automatic Deposition = False`. Section 9.1 names the
+contact refusals (Cohesion with a Polyhedron group, with a Realistic or DeformedCube group resized
+by radius, or above the step-ratio limit; Rolling Resistance or Cohesion with a cemented bed and
+tapping or shaking), section 9.3 the shape-file refusals.
 
 Without a window (`-batchmode`) nobody can press a key or watch the frames, so three settings
 change meaning there: `Save Rock Automatically = False` is exit 2 (nothing would be saved),
@@ -87,12 +93,16 @@ Every line the tools read starts with `PARTICULA ` and is one line of `key=value
 PARTICULA START version=1.4-fl seed=<n> params="<path>"
 PARTICULA PHASE name=<deposit|settle|tap|shake|settle2|save> t=<simulated seconds>
 PARTICULA LOST name=<grain name> d=<diameter> x=<x> y=<y> z=<z> exit=<wall|floor|top|unknown> phase=<phase>
-PARTICULA SAVED state=<poured|final> grains=<n> requested=<n> lost=<n> [settled=<true|false>] folder="<path>"
+PARTICULA SAVED state=<poured|final> grains=<n> requested=<n> lost=<n> [disappeared=<n>] [settled=<true|false>] folder="<path>"
 PARTICULA ERROR code=<n> msg="<text>"
 PARTICULA DONE code=0
 ```
 
-`settled` is on the poured SAVED line only: the first settle's verdict.
+`settled` is on the poured SAVED line only: the first settle's verdict. `disappeared` is there only
+when a grain group has `Disappear At Bottom = True`: the grains hidden at the bottom, which are not
+saved (section 5); `lost` does not count them. A `msg` value never holds a control character
+or a line break: each character below a space, U+007F to U+009F, U+2028 and U+2029 is written as a
+space, so a binary shape file named in an error stays on one line (also for Python's `splitlines`).
 `x y z` in LOST lines are in the container's rest frame, as Results.dat positions are (z is up):
 the point where the grain's centre left the space grains can occupy, carried back with the
 container to its rest pose. A lost grain is removed from the pack and is never written to
@@ -129,7 +139,7 @@ mark at the start of the file is accepted. Rules that are new:
 |---|---|---|---|
 | Tap Count | integer | 0 | Vertical taps after the first settle |
 | Tap Height | number | 1.0 | Lift per tap, in simulation units (about one coarse-grain diameter). The container is lifted, falls freely from this height and stops dead at its rest height |
-| Tap Rate | number | 0.8 | Taps per simulated second. A tap needs the lift, the fall time sqrt(2 x height / g) and a rest, so a rate too fast for the height is exit 2 when taps are asked for |
+| Tap Rate | number | 0.8 | Taps per simulated second. A tap is a lift of at least pi / 2 times the fall time sqrt(2 x height / g), the fall, and then a rest for whatever time the period leaves; the shortest period, (1 + pi / 2) x the fall time, leaves no rest. A rate faster than that is exit 2 when taps are asked for; a rate near it leaves the pack little time to come to rest before it is measured (section 9.2) |
 | Shake After Deposition | boolean | False | Sideways shake after the first settle: a sine along x with amplitude `Shaking Fraction` times the container's inner width |
 | Shake Frequency | number | 5 | Cycles per simulated second of that sine. `Fixed Delta Time` above 1 / (8 x frequency) is exit 2 when a shake is asked for |
 | Shake Duration | number | 0 | Simulated seconds of sideways shake |
@@ -156,6 +166,17 @@ agitation), save. The container is back at its rest position and rotation before
   PositionZ is up. For spheres ScaleX is the diameter. Grain names are `B<bed>-G<group>-I<index>`.
 - `Results_poured.dat`: same format, written when `Save Poured State = True`.
 - `MeshData.stl`: unchanged, written when `Save Rock File = True`.
+- Which grains are saved: every grain in the container or falling into it, including the grains of
+  a bed hidden by `Disappear After Deposition` (they keep their place). A grain hidden by
+  `Disappear At Bottom` has left the pack: it is in none of these files and not in `saved_grains`,
+  and RunInfo.json then has `disappeared_grains` (only when a group has the key on). The program's
+  packing fractions (section 9.2) count exactly the grains Results.dat holds. (Before this change the
+  hidden grains were saved where they disappeared, piled through each other on the floor, and
+  counted in the fraction, which could exceed 1.) When every grain has disappeared, Results.dat holds
+  the header only, MeshData.stl is not written, `poured_fraction` and `final_fraction` are null, the
+  height and fraction of TapCurve.csv rows are `nan`, and one log line says so.
+- `TapCurve.csv` writes `nan` for a height or fraction that could not be measured (no grains), as
+  RunInfo.json writes null.
 - `RunInfo.json` (new, always written with a save):
 
 ```json
@@ -266,7 +287,8 @@ Because weight grows with size cubed and the attraction with size, the same `Coh
 grains sticky and leaves coarse grains free-flowing: the ratio of the two (the Bond number) is what
 the value sets. The Python tools convert a physical value to simulation units (section 9.4).
 
-Rolling resistance acts on Sphere grains of uniform scale only: their contacts with each other,
+Rolling resistance acts on Sphere grains of uniform scale only (a `Scale` with three equal axes, of
+any size; such a grain collides as an exact sphere): their contacts with each other,
 with the walls and with cemented grains. Other grain types and stretched spheres get none (their
 shape already resists rolling; a Clump is not a Sphere grain though its parts are spheres, and a
 Sphere touching a Clump or Polyhedron gets none on that contact), and a start-up line names each
@@ -280,12 +302,28 @@ Cohesion above 0 with a Polyhedron group is refused (exit 2, before the save fol
 cohesion between polyhedra is not supported, because a pull at the closest points of two hulls
 gained energy at every step ratio tried; use Clump grains for cohesive angular grains.
 
+Also refused at start (exit 2, before the save folder is touched):
+- Cohesion above 0 with a Realistic or DeformedCube group whose `ResizeType` is `ByRadiusIn` or
+  `ByRadiusOut`: such a grain's volume is known only once it is made, so its step ratio cannot be
+  held to the limit (with `ByVolume` the grain is resized to the sphere of its PSD diameter, and
+  the ratio uses that volume, pi/6 d^3 times the Scale product).
+- Rolling Resistance or Cohesion above 0 with a bed that has `Cement After Deposition = True` and
+  grains after it (the last bed never cements), together with any tapping or shaking (`Tap Count`
+  above 0, `Shake After Deposition` with a `Shake Duration` above 0, `Shake Transversely` or
+  `Shake Rotationally`) that moves the container: a cemented bed is moved with the container by its
+  pose while the contact physics takes it as not moving, so rolling resistance and cohesion against
+  it would act on the wrong relative motion. Not refused: a cemented bed that also has
+  `Disappear After Deposition = True` (hidden, it has no contacts), and shaking with `Shaking
+  Fraction` (for `Shake Rotationally`, `Shaking Rotation Fraction`) 0 and no taps. Refused even where
+  it would do no harm: a cemented bed of Polyhedron or Clump grains, which get no rolling resistance.
+
 Cohesion is applied once per physics step, so it has a stability limit. The cohesion step ratio is
 (C R* / m) dt^2 / Cohesion Range for an equal pair of the smallest grain of each group (R* = R / 2
 with R the equal-volume radius, m the grain's mass, dt `Fixed Delta Time`); at the default time
 step and range it is about the pair's Bond number / 20. Each group is held to the limit of its grain
 type: 0.05 for Clump grains, 0.5 for the other types, and 0.005 for every type when the container
-or any grain group has a Bounciness above 0. Each limit's basis, measured:
+or any grain group that makes grains has a Bounciness above 0 (a group whose share rounds to 0
+grains does not count). Each limit's basis, measured:
 - 0.5 (spheres, and the types pulled as a sphere of equal volume): the largest ratio at which
   300-grain sphere packs settled in 5 of 5 runs (at 0.75 1 of 3 did not); a pair at rest within
   the range keeps its energy up to 10. This limit is that ratio itself, not half of it; the other
@@ -322,13 +360,19 @@ Whenever `Tap Count` is above 0 the program measures the pack after the first se
 after every tap, when the container is back at rest, logs
 `PARTICULA TAP n=<taps so far> height=<pack height> fraction=<packing fraction>` each time and
 rewrites `TapCurve.csv` (columns `tap,height,fraction`, row 0 the poured pack) in the save folder
-after every tap, so a run stopped while tapping keeps the curve so far. RunInfo.json gains
+after every tap, so a run stopped while tapping keeps the curve so far. Each tap's row is measured at
+the end of its tap period, after the rest the period leaves (section 4, `Tap Rate`): with a period
+near the shortest the pack is measured about when the container lands, before it has come to rest,
+and the rows read low (measured at `Tap Height` 1 and `Tap Rate` 0.86, near the shortest period of
+1.16 s, rate 0.862: 0.003 to 0.006 low, 0.006 to 0.015 low after 15 taps; at the template's 1 and 0.8 within
+0.002; `final_fraction`, measured after settle2, is not affected). RunInfo.json gains
 `poured_fraction`, `final_fraction` (null when not measured), `taps_done` and `tap_plateau_reached`.
 The fractions are whole-container values computed by the program from grain volumes and the pack
-height by the definition of `density.surface_height` and `density.whole_pack`. How they compare
+height by the definition of `density.surface_height` and `density.whole_pack`, over exactly the
+grains Results.dat holds (a grain hidden by `Disappear At Bottom` is in neither, section 5). How they compare
 with the tools, by grain type (measured on packs of 150 grains of d = 1, 14 high in a cylinder 6
 wide):
-- Sphere of uniform scale: the same measurement; they agree within 0.002 (here to 1e-6).
+- Sphere of uniform scale (three equal axes): the same measurement; they agree within 0.002 (here to 1e-6).
 - Polyhedron and Clump: both measure the true shapes; they agree within 0.0005 (here to 1e-6).
 - Realistic and DeformedCube: the program takes the sphere of the grain's true volume (Results.dat
   `Volume`) about its centre, the tools the sphere of diameter (ScaleX ScaleY ScaleZ)^(1/3); these
@@ -365,10 +409,62 @@ unknown setting is exit 2.
 | both | File | path inside the project | Shapes from files instead of settings (`;` separates several): rows `x,y,z` (a polyhedron is the hull of the points; at most 255 faces) or `x,y,z,r` (a clump's spheres, every sphere overlapping the rest). The first line is a header only if none of its fields is a number. `File` excludes every other setting and may not lie in the save folder |
 
 Sphere, Realistic, Polyhedron and Clump grains have the volume of a sphere of their PSD diameter;
-Cube and DeformedCube take the PSD diameter as their edge length. Results.dat's `Volume` is the true
+Cube takes the PSD diameter as its edge length. A DeformedCube is reshaped by noise and resized as a
+Realistic grain is, so with `ResizeType = ByVolume` it has the volume of the sphere of its PSD
+diameter too (measured: pi/6 at d = 1); `Use Volume Proportion` and `Modify Scale Automatically`
+still count it as a cube of edge d (d^3), 6 / pi too much. Results.dat's `Volume` is the true
 volume of what the engine collides (a Sphere is an exact sphere, not the drawn mesh, which is 2.2 %
 smaller), including the grain's Scale vector, and `Mass` = density x `Volume`. A Clump takes only a
 uniform Scale; a Polyhedron may be stretched.
+
+`Scale` and `Density`, for every type: each Scale axis and the Density must be above 0 (exit 2). A
+Sphere whose Scale has three equal axes (of any size) is round: it collides as an exact sphere of
+diameter d x the axis, has that sphere's volume and gets rolling resistance; any other Scale gives
+a stretched Sphere, which collides with its mesh scaled by each axis. Each Sphere group gets the
+collider of its own Scale and its own friction and bounciness, also when groups of one run differ
+(before, every Sphere group took the collider setting of the last group built, and a stretched
+Sphere got its friction and bounciness on the unused sphere collider, so they had no effect). With
+`Use Volume Proportion = True` and for `Modify Scale Automatically`, a group's volume per grain is
+the PSD's volume times the product of its Scale axes, the volume its grains have. Axes count as equal
+when they differ by at most 1e-6 of the largest (as for a Clump, and as `results.sphere_diameters`
+does). A group at `Proportion` 0 makes no grains: its Scale and Density are not checked.
+
+Realistic and DeformedCube `Parameters`: `Amplitude`, `Frequency`, `Lacunarity`, `OctaveCount` and
+`Persistence` (a number or `[low high]`), and `ResizeType` (`ByVolume`, `ByRadiusIn` or
+`ByRadiusOut`) are required, `Seed` (a whole number) is optional. Names are written as here. An
+unknown, missing, blank or repeated setting, or a value that does not read, is exit 2 naming the
+group, checked at start for every group of every bed with a `Proportion` above 0, before the save
+folder is touched. The check
+draws no random numbers, so a run it passes is unchanged.
+
+Shape files (`File = ...`): at most 200 files per group. A row with an empty field (two commas or
+semicolons with nothing but spaces between them, or one at the start or end of the row; repeated
+spaces or tabs are one separator) is exit 2 naming the file and
+line; before, `1,,2,3` was read as the point (1, 2, 3). A Windows device name (`CON`, `PRN`, `AUX`,
+`NUL`, `COM0` to `COM9`, `LPT0` to `LPT9`, in any case and with any extension) is refused as a file
+name on every system, and a file that cannot be read is exit 2. A polyhedron's `inner_radius` (in
+Shapes.json; it keeps the grain off the walls) skips hull faces whose doubled area is below
+1e-4 x their longest edge squared, or below 1e-12 x the outer radius squared, such as the slivers
+the hull of coplanar or near-duplicate points gives, whose normals are noise (a cube with a grid of
+points on each face gave -0.02 to -0.56 where 0.403 is right).
+
+Building a group's shapes can take minutes (a clump of 64 spheres takes about 0.6 s); `Max Run Time`
+is checked before each shape, and a library still being built when it runs out is exit 5.
+
+Spawn points of Polyhedron and Clump grains: as for the other types, a point is drawn 2 to 5 units
+above the rim and kept when no grain is within the grain's search radius; after 500 tries the band
+widens, up to 4 x 5 + 2 x the search width. From try 501 the band is also measured from the top of
+the pack: the highest point of any grain counted as on it (cemented, or older than 0.5 s and slower
+than 2 units/s, which in a narrow column can be a falling grain slowed by another; its outer radius
+x its largest Scale axis for a Polyhedron or Clump). The band then starts one search radius above that
+top, when that is higher than 2 above the rim, and reaches the widened height above it, so a grain is
+not made inside the pack (before, the band stayed at the rim, and a pack about 20 above it filled it:
+grains were made inside other grains, without a log line). A container too short for its grains
+therefore ends with exit 0, the pack standing above the rim (`overfilled: true`). If no free point is
+found in 1,001 tries the last point is used; only falling grains can be near it (a narrow container
+rained on fast: they move apart as they fall). The first such grain is logged, and each save logs how
+many there were so far. (A safety net, which the rules above leave no way to reach: a last point
+inside the pack would end the run with exit 4.) Other grain types are spawned as in 1.3.
 
 At start, for every Polyhedron and Clump group, the longest grain (2 x the largest outer radius x
 the largest PSD diameter x the largest Scale axis) must not exceed the container's inner width (the

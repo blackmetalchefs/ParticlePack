@@ -261,6 +261,7 @@ public class BuildWorld : MonoBehaviour {
         }
 
         // Construct rock: reads and checks every PSD file (exit 3), from the checked paths
+        ShapeLibrary.MaxRunTime = maxRunTime;          // read between shapes while the libraries are built
         rock = new Rock(beds, grainCountGoal, checkedProjectPath, checkedPdfFolderPath, useVolumeProportion);
         CheckGrainSizes();
         if (rock.grainCountGoal == grainCountGoal)
@@ -307,12 +308,7 @@ public class BuildWorld : MonoBehaviour {
         Container = Instantiate(ContainerPrefab);
         // Disappear At Bottom: the container's collision callback, only when a group has the key on (a
         // callback makes the engine report every contact with the container, in every step)
-        bool disappearAtBottom = false;
-        for (int b = 0; b < beds.Length; b++)
-        {
-            for (int g = 0; g < beds[b].grains.Length; g++) { if (beds[b].grains[g].disappearAtBottom) { disappearAtBottom = true; } }
-        }
-        if (disappearAtBottom) { Container.AddComponent<DisappearAtBottom>(); }
+        if (AnyDisappearAtBottom()) { Container.AddComponent<DisappearAtBottom>(); }
         containerRestPosition = Container.GetComponent<Transform>().position;
         containerRestRotation = Container.GetComponent<Transform>().rotation;
 
@@ -1108,10 +1104,50 @@ public class BuildWorld : MonoBehaviour {
                 }
             }
         }
+        if (cohesion > 0)
+        {
+            for (int b = 0; b < beds.Length; b++)
+            {
+                for (int g = 0; g < beds[b].grains.Length; g++)
+                {
+                    // A Realistic or DeformedCube grain resized by its radius has no volume known before it is
+                    // made, so its cohesion step ratio cannot be held to the limit (ContactPhysics.TrueVolumeAt)
+                    Grain grain = beds[b].grains[g];
+                    if (grain.grainCountGoal < 1 || (grain.Type != Grain.GrainType.Realistic && grain.Type != Grain.GrainType.DeformedCube)
+                        || grain.resizeType == RealisticOperations.ResizeType.ByVolume) { continue; }
+                    throw new ParameterException("Cohesion = " + cohesion.ToString(CultureInfo.InvariantCulture) + " with Bed " + (b + 1) + " Grain " + (g + 1) + " ('" + grain.grainName
+                        + "'), a " + grain.Type + " grain with ResizeType = " + grain.resizeType + ": its volume is known only once it is made, so its cohesion step ratio cannot be checked."
+                        + " Use ResizeType = ByVolume, or set Cohesion to 0");
+                }
+            }
+        }
+        // A cemented bed moves with a tapped or shaken container by its pose, not by the contact physics'
+        // velocities: rolling resistance and cohesion against it would act on the wrong relative motion
+        // Agitation that moves the container: a shake with Shaking Fraction (Shaking Rotation Fraction) 0
+        // does not. A cemented bed hidden by Disappear After Deposition has no contacts.
+        bool agitated = tapCount > 0 || ((shakeAfterDeposition == true && shakeDuration > 0) || shakeTransversely == true) && ShakingFraction != 0
+                        || shakeRotationaly == true && ShakingRotationFraction != 0;
+        if ((rollingResistance > 0 || cohesion > 0) && agitated)
+        {
+            for (int b = 0; b < beds.Length - 1; b++)
+            {
+                if (beds[b].cementAfterDeposition == false || beds[b].disappearAfterDeposition == true || beds[b].grainCountGoal < 1) { continue; }
+                bool later = false;
+                for (int n = b + 1; n < beds.Length; n++) { if (beds[n].grainCountGoal >= 1) { later = true; } }
+                if (later == false) { continue; }
+                throw new ParameterException("Bed " + (b + 1) + " Cement After Deposition = True with "
+                    + (rollingResistance > 0 ? "Rolling Resistance = " + rollingResistance.ToString(CultureInfo.InvariantCulture) : "Cohesion = " + cohesion.ToString(CultureInfo.InvariantCulture))
+                    + " and " + (tapCount > 0 ? "Tap Count = " + tapCount : (shakeAfterDeposition == true && shakeDuration > 0 && ShakingFraction != 0) ? "Shake After Deposition"
+                                 : (shakeTransversely == true && ShakingFraction != 0) ? "Shake Transversely" : "Shake Rotationally")
+                    + ": a cemented bed is moved with the container without the velocity the contact physics uses, so its rolling resistance and cohesion would be wrong."
+                    + " Set Rolling Resistance and Cohesion to 0, or Cement After Deposition to False, or leave out the tapping and shaking");
+            }
+        }
+        // Only groups that make grains: a group at Proportion 0 cannot bounce
         bool bouncy = containerBounciness > 0;
         for (int b = 0; b < beds.Length; b++)
         {
-            for (int g = 0; g < beds[b].grains.Length; g++) { if (beds[b].grains[g].bounciness > 0) { bouncy = true; } }
+            for (int g = 0; g < beds[b].grains.Length; g++) { if (beds[b].grains[g].bounciness > 0 && beds[b].grains[g].grainCountGoal >= 1) { bouncy = true; } }
         }
         ContactPhysics.StepRatios c = ContactPhysics.Ratios(beds, cohesion, cohesionRange, FixedDeltaTime, bouncy);
         // The binding group's ratio and limit (the largest ratio / limit), so ratio <= limit in every accepted run
@@ -1143,7 +1179,7 @@ public class BuildWorld : MonoBehaviour {
                 for (int g = 0; g < beds[b].grains.Length; g++)
                 {
                     Grain grain = beds[b].grains[g];
-                    if (grain.Type == Grain.GrainType.Sphere && grain.scale == new Vector3(1, 1, 1)) { continue; }
+                    if (grain.IsRoundSphere()) { continue; }
                     Debug.Log("Rolling Resistance = " + rollingResistance.ToString(CultureInfo.InvariantCulture) + " acts on Sphere grains of uniform scale only: Bed " + (b + 1) + " Grain " + (g + 1)
                               + " ('" + grain.grainName + "', Type " + grain.Type + ", Scale " + Vector(grain.scale) + ") gets none, nor its contacts with spheres");
                 }
@@ -1239,11 +1275,23 @@ public class BuildWorld : MonoBehaviour {
         resetText();
     }
     //===================================================================
+    bool AnyDisappearAtBottom()
+    {
+        for (int b = 0; b < beds.Length; b++)
+        {
+            for (int g = 0; g < beds[b].grains.Length; g++) { if (beds[b].grains[g].disappearAtBottom) { return true; } }
+        }
+        return false;
+    }
+    //===================================================================
     // RunInfo.json and the SAVED log line
     private void WriteRunInfoAndLog(string state, string saveFolder)
     {
         shaker.LogCementedBeds();
-        int savedGrains = rock.GetGrainObjectsNumber();
+        GameObject[] made = rock.GetGrainObjects();
+        int savedGrains = 0;
+        foreach (GameObject g in made) { if (!Grain.Disappeared(g)) savedGrains++; }
+        int disappeared = made.Length - savedGrains;       // hidden by Disappear At Bottom, not saved
         int requestedGrains = rock.grainCountGoal;
         // RunInfo.json describes the container at its rest pose, the frame the grains are saved in:
         // put it there for the measurement and back where it was (no physics step happens in between)
@@ -1252,11 +1300,17 @@ public class BuildWorld : MonoBehaviour {
         Quaternion rotationNow = container.rotation;
         container.SetPositionAndRotation(containerRestPosition, containerRestRotation);
         Physics.SyncTransforms();
-        RunReport.WriteRunInfo(saveFolder, Version, Rock.seed, Container, grainCountGoal, requestedGrains, savedGrains, configFile);
+        RunReport.WriteRunInfo(saveFolder, Version, Rock.seed, Container, grainCountGoal, requestedGrains, savedGrains, AnyDisappearAtBottom() ? disappeared : -1, configFile);
         container.SetPositionAndRotation(positionNow, rotationNow);
         Physics.SyncTransforms();
+        if (savedGrains == 0 && disappeared > 0)
+            Debug.Log("Every grain disappeared at the bottom (Disappear At Bottom): Results.dat holds no grains, MeshData.stl is not written, "
+                      + "the packing fractions are null in RunInfo.json and nan in TapCurve.csv");
+        if (ContainerOperations.SpawnFallbacks > 0)
+            Debug.Log("Spawn search: " + ContainerOperations.SpawnFallbacks + " Polyhedron or Clump grains so far were made at the last place tried, near falling grains");
         Debug.Log("PARTICULA SAVED state=" + state + " grains=" + savedGrains + " requested=" + requestedGrains
-                  + " lost=" + (requestedGrains - savedGrains)
+                  + " lost=" + (requestedGrains - savedGrains - disappeared)
+                  + (AnyDisappearAtBottom() ? " disappeared=" + disappeared : "")
                   + (state == "poured" ? " settled=" + (RunState.PouredSettled ? "true" : "false") : "")
                   + " folder=" + Quote(saveFolder));
     }
@@ -1283,6 +1337,7 @@ public class BuildWorld : MonoBehaviour {
     private void Fail(Exception e)
     {
         if (e is ParameterException) { Fail(2, e.Message); }
+        else if (e is RunStopException) { Fail(((RunStopException)e).code, e.Message); }
         else if (e is PsdException) { Fail(3, e.Message); }
         else { Debug.Log("internal error, stack trace:\n" + e.StackTrace); Fail(4, e.GetType().Name + ": " + e.Message); }
     }
@@ -1300,10 +1355,18 @@ public class BuildWorld : MonoBehaviour {
         if (type == LogType.Exception) { if (!finished) Debug.Log("internal error, stack trace:\n" + stackTrace); Fail(4, condition); }
     }
 
-    // A log value in double quotes, with / for every backslash so a shell-style parser reads it unchanged
+    // A log value in double quotes, with / for every backslash and a space for every control character
+    // (below ' ', as a binary shape file can bring in), so a shell-style parser reads it on one line
     public static string Quote(string value)
     {
-        return "\"" + value.Replace('\\', '/').Replace('"', '\'').Replace('\r', ' ').Replace('\n', ' ') + "\"";
+        char[] c = value.Replace('\\', '/').Replace('"', '\'').ToCharArray();
+        for (int i = 0; i < c.Length; i++)
+        {
+            // control characters (C0, DEL, C1) and the Unicode line and paragraph separators, which
+            // Python's str.splitlines() also breaks at
+            if (c[i] < ' ' || (c[i] >= '\u007F' && c[i] <= '\u009F') || c[i] == '\u2028' || c[i] == '\u2029') c[i] = ' ';
+        }
+        return "\"" + new string(c) + "\"";
     }
 
     // Options of this program and of Unity's player that may follow an option whose value is missing
@@ -1513,6 +1576,14 @@ public class BuildWorld : MonoBehaviour {
             {
                 CheckProportion("Bed " + (b + 1) + " Grain " + (g + 1) + " Proportion", beds[b].grains[g].proportion);
                 grainProportionSum += beds[b].grains[g].proportion;
+                // A grain needs a size and a mass: every Scale axis and the Density above 0 (not checked
+                // for a group at Proportion 0, which makes no grains)
+                Vector3 gs = beds[b].grains[g].scale;
+                if (!(beds[b].grains[g].proportion > 0)) { continue; }
+                if (!(gs.x > 0) || !(gs.y > 0) || !(gs.z > 0))
+                    throw new ParameterException("Bed " + (b + 1) + " Grain " + (g + 1) + " Scale = " + Vector(gs) + ", every axis must be above 0");
+                if (!(beds[b].grains[g].density > 0))
+                    throw new ParameterException("Bed " + (b + 1) + " Grain " + (g + 1) + " Density = " + beds[b].grains[g].density.ToString(CultureInfo.InvariantCulture) + ", it must be above 0");
             }
             if (grainProportionSum <= 0) { throw new ParameterException("the grain proportions of Bed " + (b + 1) + " add up to 0"); }
         }

@@ -80,15 +80,17 @@ def test_exact_vertical_creation_and_disappear_at_bottom_are_read_as_named(exe, 
     assert off_floor.sum() > 40
 
     # Disappear At Bottom = True: a grain that touches the container floor is switched off where it
-    # is, so the grains after it fall through it to the floor too: every saved grain lies on the floor.
+    # is, so the grains after it fall through it to the floor too: nearly every grain disappears.
+    # A hidden grain has left the pack and is not saved (spec 5): RunInfo.json counts it in
+    # disappeared_grains, and Results.dat holds the saved_grains others.
     gone = run(exe, small(**{"Bed 1 Grain 1 Exact Vertical Creation": False,
                              "Bed 1 Grain 1 Disappear At Bottom": True}),
                str(tmp_path / "gone"), psd=MONO, timeout=TIMEOUT, seed=52)
     info = finished(gone)
     assert info["parameters"]["Bed 1 Grain 1 Disappear At Bottom"] == "True"
-    x, y, z, d, _ = grains(gone)
-    assert len(z) > 150
-    assert (z - d / 2).max() < info["container"]["floor_z"] + 0.1
+    assert info["disappeared_grains"] > 150
+    with open(gone.results_path) as fh:
+        assert len(fh.read().splitlines()) - 1 == info["saved_grains"]
 
 
 # -- a save made while the container is moved ----------------------------------------------------

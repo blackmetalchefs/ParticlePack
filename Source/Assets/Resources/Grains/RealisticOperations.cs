@@ -194,6 +194,49 @@ public class RealisticOperations : GrainOperations {
     }
 
     //===============================================================================================================================================
+    // The names a Realistic or DeformedCube Parameters string takes; the first six are required, Seed is optional
+    public static readonly string[] ParameterNames = { "Amplitude", "Frequency", "Lacunarity", "OctaveCount", "Persistence", "ResizeType", "Seed" };
+
+    // Checks a Parameters string before the save folder is touched (Grain.BuildGrain): every setting is
+    // 'Name = value' with a name from ParameterNames, none is blank or given twice, the six required ones
+    // are there, and each value reads as ProcessParametersString reads it. No random numbers are drawn, so
+    // a run that passes is not changed. Returns the ResizeType. A bad string is exit 2, naming 'where'.
+    public static ResizeType CheckParametersString(string parametersString, string where)
+    {
+        string text = parametersString == null ? "" : parametersString;
+        string[] parts = text.Split(',');
+        System.Collections.Generic.HashSet<string> given = new System.Collections.Generic.HashSet<string>();
+        foreach (string raw in parts)
+        {
+            string part = raw.Trim();
+            if (part.Length == 0)
+                throw new ParameterException(where + ": a blank setting (two commas in a row, or a comma at the start or end) in '" + text.Trim() + "'");
+            int eq = part.IndexOf('=');
+            if (eq <= 0) throw new ParameterException(where + ": '" + part + "' is not 'Name = value'");
+            string name = part.Substring(0, eq).Trim();
+            if (System.Array.IndexOf(ParameterNames, name) < 0)
+                throw new ParameterException(where + ": unknown setting '" + name + "'; Realistic and DeformedCube take " + string.Join(", ", ParameterNames) + " (names as written)");
+            if (given.Add(name) == false) throw new ParameterException(where + ": setting '" + name + "' is given twice");
+        }
+        for (int i = 0; i < 6; i++)
+        {
+            if (given.Contains(ParameterNames[i]) == false)
+                throw new ParameterException(where + ": missing setting '" + ParameterNames[i] + "'; Realistic and DeformedCube need " + string.Join(", ", ParameterNames, 0, 6) + " (Seed is optional)");
+        }
+        ParameterGroup p = new ParameterGroup(parts);
+        try
+        {
+            for (int i = 0; i < 5; i++) p.GetRange(ParameterNames[i]);
+            ResizeType resize = p.getEnum<ResizeType>("ResizeType");
+            if (given.Contains("Seed")) p.getInteger("Seed");
+            return resize;
+        }
+        catch (ParameterException e)
+        {
+            throw new ParameterException(where + ": " + System.Text.RegularExpressions.Regex.Replace(e.Message, @"\s*\(\s*line \d+\)$", ""));
+        }
+    }
+    //===============================================================================================================================================
     public override void ProcessParametersString(string parametersString) {
 
         string[] parameters = parametersString.Split(',');

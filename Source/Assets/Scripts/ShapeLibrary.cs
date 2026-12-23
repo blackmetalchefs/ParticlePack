@@ -150,8 +150,12 @@ public class ShapeLibrary
                     throw new ParameterException(where + ": File = ... gives the shapes; leave out " + other);
             if (v.ContainsKey("Shapes")) throw new ParameterException(where + ": File = ... gives the shapes; leave out Shapes (one shape per file, files separated by ';')");
             if (v.ContainsKey("Variation")) throw new ParameterException(where + ": File = ... gives the shapes; leave out Variation");
-            foreach (string name in v["File"].Split(';'))
+            string[] names = v["File"].Split(';');
+            if (names.Length > MaxShapes)
+                throw new ParameterException(where + ": File = ... names " + names.Length + " files; at most " + MaxShapes + " shapes per group");
+            foreach (string name in names)
             {
+                CheckClock(where);
                 string file = CheckedFile(name.Trim(), projectFolder, where);
                 Shape s = poly ? PolyhedronFromPoints(ReadPoints(file, where), where + " (" + name.Trim() + ")")
                                : ClumpFromSpheres(ReadSpheres(file, where), where + " (" + name.Trim() + ")");
@@ -170,6 +174,7 @@ public class ShapeLibrary
             // and a point set whose hull is a sliver (below MinHullShare of its ellipsoid) drawn again
             for (int k = 0; k < count; k++)
             {
+                CheckClock(where);
                 int c = Mathf.Clamp(Mathf.RoundToInt(corners * Mathf.Exp(0.5f * variation * Gauss2(rng))), 4, MaxCorners);
                 float e = Mathf.Max(1f, elong * Mathf.Exp(variation * 0.5f * Gauss2(rng)));
                 float f = Mathf.Max(1f, flat * Mathf.Exp(variation * 0.5f * Gauss2(rng)));
@@ -200,6 +205,7 @@ public class ShapeLibrary
                 throw new ParameterException(where + ": Spread = " + Num(spread) + " puts the satellites clear of the core sphere (they touch it below 1 + SizeRatio = " + Num(1f + ratio) + ")");
             for (int k = 0; k < count; k++)
             {
+                CheckClock(where);
                 Vector4[] sp = new Vector4[n];
                 sp[0] = new Vector4(0, 0, 0, 1f);
                 Vector3[] dirs = SpreadOnSphere(n - 1, rng);
@@ -225,6 +231,17 @@ public class ShapeLibrary
                   + " mean_aspect=" + Num(lib.library.Average(s => s.aspect.x)) + "," + Num(lib.library.Average(s => s.aspect.y))
                   + " max_volume_error=" + Num((float)lib.library.Max(s => s.volumeRelError)));
         return lib;
+    }
+
+    // Max Run Time (BuildWorld sets it; 0 is no cap): building a library can take minutes (a clump of 64
+    // spheres takes about 0.6 s), so the clock is read before each shape, as the run's own check does
+    // (Time.realtimeSinceStartup), and a library still being built when it runs out is exit 5.
+    public static float MaxRunTime = 0f;
+
+    static void CheckClock(string where)
+    {
+        if (MaxRunTime > 0 && Time.realtimeSinceStartup > MaxRunTime)
+            throw new RunStopException(5, "Max Run Time of " + MaxRunTime.ToString(CultureInfo.InvariantCulture) + " s reached before the run finished (while building the shapes of " + where.Replace(" Parameters", "") + ")");
     }
 
     // Start-up check, before the save folder is touched (BuildWorld.StartRun): the longest grain of
@@ -398,7 +415,13 @@ public class ShapeLibrary
             Vector3d n = Vector3d.Cross(b - a, c - a);
             double len = n.Length();
             area += len / 2;
-            if (len > 0) inner = Math.Min(inner, Vector3d.Dot(a, n) / len);
+            // A face of negligible area or a sliver (twice its area below 1e-4 x its longest edge squared,
+            // the same whichever corner is first; the hull of points on a common plane, or of near
+            // duplicate points, gives such faces) has no usable normal: its plane is skipped. It lies on
+            // the plane of the faces around it, so the nearest plane is still found.
+            double ab = Vector3d.Dot(b - a, b - a), bc = Vector3d.Dot(c - b, c - b), ca = Vector3d.Dot(a - c, a - c);
+            if (len > 1e-4 * Math.Max(ab, Math.Max(bc, ca)) && len > 1e-12 * outer * outer)
+                inner = Math.Min(inner, Vector3d.Dot(a, n) / len);
             double det = Vector3d.Dot(a, Vector3d.Cross(b, c));
             vol2 += det / 6;
             // int over tetra (0, a, b, c) of x_i x_j = det/120 (sum over pairs incl. repeats)
@@ -691,6 +714,8 @@ public class ShapeLibrary
         try
         {
             if (string.IsNullOrEmpty(name)) throw new ArgumentException("it is empty");
+            string device = DeviceName(name);
+            if (device != null) throw new ParameterException(where + ": File = '" + name + "': '" + device + "' is a device name on Windows, not a file; such names are refused on every system");
             string why;
             string part = FileOperations.AmbiguousPart(name, out why);
             if (part != null) throw new ParameterException(where + ": File = '" + name + "': '" + part + "' " + why + "; such names are refused on every system");
@@ -714,6 +739,22 @@ public class ShapeLibrary
         return file;
     }
 
+    // A name part that Windows reads as a device (CON, PRN, AUX, NUL, COM0 to COM9, LPT0 to LPT9, with any
+    // extension and any case), or null
+    static readonly string[] Devices = { "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$" };
+    static string DeviceName(string name)
+    {
+        foreach (string raw in name.Split('/', '\\'))
+        {
+            string part = raw.Trim();
+            int dot = part.IndexOf('.');
+            string stem = (dot >= 0 ? part.Substring(0, dot) : part).TrimEnd(' ').ToUpperInvariant();
+            if (Devices.Contains(stem)) return part;
+            if (stem.Length == 4 && (stem.StartsWith("COM") || stem.StartsWith("LPT")) && char.IsDigit(stem[3])) return part;
+        }
+        return null;
+    }
+
     // The checked save folder (BuildWorld.CheckProjectPaths sets it before any library is built)
     public static string SaveFolder;
 
@@ -723,7 +764,12 @@ public class ShapeLibrary
     static T[] ReadRowsAs<T>(string file, int count, string where, Func<float[], T> make)
     {
         List<T> rows = new List<T>();
-        string[] lines = File.ReadAllLines(file);
+        string[] lines;
+        try { lines = File.ReadAllLines(file); }
+        catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+        {
+            throw new ParameterException(where + ": " + Path.GetFileName(file) + " cannot be read: " + e.Message);
+        }
         for (int i = 0; i < lines.Length; i++)
         {
             string line = lines[i];
@@ -732,6 +778,11 @@ public class ShapeLibrary
             line = line.Trim().TrimStart('\uFEFF');
             if (line.Length == 0) continue;
             string[] parts = line.Split(new[] { ',', ' ', '\t', ';' }, StringSplitOptions.RemoveEmptyEntries);
+            // An empty field (two commas or semicolons with nothing between, or one at either end) would
+            // shift the columns: '1,,2,3' is not the point (1, 2, 3)
+            bool blank = line.Split(',', ';').Any(f => f.Trim().Length == 0);
+            if (blank && parts.Any(p => LooksNumeric(p)))
+                throw new ParameterException(where + ": " + Path.GetFileName(file) + " line " + (i + 1) + ": an empty field (two separators with nothing between, or one at the start or end of the line) in '" + lines[i].Trim() + "'");
             float[] x = new float[parts.Length];
             bool ok = parts.Length == count;
             for (int k = 0; ok && k < parts.Length; k++)

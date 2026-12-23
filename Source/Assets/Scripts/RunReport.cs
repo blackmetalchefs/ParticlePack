@@ -8,7 +8,7 @@ public static class RunReport
 {
     //===================================================================
     public static void WriteRunInfo(string saveFolder, string version, int seed, GameObject container,
-                                    int grainCountGoal, int requestedGrains, int savedGrains, ParameterGroup parameters)
+                                    int grainCountGoal, int requestedGrains, int savedGrains, int disappearedGrains, ParameterGroup parameters)
     {
         StringBuilder json = new StringBuilder();
         json.Append("{\n");
@@ -21,6 +21,9 @@ public static class RunReport
         json.Append("  \"requested_grains\": " + requestedGrains.ToString(CultureInfo.InvariantCulture) + ",\n");
         json.Append("  \"saved_grains\": " + savedGrains.ToString(CultureInfo.InvariantCulture) + ",\n");
         json.Append("  \"lost_grains\": " + LostGrains.Count.ToString(CultureInfo.InvariantCulture) + ",\n");
+        // Only when a group has Disappear At Bottom on: its grains that touched the bottom and were hidden,
+        // which are not in the pack (requested = saved + lost + disappeared, unless deposition was cut short)
+        if (disappearedGrains >= 0) json.Append("  \"disappeared_grains\": " + disappearedGrains.ToString(CultureInfo.InvariantCulture) + ",\n");
         json.Append("  \"lost\": " + LostGrains.CountsJson() + ",\n");
         // The pack stands higher than the container: grains at rest above the rim, kept (Containment.cs)
         json.Append("  \"overfilled\": " + (Containment.Overfilled() ? "true" : "false") + ",\n");

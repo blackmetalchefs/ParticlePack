@@ -207,12 +207,14 @@ public class ContactPhysics : MonoBehaviour
     // Cohesion step ratio (header): (C R* / m) dt^2 / delta for an equal pair of the smallest grain of
     // each grain group that makes grains, R* = R / 2, with the mass and radius the run will give that
     // grain, from the grain's true volume V as GrainOperations.TrueVolume computes it (the Rigidbody's
-    // mass is Density x V): a Sphere of uniform scale is the exact sphere of its collider (V = 4/3 pi
-    // (r0 d)^3, R = r0 d); a Polyhedron or a Clump has the volume of the sphere of its PSD diameter times
-    // the Scale vector's product (V = pi/6 d^3 |sx sy sz|); a stretched Sphere, a Cube, a DeformedCube and
-    // a Realistic grain the volume of its mesh x d^3 x |sx sy sz| (a Realistic grain reshapes its mesh
-    // when made; its prefab mesh stands in). R of all but the round Sphere is the radius of the sphere
-    // of equal volume. Each group's ratio is held to its own limit (StepRatioLimit). Ratios gives the
+    // mass is Density x V): a Sphere whose Scale has three equal axes is the exact sphere of its
+    // collider (V = 4/3 pi (r0 d max|s|)^3, R = r0 d max|s|); a Polyhedron or a Clump, and a Realistic or
+    // DeformedCube grain with ResizeType = ByVolume (its mesh is reshaped and resized to the sphere of
+    // diameter 1 when made), have the volume of the sphere of their PSD diameter times the Scale
+    // vector's product (V = pi/6 d^3 |sx sy sz|); a stretched Sphere and a Cube the volume of the mesh
+    // x d^3 x |sx sy sz|. A Realistic or DeformedCube grain resized ByRadiusIn or ByRadiusOut has no
+    // volume known before it is made: with Cohesion such a group is refused (BuildWorld.CheckContactParameters).
+    // R of all but the round Sphere is the radius of the sphere of equal volume. Each group's ratio is held to its own limit (StepRatioLimit). Ratios gives the
     // binding group, the one with the largest ratio / limit: its ratio (bind: RunInfo
     // cohesion_step_ratio and the start-up line) and its limit (bindLimit: RunInfo cohesion_step_limit),
     // so an accepted run has ratio <= limit; all NaN when Cohesion is 0 or no group makes grains.
@@ -265,12 +267,16 @@ public class ContactPhysics : MonoBehaviour
         {
             volume = ShapeLibrary.UnitVolume * product;                       // ShapedGrain.TrueVolume
         }
+        else if ((grain.Type == Grain.GrainType.Realistic || grain.Type == Grain.GrainType.DeformedCube) && grain.resizeType == RealisticOperations.ResizeType.ByVolume)
+        {
+            volume = Math.PI / 6.0 * product;                                  // RealisticOperations.Start: resized to pi/6
+        }
         else
         {
             GameObject prefab = Resources.Load<GameObject>("Grains/" + grain.Type.ToString());
             if (prefab == null) return false;
             SphereCollider sc = prefab.GetComponent<SphereCollider>();
-            if (grain.Type == Grain.GrainType.Sphere && grain.scale == new Vector3(1, 1, 1) && sc != null)
+            if (grain.IsRoundSphere() && sc != null)
             {
                 float r = sc.radius * Mathf.Max(Mathf.Abs(s.x), Mathf.Max(Mathf.Abs(s.y), Mathf.Abs(s.z)));   // SphereOperations.TrueVolume
                 volume = 4f / 3f * Mathf.PI * r * r * r;

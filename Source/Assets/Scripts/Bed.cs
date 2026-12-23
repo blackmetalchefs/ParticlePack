@@ -124,7 +124,8 @@ public class Bed {
         float[] volumetricPdfData = new float[nGrainGroups];
         for (int i = 0; i < nGrainGroups; i++)
         {
-            float newPDFValueUnormalized = 1 / grains[i].volume * grains[i].proportion;
+            // A group at Proportion 0 stays at 0 (its Scale, not checked, may give it no volume)
+            float newPDFValueUnormalized = grains[i].proportion > 0 ? 1 / grains[i].volume * grains[i].proportion : 0f;
             volumetricPdfData[i] = newPDFValueUnormalized;
             totalPDF += newPDFValueUnormalized;
         }

@@ -26,6 +26,8 @@ public static class DataSaver {
                 {
                     for (int grainNumber = 0; grainNumber < nGrains; grainNumber++)
                     {
+                        // A grain hidden by Disappear At Bottom has left the pack: not saved (Grain.Disappeared)
+                        if (Grain.Disappeared(grainGroup.transform.GetChild(grainNumber).gameObject)) continue;
                         // In the container's rest frame (ContainerFrame), so a tilted or moved container does not shift the pack
                         Vector3 grainPosition = ContainerFrame.Position(grainGroup.transform.GetChild(grainNumber));
                         Vector3 grainRatation = ContainerFrame.Rotation(grainGroup.transform.GetChild(grainNumber)).eulerAngles;
@@ -56,7 +58,7 @@ public static class DataSaver {
 
     public static void saveMeshData(Rock rock, string saveFolder)
     {
-        GameObject[] grains = rock.GetGrainObjects();
+        GameObject[] grains = System.Array.FindAll(rock.GetGrainObjects(), g => !Grain.Disappeared(g));
         if (grains.Length > 0)
         {
             string filePath = saveFolder + "/MeshData" + ".stl";
@@ -84,6 +86,7 @@ public static class DataSaver {
                 {
                     for (int grainNumber = 0; grainNumber < nGrains; grainNumber++)
                     {
+                        if (Grain.Disappeared(grainGroup.transform.GetChild(grainNumber).gameObject)) continue;
                         grainCount += 1;
                         singleGrain[0] = grainGroup.transform.GetChild(grainNumber).gameObject;
                         bool[] isLocationRotationScale = new bool[3];

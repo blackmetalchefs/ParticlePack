@@ -70,7 +70,7 @@ public static class PackMeasure
         Vector3 cpos = cb != null ? cb.position : container.transform.position;
         Quaternion inv = Quaternion.Inverse(cb != null ? cb.rotation : container.transform.rotation);
 
-        GrainOperations[] grains = rock.rockObject.GetComponentsInChildren<GrainOperations>(true);
+        GrainOperations[] grains = System.Array.FindAll(rock.rockObject.GetComponentsInChildren<GrainOperations>(true), g => !Grain.Disappeared(g.gameObject));
         int n = grains.Length;
         if (n == 0) return false;
         float[] x = new float[n], y = new float[n], z = new float[n], r = new float[n], top = new float[n];

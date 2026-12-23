@@ -9,6 +9,15 @@ public class ParameterException : System.Exception
     public ParameterException(string message) : base(message) { }
 }
 
+// A run that cannot go on, with its exit code and a message for the user, no stack trace
+// (docs/FANG_LAB_SPEC.md, section 2): 4 when the container is too short for the grains, 5 when Max
+// Run Time ran out while the shapes were built.
+public class RunStopException : System.Exception
+{
+    public int code;
+    public RunStopException(int code, string message) : base(message) { this.code = code; }
+}
+
 public class ParameterGroup
 {
 

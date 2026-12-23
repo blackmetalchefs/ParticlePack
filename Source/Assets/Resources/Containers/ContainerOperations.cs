@@ -94,6 +94,17 @@ public class ContainerOperations : MonoBehaviour {
     // (a collision callback here would make the engine report every grain's contact with the container)
 
 
+    // Polyhedron and Clump grains made at the last place tried, with falling grains near it (the spawn
+    // search found no free place; CylinderOperations, BoxOperations): the first is logged when it
+    // happens, the count at each save (BuildWorld)
+    public static int SpawnFallbacks = 0;
+    protected static void NoteSpawnFallback(int tries)
+    {
+        if (SpawnFallbacks == 0)
+            Debug.Log("Spawn search: no free place for a Polyhedron or Clump grain after " + tries + " tries; it is made at the last place tried, where only falling grains are near (counted at the save)");
+        SpawnFallbacks++;
+    }
+
     // Overides
     public virtual Vector3 getNewLocation(GameObject grainPrefab) { return new Vector3(); }
     public virtual Vector3  GetScaleFromVolume(float grainVolume, float porosity){return new Vector3();}
