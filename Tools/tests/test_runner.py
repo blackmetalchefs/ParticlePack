@@ -65,3 +65,24 @@ def test_one_job_worker_by_default_and_an_explicit_count_wins(tmp_path, monkeypa
     def count(args):
         return [args[i + 1] for i, a in enumerate(args) if a == "-job-worker-count"]
     assert [count(a) for a in seen] == [["1"], ["3"], [], ["8"]]
+
+
+def test_real_path_drops_the_long_path_prefix_realpath_can_leave(tmp_path, monkeypatch):
+    # Eight runs started at the same moment in new folders: realpath kept the Windows prefix for some
+    # (another thread made the folder between its two looks), and the ':' check refused the folder.
+    import particula.runner as runner
+    if os.name != "nt":
+        assert runner.real_path(str(tmp_path)) == os.path.realpath(str(tmp_path))
+        return
+    bs = chr(92)
+    long = bs * 2 + "?" + bs
+    plain = os.path.realpath(str(tmp_path / "new" / "run"))
+    monkeypatch.setattr(runner.os.path, "realpath", lambda p: long + plain)
+    assert runner.real_path(str(tmp_path / "new" / "run")) == plain
+    assert runner.ambiguous_part(runner.real_path(str(tmp_path / "new" / "run"))) is None
+    assert runner.real_path(long + plain) == long + plain            # given with the prefix: kept
+    monkeypatch.setattr(runner.os.path, "realpath", lambda p: long + "UNC" + bs + "server" + bs + "share" + bs + "x")
+    assert runner.real_path("anything") == bs * 2 + "server" + bs + "share" + bs + "x"
+    monkeypatch.undo()
+    r = run(sys.executable, Params.template(), str(tmp_path / "new" / "run"), timeout=60)
+    assert r.exit_code not in (None, 0)                               # the stand-in program ran

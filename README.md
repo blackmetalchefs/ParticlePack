@@ -253,13 +253,20 @@ is refused (exit 2); the report says so. With `width_coarse` fixed in the card t
 
 **Contact physics.** `[contact]` takes `rolling_resistance`, a cohesion (`cohesion` in simulation
 units, `surface_energy_J_m2`, or `hamaker_J`), `cohesion_range` and `max_angular_velocity`. The
-program refuses cohesion too strong for its time step (the cohesion step ratio of the smallest
-grain above 0.5, which is a Bond number of about 20 at the default step and range; every Bond
-number the tool prints is for a grain on a flat wall, twice that of an equal pair). Real fines have
-Bond numbers of hundreds, so the tool first lowers `Fixed Delta Time` down to `time_step_floor` (0.0025
-by default: up to 16 times more cohesion for about 4 times the run time) and then, if that is not
-enough, caps the cohesion and writes the Bond numbers asked and run into `choices.txt` and the
-report (`cohesion_over_limit = "refuse"` stops instead). It never changes `Cohesion Range`.
+program refuses cohesion with Polyhedron grains, so a card with cohesion and a polyhedron powder
+fails `card check`: give that powder `shape = "clump"`, or run without cohesion. The program also
+refuses cohesion too strong for its time step. Each powder is held to the limit of its grain type:
+the cohesion step ratio of its smallest grain may be at most 0.5 for spheres (a Bond number of
+about 20 at the default step and range) and 0.05 for clumps (about 2), and 0.005 for every type
+when anything has a Bounciness above 0. Every Bond number the tool prints is for a grain on a flat
+wall, twice that of an equal pair. Real fines have Bond numbers of hundreds, so the tool first
+lowers `Fixed Delta Time` until every powder is at or under 0.9 of its own limit, down to
+`time_step_floor` (0.0025 by default: up to 16 times more cohesion for about 4 times the run time),
+and then, if that is not enough, caps the cohesion. `choices.txt` and the report name the powder
+that sets the step or the cap and its limit, and give the Bond numbers asked and run
+(`cohesion_over_limit = "refuse"` stops instead). Sticky clumps reach the cap much earlier than
+spheres of the same size: about a tenth of the cohesion at the same step. The tool never changes
+`Cohesion Range`.
 Rolling resistance acts on Sphere grains only: `card check` names the Polyhedron and Clump powders
 that get none, and with no Sphere powder it counts as off. With rolling resistance (on spheres) or
 cohesion on the tool raises Max Angular Velocity above the prefabs' 7 rad/s so the finest grain can
@@ -272,10 +279,33 @@ as ASTM B527 and ISO 3953 tap until the volume no longer changes; `taps` is then
 (200 by default), and `plateau_window` (10) and `plateau_change` (0.002) set the rule. A seed that
 hits the tap limit first is reported, and its tapped density is a lower bound.
 
+**Starting-point contact settings.** Contact physics is off by default, because there is no
+measured apparent (poured) density to check the poured state against: with it on, the poured
+state comes out several points looser, while the tapped state barely moves. Two sets from a
+calibration against published packing data are a place to start, no more:
+
+- *Set A, free-flowing atomised powder:* `rolling_resistance = 0.1`, `surface_energy_J_m2 =
+  0.0001`, `plateau = true`, `taps = 150`. On monosized and narrow-cut spheres it gives a poured
+  core of 57 to 60 % and a Hausner ratio of 1.04 to 1.06, the range two published studies report for
+  gas- and plasma-atomised Ti-6Al-4V. It has not been checked against a measured apparent density,
+  and it does not bring the tool's tap densities closer to measured ones.
+- *Set B, fine cohesive powder:* `rolling_resistance = 0.3`, `surface_energy_J_m2 = 0.00064`,
+  `time_step_floor = 0.005`, `taps = 200`. The evidence is weak: the step-ratio cap leaves real
+  fines far less sticky than they are, and the set is untested on clumps (where the cap bites
+  ten times harder).
+
+With cohesion on, or with more than 3000 grains, the card raises `Settle Max Time` to 60
+simulated seconds, since sticky packs creep and large packs missed 30 s in tests. A value in
+`[parameters]` wins. Results at different time steps agree only to about one point of packing.
+
 `card check` prints every automatic choice, every warning and a run-time estimate before anything
-runs. The estimate was measured on one computer and can be a factor of 2 off. It is never below the
-step count: the program runs at most Target Frame Rate x Time Scale (30 x 5 = 150) physics steps per
-wall second, so a small pack at a short time step still takes minutes.
+runs. The estimate counts physics steps (simulated time / `Fixed Delta Time`) and multiplies them by
+the measured wall cost of one step for the pack size, with factors for the grain shapes and the
+contact physics (rolling resistance on spheres costs the most, about 5 times). It was measured on
+one computer with each run on one job worker and can be a factor of 2 off. The batch program has no
+frame-rate cap, so `Target Frame Rate` does not change it; a short time step still costs in
+proportion. All seeds run at once by default (`[run] parallel`, at most 8): with one job worker per
+run, runs at once barely slow each other.
 
 #### Worked examples
 
@@ -322,7 +352,7 @@ weight_percent = 30
 [run]
 mode = "pour+tap"
 plateau = true
-max_grains = 1500          # a quick first look; leave it out for the default 4000
+max_grains = 1500          # a quick first look; leave it out for the default 12000
 ```
 
 ```
@@ -332,8 +362,8 @@ python -m particula card run blend.toml --exe /path/to/Particula.x86_64
 
 `card check` says the coarse diameter is the blend's volume D90, 82 um, which becomes one
 simulation unit, and that 1500 grains fill a container only 5.8 coarse diameters wide (a warning:
-leave `max_grains` out for 8). On the test build, with the computer shared with other runs, the
-three seeds took 22 to 24 minutes each (`card check` said about 10). The report used the whole pack (the narrow container leaves
+leave `max_grains` out for 8). With one job worker per run, the three seeds at once and the
+computer shared with other runs, they took 1.6 to 1.8 minutes each (`card check` said about 3). The report used the whole pack (the narrow container leaves
 no core wide enough), gave a poured fraction of 58.1 % +/- 1.2 and a tapped one of 59.8 % +/- 0.4,
 a Hausner ratio of 1.03 +/- 0.02; every seed settled before and after tapping and reached the
 plateau (after 23 to 33 taps).
@@ -362,8 +392,8 @@ No `rolling_resistance` here: it acts on Sphere grains only, so on polyhedra it 
 Elongation = 1.5), the statistics it came from and the warning that the map from outlines to 3D
 shapes is rough; the longest grain (about 3.0 units, an estimate from 6000 drawn shapes) is more
 than half of the 5.9 coarse diameters that 1500 grains allow, so the tool widens the container to 6.1
-and says so. On the test build, with up to ten runs sharing the computer, the seeds took about 44
-minutes each (`card check` said about 14 on a quieter computer). Every seed settled and reached the
+and says so. With one job worker per run, the three seeds at once and other runs sharing the
+computer, the seeds took 3.6 to 3.9 minutes each (`card check` said about 4.5). Every seed settled and reached the
 plateau (after 49 to 55 taps); the report (core) gave poured 60.4 % +/- 0.9, tapped 64.6 % +/- 0.4
 (whole pack 49.6 % and 56.1 %), Hausner ratio 1.07 +/- 0.02. The packing fractions are from the
 polyhedra's true volumes (`Shapes.json`). The largest outer radius the program drew was 1.18 to 1.40
@@ -397,22 +427,26 @@ rolling_resistance = 0.1
 
 This card is kept small (about 400 grains, a narrow 45 to 106 um blend, at most 60 taps) so it
 finishes in minutes; it shows the steps, not a tap density to quote. `card check` shows the
-ladder: the 49 um satellited grains have a cohesion step ratio of 1.06 at the default step, so
-`Fixed Delta Time` is lowered to 0.0065 (about 1.5 times the run time) and the cohesion is run as
-asked (Bond number, grain on a flat wall, 43 for the finest class and 11 for the coarsest). It warns
-that rolling resistance reaches only the atomised spheres, makes the container taller for a loose
-sticky pour (packing 0.30), and raises Max Angular Velocity to 67 rad/s. `card check` estimates
-about 8 minutes a seed; on the test build, with other runs sharing the computer, the seeds took 8 to
-14 minutes. The report used the whole pack (the narrow container leaves no core wide enough):
-poured 40.2 % +/- 0.5, tapped 48.1 % +/- 0.3, Hausner ratio 1.20 +/- 0.02. Every seed hit the 60-tap
-limit before the plateau, so the report marks the tapped values as lower bounds (the tap curve was
-still rising). The program's cohesion step ratio was 0.45, as planned, and the largest clump it drew
-had an outer radius of 0.82 against the tool's estimate of 0.88.
+ladder, powder by powder. The 49 um grains of both powders have a cohesion step ratio of 1.06 at the
+default step. For the atomised spheres (limit 0.5) a step of 0.0065 would do, but the satellited
+clumps are held to 0.05, so `Fixed Delta Time` goes down to the floor, 0.0025 (about 4 times the run
+time), and even there the clumps need the cohesion capped, at 67.5 % of the value asked. Bond number
+(grain on a flat wall) asked -> run: 43 -> 29 for the finest class, 11 -> 7.3 for the coarsest;
+every size is still sticky, only less so. `choices.txt` names the satellited powder as the one that
+sets both the step and the cap. It also warns that rolling resistance reaches only the atomised
+spheres, makes the container taller for a loose sticky pour (packing 0.30), and raises Max Angular
+Velocity to 67 rad/s. `card check` estimates about 13 minutes a seed; with one job worker per run,
+3 seeds at once and other runs sharing the computer, the seeds took 6.2 to 6.6 minutes. The report
+used the whole pack (the narrow container leaves no core wide enough): poured 43.8 % +/- 0.7,
+tapped 49.3 % +/- 0.1, Hausner ratio 1.13 +/- 0.02. Every seed hit the 60-tap limit before the
+plateau, so the report marks the tapped values as lower bounds. The program's cohesion step ratio
+was 0.0449 of its limit 0.05, as planned, and the largest clump it drew had an outer radius of 0.81
+to 0.82 against the tool's estimate of 0.88.
 
 A fine sticky powder (for example 10 % of 15 to 45 um fines) needs the time-step floor 0.0025 and a
-capped cohesion, and many more taps: at 1500 grains such a card took about 30 minutes to pour and
-settle and 40 seconds a tap on the test build, and was still densifying after 26 taps. Start such a
-run before leaving for the day.
+capped cohesion, and many more taps: on an earlier build (before one job worker per run) a 1500-grain
+card of spheres was still densifying after 26 taps. Read the estimate of `card check` first; at the
+floor step every simulated second costs 4 times as many physics steps.
 
 ### Building
 

@@ -236,7 +236,7 @@ as written in the file; then `PDF Multiplier` multiplies and `PDF Offset` is add
 | Module | Holds |
 |---|---|
 | `params.py` | Read, edit and write parameter files; find duplicate keys |
-| `runner.py` | Run the program with a time limit; parse `PARTICULA` log lines; return exit code, events and output paths. Before a run it deletes Results.dat, Results_poured.dat and RunInfo.json from the save folder; `saved` is true only for exit 0 with Results.dat present; `poured_saved` reports Results_poured.dat. Before writing or deleting anything it resolves the save folder, the PSD folder and the PSD files and raises ValueError unless each is strictly inside the work folder |
+| `runner.py` | Run the program with a time limit and one job worker thread (`workers`); parse `PARTICULA` log lines; return exit code, events and output paths. Before a run it deletes Results.dat, Results_poured.dat and RunInfo.json from the save folder; `saved` is true only for exit 0 with Results.dat present; `poured_saved` reports Results_poured.dat. Before writing or deleting anything it resolves the save folder, the PSD folder and the PSD files and raises ValueError unless each is strictly inside the work folder |
 | `results.py` | Read Results.dat and RunInfo.json; container geometry (from RunInfo, or inferred for 1.3 output). Loading a pack adds notes for `overfilled`, `settled: false`, lost grains, and for a poured pack; a null container field in RunInfo.json is an error naming the field |
 | `density.py` | Packing fraction: whole pack, height slices, core region away from the walls |
 | `psd.py` | Build PSD files from sieve-cut weight fractions and measured diameters; unit conversion |
@@ -398,23 +398,45 @@ gives Results.dat axes. The Python tools read it for the true shapes (`shapes.py
 | `physical.py` | Convert physical values (microns, kg/m3, a Hamaker constant or surface energy) to simulation units and back |
 
 A powder card is a TOML file: `title`, `library`, one `[[powder]]` table per powder (`name` from
-the library or `file`, `weight_percent`, `density_g_cm3`, `label`, import options), `[run]`
-(`mode` = `pour` or `pour+tap`, and the overrides `seeds`, `taps`, `tap_height_coarse`, `plateau`,
-`friction`, `unit_um`, `width_coarse`, `height_coarse`, `grains`, `max_grains`,
-`max_fines_cut_percent`, `parallel`, `timeout_minutes`), `[contact]` (`rolling_resistance`, and
-`cohesion` or `surface_energy_J_m2` with `adhesion_model` or `hamaker_J` with `separation_nm`, and
-`cohesion_range`), and `[parameters]` (parameter-file keys; `Grain <setting>` applies to every
-grain group). An unknown key is an error naming the nearest valid key; weights must sum to
-100 within 0.5. Until irregular grains are connected, a card refuses grain types other than Sphere.
+the library or `file`, `weight_percent`, `density_g_cm3`, `label`, import options, and the grain
+shape: `shape` = `sphere`, `polyhedron` or `clump` with `shape_settings` (the settings of 9.3), or
+`shape_file`, or `shape_from` image measurements: aspect ratio, circularity, solidity), `[run]` (`mode` = `pour` or `pour+tap`, and
+the overrides `seeds`, `taps`, `tap_height_coarse`, `plateau`, `plateau_window`, `plateau_change`,
+`friction`, `unit_um`, `width_coarse`, `height_coarse`, `poured_packing`, `grains`, `max_grains`,
+`max_fines_cut_percent`, `parallel`, `timeout_minutes`), `[contact]` (`rolling_resistance`;
+`cohesion`, or `surface_energy_J_m2` with `adhesion_model`, or `hamaker_J` with `separation_nm`;
+`cohesion_range`, `max_angular_velocity`, `time_step_floor`, `cohesion_over_limit`), and
+`[parameters]` (parameter-file keys; `Grain <setting>` applies to every grain group). An unknown
+key is an error naming the nearest valid key; weights must sum to 100 within 0.5.
 
 Automatic choices, each written to `choices.txt` with the key that overrides it: the coarse
 diameter is the blend's volume-weighted D90; one simulation unit is that diameter; the cylinder is
 8 coarse diameters wide and the pack 6 tall; the grain count fills that volume at a packing of
-0.6; when that exceeds `max_grains` (4000) the container is narrowed to no less than 5 coarse
+0.6; when that exceeds `max_grains` (12000) the container is narrowed to no less than 5 coarse
 diameters, then the finest sizes are cut (up to 5 % of the volume), then the container is narrowed
-to no less than 3, and below that the card is refused; 3 seeds (5 when fewer than 50 grains are
-coarser than the volume D50); 50 taps of one coarse diameter; friction 0.5. Cutting fines changes
-the blend, so the report prints the weight split actually run beside the card's.
+to no less than 3, and below that the card is refused; a container at least twice as wide as the
+longest Polyhedron or Clump grain; 3 seeds (5 when fewer than 50 grains are coarser than the volume
+D50), all run at once (at most 8); 50 taps of one coarse diameter, or with `plateau = true` tapping
+to the plateau of 9.2 with at most 200; friction 0.5. Cutting fines changes the blend, so the
+report prints the weight split actually run beside the card's.
+
+Contact settings in a card: rolling resistance acts on sphere powders only, and the card says so
+when a powder has another shape. A card refuses cohesion with a Polyhedron powder (give it
+`shape = "clump"` or run without cohesion). Each group's cohesion step-ratio target is 0.9 x the
+limit of its grain type (9.1). Above it the tool lowers `Fixed Delta Time`, no lower than
+`time_step_floor` (0.0025), holding the rain rate of the default step, and then caps the cohesion
+until every group passes (`cohesion_over_limit = "refuse"` refuses instead); it names the binding
+group, writes down the Bond numbers asked and run, and its planned ratio and limit are that
+group's, as RunInfo.json reports them. With cohesion on the container is made taller for a looser
+pour. `Settle Max Time` is 60 with cohesion on or with more than 3000 grains (sticky packs creep and
+large packs settle slowly after tapping). Contact physics is off unless the card asks for it.
+
+The run-time estimate counts physics steps (simulated time / `Fixed Delta Time`) x a measured wall
+cost per step for the pack size, with factors for grain shape and contact physics (one job worker
+per run, no frame-rate cap). The time limit of a run is the longest of 10 minutes + 1 s per grain,
+4 x the estimate, 2 x the estimate with every tap allowed, and 1.5 x the estimate with every tap
+allowed and every settle phase lasting `Settle Max Time`. An estimate above 2 hours per seed is a
+warning that names what drives it.
 
 A run folder holds `card.toml`, `choices.txt` and `choices.json`, `blend.csv`, `PDFs/`,
 `Parameters.txt`, one `seed_<n>/` folder per seed, and `report.txt`, `report.json` and `seeds.csv`.

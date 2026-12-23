@@ -118,6 +118,22 @@ def ambiguous_part(value: str) -> str | None:
     return None
 
 
+_LONG = "\\\\?\\"            # the Windows prefix \\?\ of a path taken literally
+_LONG_UNC = "\\\\?\\UNC\\"
+
+
+def real_path(path: str) -> str:
+    """os.path.realpath without the Windows prefix \\\\?\\ it can leave behind. realpath strips the
+    prefix only after it resolves the bare path a second time with the same outcome; when another
+    thread or process creates the folder (or its parent) between the two, the outcomes differ and
+    the prefix stays, and a ':' check then refuses the path. Seen when eight runs were started at
+    the same moment in new folders. A path given with the prefix keeps it."""
+    full = os.path.realpath(path)
+    if os.name == "nt" and full.startswith(_LONG) and not str(path).startswith(_LONG):
+        full = "\\\\" + full[len(_LONG_UNC):] if full.startswith(_LONG_UNC) else full[len(_LONG):]
+    return full
+
+
 def _strictly_inside(child: str, parent: str) -> bool:
     c, p = os.path.normcase(child), os.path.normcase(parent)
     prefix = p if p.endswith(os.sep) else p + os.sep
@@ -133,7 +149,7 @@ def resolve_inside(base: str, value: str, what: str, suffix: str = "") -> str:
     if bad is not None:
         raise ValueError(f"{what} = {value!r}: {bad!r} ends in a dot or a space, holds '~' and a "
                          "digit, or holds a ':' that is not a drive letter's; the program refuses it")
-    full = os.path.realpath(os.path.join(base, value + suffix))
+    full = real_path(os.path.join(base, value + suffix))
     if not _strictly_inside(full, base):
         raise ValueError(f"{what} = {value!r} resolves to {full}, which is not inside {base}")
     return full
@@ -167,7 +183,7 @@ def run(exe: str, params: Params | str, workdir: str, *, psd: dict | None = None
     exe = os.path.abspath(exe)
     p = params if isinstance(params, Params) else Params.load(params)
     # Every path checked before anything is written or deleted (ValueError leaves the disk as it was)
-    workdir = os.path.realpath(os.path.abspath(workdir))
+    workdir = real_path(os.path.abspath(workdir))
     bad = ambiguous_part(workdir)
     if bad is not None:
         raise ValueError(f"work folder {workdir!r}: {bad!r} is a name part the program refuses")

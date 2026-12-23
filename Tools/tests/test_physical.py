@@ -128,6 +128,13 @@ def test_the_limit_is_a_pair_bond_number_of_about_10_at_the_defaults(d, rho):
 
 def test_limits_and_spin():
     assert ph.step_ratio_limit(False) == 0.5 and ph.step_ratio_limit(True) == 0.005
+    # by grain type (the program's TypeLimit): Clump 0.05, every other type 0.5; bouncy 0.005 for all
+    assert ph.step_ratio_limit(False, "Clump") == 0.05 and ph.step_ratio_limit(True, "Clump") == 0.005
+    assert ph.step_ratio_limit(False, "Polyhedron") == 0.5 and ph.step_ratio_limit(False, "Sphere") == 0.5
+    # the Clump limit at dt 0.01, delta 0.02 is a grain-on-wall Bond number of 0.05 x 0.02 / (9.81 x
+    # 1e-4) x 2 = 2.0387
+    C = ph.max_cohesion_for_step(0.05, 0.5, 4000.0, 0.01, 0.02)
+    assert ph.bond_number(C, 0.5, 4000.0) == pytest.approx(2.0387, rel=1e-4)
     # free fall from 10 units: sqrt(2 x 9.81 x 10) = 14.007; rolling at 2 units/s, d 0.5: 8 rad/s
     assert ph.free_fall_speed(10.0) == pytest.approx(math.sqrt(196.2), rel=TOL)
     assert ph.rolling_spin(2.0, 0.5) == pytest.approx(8.0, rel=TOL)

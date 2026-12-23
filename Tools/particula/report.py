@@ -24,7 +24,8 @@ Hausner ratio always compare the same region.
 - Hausner ratio = tapped density / poured density, per seed;
 - from RunInfo.json: grains requested, saved and lost, settled, overfilled, and when the build
   writes them (spec 9.1, 9.2) poured_fraction, final_fraction, taps_done, tap_plateau_reached,
-  cohesion_step_ratio and poured_settled; TapCurve.csv when present.
+  cohesion_step_ratio and cohesion_step_limit (both of the binding group, the one with the largest
+  ratio / limit; older builds leave the limit out) and poured_settled; TapCurve.csv when present.
 Per seed and overall the report says whether the poured state settled (`poured_settled`, or
 `settled` in a pour-only run; "not reported" by a build without the field) and whether the final
 state settled (`settled`), whether tapping reached the plateau or hit the tap limit (then the tapped
@@ -211,8 +212,8 @@ def build(folder: str) -> dict:
                 info = json.load(fh)
         for k in ("requested_grains", "saved_grains", "lost_grains", "settled", "overfilled",
                   "taps_done", "tap_plateau_reached", "poured_fraction", "final_fraction",
-                  "cohesion_step_ratio", "poured_settled"):
-            row[k] = None if info is None else info.get(k)
+                  "cohesion_step_ratio", "cohesion_step_limit", "poured_settled"):
+            row[k] = None if info is None else info.get(k)   # absent in older builds: None
         # poured and final state settled: in a pour-only run the final state is the poured one
         row["final_settled"] = row["settled"]
         if not tapped:
@@ -308,6 +309,7 @@ def build(folder: str) -> dict:
     summary["poured_settled"] = [r["poured_settled"] for r in ok]
     summary["final_settled"] = [r["final_settled"] for r in ok]
     summary["cohesion_step_ratio"] = [r["cohesion_step_ratio"] for r in ok]
+    summary["cohesion_step_limit"] = [r.get("cohesion_step_limit") for r in ok]
     shapes_run = sorted({t for r in ok for st in states if r.get(st) for t in r[st]["shape_types"]})
     summary["shape_types"] = shapes_run
     summary["true_shapes"] = any(r[st]["true_shapes"] for r in ok for st in states if r.get(st))
@@ -452,7 +454,7 @@ def text(rep: dict) -> str:
     if s.get("true_shapes"):
         L.append("  packing fractions of the Polyhedron and Clump grains are from their true shapes (Shapes.json); "
                  "every grain has the volume of the sphere of its PSD diameter")
-    L += _contact_text(st.get("contact") or {}, s.get("cohesion_step_ratio") or [], st)
+    L += _contact_text(st.get("contact") or {}, s.get("cohesion_step_ratio") or [], st, s.get("cohesion_step_limit") or [])
     L.append(f"  parameters: {st['parameters_file']}")
     curve = s.get("tap_curve")
     if curve:
@@ -485,7 +487,7 @@ def _shape_text(g):
     return f"{sh['type']} ({sh.get('parameters', '')})" + (" suggested from outline statistics" if sh.get("suggested") else "")
 
 
-def _contact_text(ct, ratios, st):
+def _contact_text(ct, ratios, st, limits=()):
     if not ct:
         return []
     out = []
@@ -495,8 +497,11 @@ def _contact_text(ct, ratios, st):
                    + (f" (CAPPED at {run / asked * 100:.3g} % of the value asked: see choices.txt)" if ct.get("capped") else "")
                    + f"; cohesion range {ct.get('cohesion_range', 0.02):g}")
         planned = ct.get("step_ratio")
-        got = ", ".join("-" if x is None else f"{x:.3g}" for x in ratios)
-        out.append(f"  cohesion step ratio: planned {planned:.3g} (limit {ct.get('step_ratio_limit', 0.5):g}); "
+        limits = list(limits) + [None] * (len(ratios) - len(limits))
+        got = ", ".join("-" if x is None else f"{x:.3g}" + ("" if lim is None else f" of {lim:g}")
+                        for x, lim in zip(ratios, limits))
+        bind = (f", {ct['binding_group']}, the group nearest its own limit" if ct.get("binding_group") else "")
+        out.append(f"  cohesion step ratio: planned {planned:.3g} (limit {ct.get('step_ratio_limit', 0.5):g}{bind}); "
                    f"the program's per seed: {got}")
         if ct.get("bond"):
             b = ct["bond"]
@@ -515,7 +520,10 @@ def _contact_text(ct, ratios, st):
         out.append(f"  rolling resistance: {rr:g}" if rr else "  rolling resistance: none")
     dt = ct.get("time_step", st.get("time_step") or 0.01)
     out.append(f"  Fixed Delta Time {dt:g}" + (f" (lowered from {ct.get('time_step_default', 0.01):g} for the cohesion)"
-                                              if dt < ct.get("time_step_default", 0.01) and not ct.get("time_step_given") else ""))
+                                              if dt < ct.get("time_step_default", 0.01) and not ct.get("time_step_given") else "")
+               + ("; results at different time steps are not comparable to better than about 1 point of packing "
+                  "(halving the step moved a tapped fraction by 1.2 points at the same Bond number)"
+                  if dt != ct.get("time_step_default", 0.01) else ""))
     w = ct.get("max_angular_velocity")
     out.append(f"  Max Angular Velocity {w:g} rad/s" if w else "  Max Angular Velocity: the prefabs' 7 rad/s")
     return out
@@ -543,7 +551,7 @@ def write(rep: dict, folder: str):
             "tapped_fraction", "tapped_density_g_cm3", "hausner", "poured_core_fraction",
             "poured_whole_fraction", "tapped_core_fraction", "tapped_whole_fraction",
             "solid_density_g_cm3", "taps_done", "tap_plateau_reached", "tap_state", "poured_settled",
-            "final_settled", "cohesion_step_ratio", "program_poured_fraction", "program_final_fraction"]
+            "final_settled", "cohesion_step_ratio", "cohesion_step_limit", "program_poured_fraction", "program_final_fraction"]
     with open(os.path.join(folder, "seeds.csv"), "w", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh, lineterminator="\n")
         w.writerow(cols)
@@ -556,7 +564,7 @@ def write(rep: dict, folder: str):
                         po.get("whole_fraction"), ta.get("core_fraction"), ta.get("whole_fraction"),
                         (ta or po).get("solid_density_g_cm3"), r["taps_done"], r["tap_plateau_reached"],
                         r.get("tap_state"), r.get("poured_settled"), r.get("final_settled"),
-                        r.get("cohesion_step_ratio"), r.get("poured_fraction"), r.get("final_fraction")])
+                        r.get("cohesion_step_ratio"), r.get("cohesion_step_limit"), r.get("poured_fraction"), r.get("final_fraction")])
 
 
 def main(argv=None) -> int:

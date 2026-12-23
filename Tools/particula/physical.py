@@ -155,20 +155,31 @@ def lift_mm_in_diameters(lift_mm, coarse_um):
 # -- the cohesion step limit (spec 9.1) ---------------------------------------------------------
 # The program applies cohesion once per physics step, so it refuses a run whose cohesion step ratio
 #     s = (C R* / m) dt^2 / Cohesion Range
-# for an equal pair of the smallest grain (R* = R / 2 with R = d / 2 the equal-volume radius, m the
-# grain's mass) is above 0.5, or above 0.005 when anything has a Bounciness above 0. With the true
-# sphere mass m = rho pi d^3 / 6:
+# for an equal pair of the smallest grain of a group (R* = R / 2 with R = d / 2 the equal-volume radius,
+# m the grain's mass) is above the limit of the group's grain type: 0.05 for Clump grains (a pull
+# on a member sphere off the line of centres turns the clump, and that turn over the explicit step
+# gains energy: stable to 0.1 by the program's tests, half of it in the code),
+# 0.5 for every other type, and 0.005 for every type when anything has a Bounciness above 0.
+# Cohesion with Polyhedron grains is refused outright (exit 2). With the true sphere mass
+# m = rho pi d^3 / 6:
 #     s = (C d / 4) dt^2 / (m delta) = 3 C dt^2 / (2 pi rho d^2 delta).
 # The pair's Bond number C R* / (m g) is s delta / (g dt^2): at dt = 0.01 and delta = 0.02 that is
 # 20.4 s, so the limit 0.5 is a pair Bond number of 10.2 (a grain-on-wall Bond number, `bond_number`,
-# of 20.4). s falls as dt^2, so halving the time step allows four times the cohesion.
+# of 20.4) and the Clump limit 0.05 a grain-on-wall Bond number of 2.04. s falls as dt^2, so halving
+# the time step allows four times the cohesion.
+# The program's ContactPhysics.MaxStepRatio, MaxStepRatioClump and MaxStepRatioBouncy: each number
+# lives only here, so a change in the program is one edit.
 STEP_RATIO_LIMIT = 0.5
+STEP_RATIO_LIMIT_CLUMP = 0.05
 STEP_RATIO_LIMIT_BOUNCY = 0.005
 
 
-def step_ratio_limit(bouncy: bool) -> float:
-    """The largest cohesion step ratio the program runs: 0.5, or 0.005 with any Bounciness above 0."""
-    return STEP_RATIO_LIMIT_BOUNCY if bouncy else STEP_RATIO_LIMIT
+def step_ratio_limit(bouncy: bool, grain_type: str = "Sphere") -> float:
+    """The largest cohesion step ratio the program runs for a group of `grain_type`: 0.05 for Clump,
+    0.5 for any other type, and 0.005 for every type with any Bounciness above 0."""
+    if bouncy:
+        return STEP_RATIO_LIMIT_BOUNCY
+    return STEP_RATIO_LIMIT_CLUMP if grain_type == "Clump" else STEP_RATIO_LIMIT
 
 
 def sphere_mass(d, rho):

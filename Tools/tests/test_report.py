@@ -1,5 +1,6 @@
 """Tests for particula.report on small synthetic run folders (made-up Results.dat and RunInfo.json,
 no program needed). Expected values are worked out by hand in the comments."""
+import csv
 import json
 import math
 import os
@@ -318,7 +319,27 @@ def test_contact_settings_run_against_asked(tmp_path):
     assert f"cohesion: asked 1e+08, run {run:.4g} simulation units (CAPPED" in txt
     assert "the program's per seed: 0.46, 0.46" in txt and "rolling resistance: 0.1" in txt
     assert f"Fixed Delta Time {plan.time_step:g} (lowered from 0.01" in txt
+    assert "not comparable to better than about 1 point" in txt
     assert "Max Angular Velocity" in txt and "Bond number (grain on a flat wall) asked -> run" in txt
+
+
+def test_cohesion_step_limit_is_shown_beside_the_ratio(tmp_path):
+    """A build that writes cohesion_step_limit (the binding group's limit, 0.5 for spheres)
+    has it beside each seed's ratio, "0.46 of 0.5", in report.txt, report.json and seeds.csv; a seed
+    whose RunInfo.json has no such field (an older build) still loads and shows the ratio alone."""
+    folder, plan = planned_folder(tmp_path, "taps = 5\n[contact]\ncohesion = 1e8\n")
+    info_file(folder, 1, taps_done=5, cohesion_step_ratio=0.46, cohesion_step_limit=0.5)
+    info_file(folder, 2, taps_done=5, cohesion_step_ratio=0.46)
+    rep = R.build(folder)
+    assert rep["summary"]["cohesion_step_limit"] == [0.5, None]
+    txt = R.text(rep)
+    assert "the program's per seed: 0.46 of 0.5, 0.46" in txt
+    # the plan's ratio and limit are the binding group's, the one the program reports, and it is named
+    ct = plan.contact
+    assert f"planned {ct['step_ratio']:.3g} (limit 0.5, p, the group nearest its own limit)" in txt
+    R.write(rep, folder)
+    rows = list(csv.DictReader(open(os.path.join(folder, "seeds.csv"), encoding="utf-8")))
+    assert [r["cohesion_step_limit"] for r in rows] == ["0.5", ""]
 
 
 def test_polyhedron_and_clump_packs_are_measured_by_their_true_shapes(tmp_path):
