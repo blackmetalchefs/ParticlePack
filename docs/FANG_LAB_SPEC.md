@@ -222,50 +222,102 @@ Tests that open a window are skipped when `PARTICULA_NO_WINDOW=1`, or on Linux w
 `WAYLAND_DISPLAY`. `Tools/requirements.txt` lists the Python requirements.
 No lab measurement data goes in this repository: tests use made-up data.
 
-## 9. In progress: tap-density physics, powder cards, irregular grains
-
-This section fixes the NAMES that three pieces of work in progress share, so they fit together.
-Behaviour described here is a target until the work is merged; the sections above describe what
-the program does today.
+## 9. Tap-density physics, powder cards, irregular grains
 
 ### 9.1 Contact Parameters (new section of the parameter file)
 
 Version 1.3's physics has sliding friction and bounciness only. Real powder pours looser than
-that model does, because grains also resist rolling and fine grains stick to each other.
+that model does, because grains also resist rolling and fine grains stick to each other. Every key
+is optional, and with all of them at their defaults a run is computed exactly as without them.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| Rolling Resistance | number | 0 | Coefficient of rolling resistance between touching grains and between a grain and the container: a torque opposing rolling, of size coefficient x reduced radius x normal force. 0 gives the 1.3 behaviour |
-| Cohesion | number | 0 | Attraction between two touching grains: pull-off force divided by their reduced radius R1 R2 / (R1 + R2), in simulation force per simulation length (grain against a flat wall: reduced radius = R). 0 gives the 1.3 behaviour |
-| Cohesion Range | number | 0.02 | Gap between two grain surfaces, in simulation units, over which the attraction falls to zero |
+| Rolling Resistance | number | 0 | Coefficient of rolling resistance: a torque opposing rolling, of size coefficient x reduced radius x normal force. Must not be negative |
+| Cohesion | number | 0 | Attraction between two touching grains: pull-off force divided by their reduced radius R1 R2 / (R1 + R2), in simulation force per simulation length (grain against a flat wall: reduced radius = R). Must not be negative |
+| Cohesion Range | number | 0.02 | Gap between two grain surfaces, in simulation units, over which the attraction falls linearly to zero. Must be above 0 |
+| Max Angular Velocity | number | 7 | The fastest a grain may spin, in rad per simulated second (the grain prefabs' value). A fine grain rolling freely needs more: a grain of diameter d rolling at speed v spins at 2 v / d. Must be above 0 |
 
 Because weight grows with size cubed and the attraction with size, the same `Cohesion` makes fine
 grains sticky and leaves coarse grains free-flowing: the ratio of the two (the Bond number) is what
 the value sets. The Python tools convert a physical value to simulation units (section 9.4).
+
+Rolling resistance acts on Sphere grains of uniform scale only: their contacts with each other,
+with the walls and with cemented grains. Other grain types and stretched spheres get none (their
+shape already resists rolling), and a start-up line names each such group. A contact whose rolling
+speed at the surface is below 0.001 units/s gets no rolling impulse, and grains the engine has put
+to sleep are not woken; `Sleep Threshold` does not switch rolling resistance off. Cohesion acts on
+every grain type, grain to grain and grain to floor, wall and closed lid.
+
+Cohesion is applied once per physics step, so it has a stability limit. The cohesion step ratio is
+(C R* / m) dt^2 / Cohesion Range for an equal pair of the smallest grain of each group (R* = R / 2
+with R the equal-volume radius, m the grain's mass, dt `Fixed Delta Time`), the largest over the
+groups; at the default time step and range it is about the pair's Bond number / 20. Above 0.5, or
+above 0.005 when the container or any grain group has a Bounciness above 0, the run is refused with
+exit 2 before the save folder is touched, and the message names the highest Cohesion, the largest
+Fixed Delta Time and the smallest Cohesion Range that pass. RunInfo.json holds the ratio as
+`cohesion_step_ratio` (null when Cohesion is 0).
 
 ### 9.2 Tapping to a plateau (additions to Agitation Parameters)
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | Tap Until Plateau | boolean | False | Keep tapping until the packing fraction stops rising; `Tap Count` is then the most taps allowed |
-| Tap Plateau Change | number | 0.002 | The plateau is reached when the packing fraction has risen by less than this fraction of itself over the last `Tap Plateau Window` taps |
-| Tap Plateau Window | integer | 10 | Number of taps the change is measured over |
+| Tap Plateau Change | number | 0.002 | The plateau is reached when the mean packing fraction of the last `Tap Plateau Window` taps exceeds the mean of the window before it by less than this fraction of that earlier mean. Must not be negative |
+| Tap Plateau Window | integer | 10 | Number of taps in each of the two windows. At least 1 |
 
-During tapping the program logs `PARTICULA TAP n=<taps so far> height=<pack height> fraction=<packing fraction>`
-at least once every `Tap Plateau Window` taps and writes `TapCurve.csv` (columns `tap,height,fraction`)
-in the save folder. RunInfo.json gains `poured_fraction`, `final_fraction`, `taps_done` and
-`tap_plateau_reached`. The fractions are whole-container values computed by the program from grain
-volumes and the pack height; the Python tools remain the reference for packing fractions.
+With `Tap Until Plateau = True`, after tap n >= 2 W (W = `Tap Plateau Window`) the run compares the
+mean fraction of taps n-W+1..n with the mean of taps n-2W+1..n-W (tap 0, the poured pack, is in
+neither) and stops tapping when the later mean exceeds the earlier one by less than
+`Tap Plateau Change` x the earlier mean. A pack that has stopped rising or is falling has therefore
+reached the plateau. `Tap Count` < 1 or 2 W > `Tap Count` is refused (exit 2).
+
+Whenever `Tap Count` is above 0 the program measures the pack after the first settle (tap 0) and
+after every tap, when the container is back at rest, logs
+`PARTICULA TAP n=<taps so far> height=<pack height> fraction=<packing fraction>` each time and
+rewrites `TapCurve.csv` (columns `tap,height,fraction`, row 0 the poured pack) in the save folder
+after every tap, so a run stopped while tapping keeps the curve so far. RunInfo.json gains
+`poured_fraction`, `final_fraction` (null when not measured), `taps_done` and `tap_plateau_reached`.
+The fractions are whole-container values computed by the program from grain volumes and the pack
+height by the definition of `density.surface_height` and `density.whole_pack`; for Sphere grains of
+uniform scale the two agree within 0.002. The Python tools remain the reference for packing fractions.
 
 ### 9.3 Grain types
 
-`Bed x Grain y Type` today accepts `Sphere`, `Realistic` (a sphere deformed by noise, convex),
-`Cube` and `DeformedCube`. Planned: `Polyhedron` (an angular convex grain, for fractured or milled
-powder) and `Clump` (several overlapping spheres moving as one grain, for satellites, agglomerates
-and dented shapes). Shape settings go in `Bed x Grain y Parameters` as `Name = value` pairs, as the
-Realistic type's do. Whatever the type, the PSD diameter is the diameter of the sphere of equal
-volume, and Results.dat's `Volume` column is the grain's true volume, so packing fractions can be
-computed for any type.
+`Bed x Grain y Type` accepts `Sphere`, `Realistic` (a sphere deformed by noise, convex), `Cube`,
+`DeformedCube`, `Polyhedron` (an angular convex grain, for fractured or milled powder) and `Clump`
+(several overlapping spheres moving as one grain, for satellites, agglomerates and dented shapes).
+Shape settings go in `Bed x Grain y Parameters` as `Name = value` pairs separated by commas; an
+unknown setting is exit 2.
+
+| Type | Setting | Range (default) | Meaning |
+|---|---|---|---|
+| Polyhedron | Corners | 4 to 129 (20) | Points spread on a sphere; the grain is their convex hull. Fewer corners give a more angular grain |
+| Polyhedron | Elongation | 1 to 10 (1) | Longest axis / middle axis |
+| Polyhedron | Flatness | 1 to 10 (1) | Middle axis / shortest axis |
+| Clump | Spheres | 1 to 64 (2) | Spheres in the clump: one core sphere and the rest satellites spread around it |
+| Clump | SizeRatio | 0.05 to 1 (1) | Satellite radius / core radius |
+| Clump | Spread | 0 to 2, below 1 + SizeRatio (1) | Distance of each satellite's centre from the core's, in core radii |
+| both | Variation | 0 to 1 (0) | How much the shapes of one group differ from each other |
+| both | Shapes | 1 to 200 (50 polyhedra, 20 clumps) | Number of different shapes made for the group; each grain takes one at random |
+| both | File | path inside the project | Shapes from files instead of settings (`;` separates several): rows `x,y,z` (a polyhedron is the hull of the points; at most 255 faces) or `x,y,z,r` (a clump's spheres, every sphere overlapping the rest). The first line is a header only if none of its fields is a number. `File` excludes every other setting and may not lie in the save folder |
+
+Sphere, Realistic, Polyhedron and Clump grains have the volume of a sphere of their PSD diameter;
+Cube and DeformedCube take the PSD diameter as their edge length. Results.dat's `Volume` is the true
+volume of what the engine collides (a Sphere is an exact sphere, not the drawn mesh, which is 2.2 %
+smaller), including the grain's Scale vector, and `Mass` = density x `Volume`. A Clump takes only a
+uniform Scale; a Polyhedron may be stretched.
+
+At start, for every Polyhedron and Clump group, the longest grain (2 x the largest outer radius x
+the largest PSD diameter x the largest Scale axis) must not exceed the container's inner width (the
+narrower one for a box), else exit 2. Above half the width a warning is logged.
+
+When a pack has Polyhedron or Clump grains the save folder holds `Shapes.json` (version 1): each
+shape at unit size (volume pi/6) in the grain's own frame with Unity axes and its centroid at the
+origin (`vertices` and `faces`, or `spheres`), and each grain's shape id. A grain point is
+position + R (scale * p) with scale = (ScaleX, ScaleZ, ScaleY) and R = Unity's
+Euler(RotationEu1, RotationEu3, RotationEu2) (turned about z, then x, then y); swapping y and z then
+gives Results.dat axes. The Python tools read it for the true shapes (`shapes.py`), and
+`results.load_pack` refuses a pack whose RunInfo names such a group when the file is missing.
 
 ### 9.4 Python tools
 
