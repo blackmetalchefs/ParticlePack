@@ -470,17 +470,17 @@ def contains(shape: Shape, p) -> np.ndarray:
 # Shape settings from 2D image statistics
 # ---------------------------------------------------------------------------
 def _spread_on_sphere(n, rng):
-    pts = []
+    """n points on the unit sphere, each the farthest of 12 random candidates from those before."""
+    pts = np.empty((n, 3))
     for i in range(n):
         cand = rng.normal(size=(12 if i else 1, 3))
         cand /= np.linalg.norm(cand, axis=1, keepdims=True)
-        if pts:
-            P = np.asarray(pts)
-            dmin = ((cand[:, None, :] - P[None]) ** 2).sum(-1).min(1)
-            pts.append(cand[np.argmax(dmin)])
+        if i:
+            dmin = ((cand[:, None, :] - pts[None, :i]) ** 2).sum(-1).min(1)
+            pts[i] = cand[np.argmax(dmin)]
         else:
-            pts.append(cand[0])
-    return np.asarray(pts)
+            pts[i] = cand[0]
+    return pts
 
 
 def make_polyhedron(corners=20, elongation=1.0, flatness=1.0, rng=None) -> np.ndarray:
@@ -559,6 +559,7 @@ def projected_stats(kind: str, geom, views: int = 24, pixels: int = 96, rng=0):
 
 
 _TABLE: dict = {}
+POOR_MATCH = 3.0     # suggest_settings: a match above this (in tolerance units) is poor
 
 
 def _table(kind):
@@ -624,8 +625,450 @@ def suggest_settings(aspect, circularity=None, solidity=None) -> dict:
             best, err, got = settings, e, (a, c, s)
     settings = dict(best)
     settings["Variation"] = round(min(1.0, 2 * spread), 2)
+    # values outside what the table covers, and a poor match
+    table = _table("clump" if kind == "Clump" else "poly")
+    warn = []
+    for name, med, k in (("aspect", med_ar, 0), ("circularity", med_c, 1),
+                         ("solidity", med_s if kind == "Clump" else None, 2)):
+        if med is None:
+            continue
+        lo, hi = min(t[1][k] for t in table), max(t[1][k] for t in table)
+        if not lo - 0.01 <= med <= hi + 0.01:
+            warn.append(f"median {name} {med:.3g} is outside the {kind} table's {lo:.3g} to {hi:.3g}: the nearest "
+                        f"shape was used, whose outlines give {name} {got[k]:.3g}")
+    if np.sqrt(err) > POOR_MATCH:
+        warn.append(f"the closest {kind} in the table matches poorly ({np.sqrt(err):.3g}, 0 is exact, above "
+                    f"{POOR_MATCH:g}): give shape_settings yourself, or a shape file")
     text = ", ".join(f"{k} = {v:g}" for k, v in settings.items())
     notes.append(f"the suggested shape's outlines give median aspect {got[0]:.3g}, circularity "
                  f"{got[1]:.3g}, solidity {got[2]:.3g}")
     return {"type": kind, "settings": settings, "parameters": text, "match": float(np.sqrt(err)),
-            "notes": notes}
+            "notes": notes, "warnings": warn}
+
+
+# ---------------------------------------------------------------------------
+# Shape settings in powder cards and the library (docs/FANG_LAB_SPEC.md, 9.3 and 9.4)
+# ---------------------------------------------------------------------------
+# The program's names, kinds, ranges and defaults (ShapeLibrary.cs); "Shapes" defaults to 50
+# polyhedra, 20 clumps (1 for a clump of one sphere)
+SETTINGS = {
+    "Polyhedron": {"Corners": (int, 4, 129, 20), "Elongation": (float, 1.0, 10.0, 1.0),
+                   "Flatness": (float, 1.0, 10.0, 1.0), "Variation": (float, 0.0, 1.0, 0.0),
+                   "Shapes": (int, 1, 200, 50)},
+    "Clump": {"Spheres": (int, 1, 64, 2), "SizeRatio": (float, 0.05, 1.0, 1.0),
+              "Spread": (float, 0.0, 2.0, 1.0), "Variation": (float, 0.0, 1.0, 0.0),
+              "Shapes": (int, 1, 200, 20)},
+}
+SHAPE_TYPES = {"sphere": "Sphere", "polyhedron": "Polyhedron", "clump": "Clump"}
+SHAPE_KEYS = ("shape", "shape_settings", "shape_file", "shape_from")
+STAT_KEYS = ("aspect", "circularity", "solidity")
+
+
+def _norm(name: str) -> str:
+    return "".join(ch for ch in str(name).lower() if ch.isalnum())
+
+
+def _nearest(word, choices):
+    import difflib
+    low = {_norm(c): c for c in choices}
+    near = difflib.get_close_matches(_norm(word), list(low), n=1, cutoff=0.5)
+    return low[near[0]] if near else None
+
+
+def check_settings(kind: str, settings: dict, where: str = "shape_settings") -> dict:
+    """The settings of a Polyhedron or Clump with the program's names, every one checked against
+    the program's range; letter case, '_' and spaces in a name are ignored (`size_ratio` is
+    SizeRatio). ValueError names the setting, the nearest valid name or the range. The defaults are
+    filled in, so the result is every setting the grains are made with."""
+    table = SETTINGS[kind]
+    out = {}
+    for k, v in settings.items():
+        name = next((n for n in table if _norm(n) == _norm(k)), None)
+        if name is None:
+            if _norm(k) == "file":
+                raise ValueError(f"{where}: give a shape file as shape_file = \"<path>\", not in shape_settings")
+            near = _nearest(k, table)
+            raise ValueError(f"{where}: unknown {kind} setting {k!r}"
+                             + (f"; did you mean {near!r}?" if near else "")
+                             + f" ({kind} takes {', '.join(table)})")
+        if name in out:
+            raise ValueError(f"{where}: {name} is given twice ({k!r})")
+        typ, lo, hi, _ = table[name]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not np.isfinite(v):
+            raise ValueError(f"{where}: {name} must be a number, not {v!r}")
+        if typ is int and not float(v).is_integer():
+            raise ValueError(f"{where}: {name} must be a whole number, not {v!r}")
+        if not lo <= v <= hi:
+            raise ValueError(f"{where}: {name} = {v:g} is outside {lo:g} to {hi:g}")
+        out[name] = int(v) if typ is int else float(v)
+    full = {n: out.get(n, d) for n, (_, _, _, d) in table.items()}
+    if kind == "Clump":
+        if "Shapes" not in out and full["Spheres"] == 1:
+            full["Shapes"] = 1
+        if full["Spheres"] > 1 and not full["Spread"] < 1 + full["SizeRatio"]:
+            raise ValueError(f"{where}: Spread = {full['Spread']:g} must be below 1 + SizeRatio = "
+                             f"{1 + full['SizeRatio']:g}, or the satellites do not touch the core sphere")
+    return full
+
+
+def parameters_text(kind: str, settings: dict) -> str:
+    """`Name = value, ...` for `Bed x Grain y Parameters`, in the program's order."""
+    return ", ".join(f"{n} = {settings[n]:d}" if isinstance(settings[n], int) else f"{n} = {settings[n]:.6g}"
+                     for n in SETTINGS[kind] if n in settings)
+
+
+def read_points_file(path: str) -> np.ndarray:
+    """Points of a polyhedron file, rows `x,y,z`, read as the program reads them (as
+    `read_clump_file`: '#' comments, blank lines, a header only when none of its fields is a number)."""
+    rows, first = [], True
+    with open(path, encoding="utf-8-sig") as fh:
+        for k, line in enumerate(fh, 1):
+            text = line.split("#", 1)[0].strip()
+            if not text:
+                continue
+            parts = [p for p in text.replace(",", " ").replace(";", " ").replace("\t", " ").split(" ") if p]
+            try:
+                vals = [float(p) for p in parts]
+                if len(vals) != 3 or not np.all(np.isfinite(vals)):
+                    raise ValueError
+            except ValueError:
+                if first and not rows and not any(_is_number(p) for p in parts):
+                    first = False
+                    continue
+                raise ValueError(f"{path} line {k}: expected x,y,z, got {line.strip()!r}")
+            first = False
+            rows.append(vals)
+    if len(rows) < 4:
+        raise ValueError(f"{path}: a polyhedron needs at least 4 points, got {len(rows)}")
+    return np.asarray(rows, float)
+
+
+def hull_outer_radius(points) -> float:
+    """Outer radius (farthest corner from the centroid) of the convex hull of `points` scaled to
+    unit volume (pi/6), as the program computes it (ShapeLibrary.PolyhedronFromPoints). ValueError
+    for flat points or a hull of more than 255 faces."""
+    from scipy.spatial import ConvexHull, QhullError
+    p = np.asarray(points, float)
+    try:
+        hull = ConvexHull(p)
+    except (QhullError, ValueError):
+        raise ValueError("the points lie in a plane or on a line: they enclose no volume") from None
+    if len(hull.simplices) > 255:
+        raise ValueError(f"the convex hull has {len(hull.simplices)} faces; the program takes at most 255 "
+                         "(about 129 corners): thin the points")
+    v = p[hull.vertices]
+    inside = v.mean(0)
+    a, b, c = (p[hull.simplices[:, k]] - inside for k in range(3))
+    det = np.abs(np.einsum("ij,ij->i", a, np.cross(b, c)))
+    vol = det.sum() / 6
+    if not vol > 0:
+        raise ValueError("the points enclose no volume")
+    cen = ((a + b + c) * det[:, None]).sum(0) / 24 / vol + inside
+    k = (UNIT_VOLUME / vol) ** (1 / 3)
+    return float(np.linalg.norm(v - cen, axis=1).max() * k)
+
+
+def _union_centroid_volume(sp, nn=96):
+    """(volume, centroid) of a union of spheres by the column method at nn x nn columns."""
+    sp = np.asarray(sp, float)
+    x0, y0 = (sp[:, :2] - sp[:, 3:4]).min(0)
+    span = float(max((sp[:, 0] + sp[:, 3]).max() - x0, (sp[:, 1] + sp[:, 3]).max() - y0))
+    h = span / nn
+    g = (np.arange(nn) + 0.5) * h
+    X, Y = np.meshgrid(x0 + g, y0 + g, indexing="ij")
+    X, Y = X.ravel(), Y.ravel()
+    h2 = sp[None, :, 3] ** 2 - (X[:, None] - sp[None, :, 0]) ** 2 - (Y[:, None] - sp[None, :, 1]) ** 2
+    cover = h2 > 0
+    hz = np.sqrt(np.where(cover, h2, 0))
+    lo = np.where(cover, sp[None, :, 2] - hz, np.inf)
+    hi = np.where(cover, sp[None, :, 2] + hz, -np.inf)
+    order = np.argsort(lo, axis=1)
+    lo, hi = np.take_along_axis(lo, order, 1), np.take_along_axis(hi, order, 1)
+    prev = np.concatenate([np.full((len(X), 1), -np.inf), np.maximum.accumulate(hi, axis=1)[:, :-1]], axis=1)
+    st = np.maximum(lo, prev)
+    seg = hi > st
+    st, en = np.where(seg, st, 0.0), np.where(seg, hi, 0.0)
+    L = (en - st).sum(1)
+    z1 = ((en ** 2 - st ** 2) / 2).sum(1)
+    V = L.sum() * h * h
+    c = np.array([(X * L).sum(), (Y * L).sum(), z1.sum()]) * h * h / V
+    return float(V), c
+
+
+def clump_outer_radius(spheres, nn=96) -> float:
+    """Outer radius (farthest sphere surface from the centroid) of a clump scaled to unit volume
+    (pi/6), as the program computes it (ShapeLibrary.ClumpFromSpheres); the union volume and the
+    centroid by the column method (about 0.1 % at 96 x 96 columns)."""
+    sp = np.asarray(spheres, float)
+    V, c = _union_centroid_volume(sp, nn)
+    k = (UNIT_VOLUME / V) ** (1 / 3)
+    return float((np.linalg.norm(sp[:, :3] - c, axis=1) + sp[:, 3]).max() * k)
+
+
+FIT_MARGIN = 1.05      # on the sampled outer radius: the program's shapes are another random draw
+VARIATION_CLAMP = 2.0  # the program clamps each Variation draw to 2 standard deviations
+SLIVER_RATIO = 0.05    # the program draws a polyhedron's points again while its hull has less than
+                       # this share of the volume of its ellipsoid (semi-axes e f, f, 1): MinHullShare
+BOUND_SAMPLES_MIN = 1000
+BOUND_SAMPLES_MAX = 6000
+FIT_MARGIN_LOW_CORNERS = 1.10   # polyhedra of 8 corners or fewer: a long tail (program: 1.71 in 1600
+                                # Corners 4 shapes; 20 000 drawn here: 99.9 % below 1.62, largest 1.72)
+_BOUND_MEMO: dict = {}
+BOUND_SAMPLES_PER_SHAPE = 10   # samples per shape the program makes (Shapes x seeds)
+
+
+def _clamped_normal(r):
+    return float(np.clip(r.normal(), -VARIATION_CLAMP, VARIATION_CLAMP))
+
+
+def _hull_outer_radius_from(p, simplices) -> float:
+    """hull_outer_radius for points `p` whose convex hull has these triangles (a stretch keeps them)."""
+    inside = p.mean(0)
+    a, b, c = (p[simplices[:, k]] - inside for k in range(3))
+    det = np.abs(np.einsum("ij,ij->i", a, np.cross(b, c)))
+    vol = det.sum() / 6
+    cen = ((a + b + c) * det[:, None]).sum(0) / 24 / vol + inside
+    verts = np.unique(simplices)
+    return float(np.linalg.norm(p[verts] - cen, axis=1).max() * (UNIT_VOLUME / vol) ** (1 / 3))
+
+
+_TETRA = np.array([[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]])
+
+
+def draw_polyhedron(s: dict, r, with_radius: bool = False):
+    """Points of one Polyhedron drawn from settings `s` by the program's rule (ShapeLibrary.Build):
+    corner count round(Corners x exp(0.5 x Variation x g1)) in [4, 129], e = max(1, Elongation x
+    exp(0.5 x Variation x g2)), f = max(1, Flatness x exp(0.5 x Variation x g3)), each g a standard
+    normal clamped to [-2, 2]; corners spread over the unit sphere and stretched to (e f, f, 1). The
+    point set is drawn again (same corner count, e and f) while the hull holds less than SLIVER_RATIO
+    of the ellipsoid's volume. with_radius: (points, outer radius at unit volume)."""
+    from scipy.spatial import ConvexHull
+    v = s["Variation"]
+    c = int(np.clip(round(s["Corners"] * np.exp(0.5 * v * _clamped_normal(r))), 4, 129))
+    e = max(1.0, s["Elongation"] * np.exp(0.5 * v * _clamped_normal(r)))
+    fl = max(1.0, s["Flatness"] * np.exp(0.5 * v * _clamped_normal(r)))
+    for _ in range(10000):
+        unit = _spread_on_sphere(c, r)
+        if c == 4:          # a tetrahedron: every corner is on the hull
+            vol, simplices = abs(np.linalg.det(unit[1:] - unit[0])) / 6, _TETRA
+        else:
+            hull = ConvexHull(unit)
+            vol, simplices = hull.volume, hull.simplices
+        # the stretch scales hull and ellipsoid alike, so the ratio is the unit sphere's
+        if vol >= SLIVER_RATIO * 4.0 / 3.0 * np.pi:
+            pts = unit * np.array([e * fl, fl, 1.0])
+            return (pts, _hull_outer_radius_from(pts, simplices)) if with_radius else pts
+    raise ValueError("no polyhedron of these settings passes the sliver rule in 10000 draws")
+
+
+def outer_radius_cap(s: dict) -> float:
+    """The largest outer radius, at unit volume, a Polyhedron of settings `s` can have under the
+    program's rules: corners lie within the ellipsoid (e f, f, 1), so no two points are farther apart
+    than 2 e f; the hull holds at least SLIVER_RATIO x 4/3 pi e f^2, so scaling it to pi/6 multiplies
+    lengths by at most (2.5 / (e f^2))^(1/3) at 0.05. Hence r <= 2 (0.125 / SLIVER_RATIO)^(1/3)
+    e^(2/3) f^(1/3), with e and f at their largest, Elongation x exp(Variation) and Flatness x
+    exp(Variation) (the draws are clamped to 2 standard deviations)."""
+    e = s["Elongation"] * np.exp(s["Variation"])
+    f = s["Flatness"] * np.exp(s["Variation"])
+    return float(2 * (0.125 / SLIVER_RATIO) ** (1 / 3) * e ** (2 / 3) * f ** (1 / 3))
+
+
+def draw_clump(s: dict, r) -> np.ndarray:
+    """Spheres (x, y, z, r) of one Clump drawn from settings `s` by the program's rule: satellite
+    size and distance each varied by exp(Variation x 0.5 x a normal draw clamped to +/- 2)."""
+    v = s["Variation"]
+    sp = [[0.0, 0.0, 0.0, 1.0]]
+    for d in _spread_on_sphere(s["Spheres"] - 1, r):
+        q = float(np.clip(s["SizeRatio"] * np.exp(v * 0.5 * _clamped_normal(r)), 0.05, 1.0))
+        dist = min(s["Spread"] * np.exp(v * 0.5 * _clamped_normal(r)), 0.98 * (1 + q))
+        sp.append([*(d * dist), q])
+    return np.asarray(sp)
+
+
+def bound_samples(settings: dict, seeds: int = 3) -> int:
+    """Shapes drawn for the outer-radius estimate: BOUND_SAMPLES_PER_SHAPE x the shapes the program
+    makes over all seeds (Shapes x seeds), between BOUND_SAMPLES_MIN and BOUND_SAMPLES_MAX; the most
+    for polyhedra of 8 corners or fewer, whose outer radius has a long tail."""
+    n = BOUND_SAMPLES_PER_SHAPE * int(settings.get("Shapes", 50)) * max(1, int(seeds))
+    if settings.get("Corners", 99) <= 8:
+        n = BOUND_SAMPLES_MAX
+    return int(min(BOUND_SAMPLES_MAX, max(BOUND_SAMPLES_MIN, n)))
+
+
+def outer_radius_bound(kind: str, settings: dict | None = None, files=None, samples: int | None = None,
+                       rng=0, seeds: int = 3) -> float:
+    """An estimate, at unit size, of the largest outer radius among the shapes the program makes for
+    these settings or files: the program's fit rule (spec 9.3) needs the longest grain, 2 x outer
+    radius x largest diameter, to fit across the container.
+
+    Files: the exact value of each file's shape, the largest. Settings: `samples` shapes (by default
+    `bound_samples`: 10 x Shapes x seeds, 1000 to 6000, 6000 at 8 corners or fewer) are drawn by the
+    program's rule (`draw_polyhedron`, `draw_clump`), at every Variation, and the largest outer
+    radius x FIT_MARGIN = 1.05 (1.10 at 8 corners or fewer) is returned, for polyhedra at most `outer_radius_cap`. It is an
+    estimate, not a bound: the program draws its own shapes from another random stream, and a rare
+    one can be longer (up to the cap). Sphere: 0.5."""
+    if kind == "Sphere":
+        return 0.5
+    if files:
+        vals = []
+        for f in files:
+            if kind == "Polyhedron":
+                vals.append(hull_outer_radius(read_points_file(f)))
+            else:
+                vals.append(clump_outer_radius(read_clump_file(f)))
+        return float(max(vals))
+    s = check_settings(kind, settings or {})
+    if kind == "Clump" and s["Spheres"] == 1:
+        return 0.5
+    n = samples if samples is not None else bound_samples(s, seeds)
+    key = (kind, tuple(sorted(s.items())), n, rng)
+    if key in _BOUND_MEMO:
+        return _BOUND_MEMO[key]
+    r = np.random.default_rng(rng)
+    worst = 0.0
+    for _ in range(n):
+        if kind == "Polyhedron":
+            worst = max(worst, draw_polyhedron(s, r, with_radius=True)[1])
+        else:
+            worst = max(worst, clump_outer_radius(draw_clump(s, r), nn=64))
+    low = kind == "Polyhedron" and s["Corners"] <= 8
+    est = worst * (FIT_MARGIN_LOW_CORNERS if low else FIT_MARGIN)
+    if kind == "Polyhedron":
+        est = min(est, outer_radius_cap(s))         # never above what the program's rules allow
+    _BOUND_MEMO[key] = float(est)
+    return _BOUND_MEMO[key]
+
+
+def check_shape_file(kind: str, path: str) -> int:
+    """Read a shape file as the program will and check it: a polyhedron's points enclose a volume
+    and their hull has at most 255 faces; a clump has 1 to 64 spheres that overlap into one piece.
+    Returns the number of rows. ValueError names the file and the problem."""
+    if kind == "Polyhedron":
+        p = read_points_file(path)
+        try:
+            hull_outer_radius(p)
+        except ValueError as exc:
+            raise ValueError(f"{path}: {exc}") from None
+        return len(p)
+    sp = read_clump_file(path)
+    if len(sp) > 64:
+        raise ValueError(f"{path}: a clump of {len(sp)} spheres; the program takes at most 64")
+    n, seen, todo = len(sp), {0}, [0]
+    while todo:
+        i = todo.pop()
+        for j in range(n):
+            if j not in seen and np.linalg.norm(sp[i, :3] - sp[j, :3]) < sp[i, 3] + sp[j, 3]:
+                seen.add(j)
+                todo.append(j)
+    if len(seen) < n:
+        raise ValueError(f"{path}: {n - len(seen)} of the {n} spheres do not overlap the others; a clump must be one piece")
+    return n
+
+
+def _stat_values(v, name, where):
+    vals = [v] if isinstance(v, (int, float)) and not isinstance(v, bool) else v
+    if not isinstance(vals, list) or not vals or not all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) and np.isfinite(x) and x > 0 for x in vals):
+        raise ValueError(f"{where}: {name} must be a positive number (the median) or a list of positive "
+                         f"numbers (one per outline), not {v!r}")
+    return [float(x) for x in vals]
+
+
+def parse_shape(entry: dict, where: str, base: str) -> dict | None:
+    """The grain shape of a powder from its `shape`, `shape_settings`, `shape_file` and `shape_from`
+    keys (a card's [[powder]] or a library powder file); None when none is given. Paths are taken
+    relative to `base`. ValueError names the key and what to change.
+
+    Returns {"type": "Sphere" | "Polyhedron" | "Clump", "settings": {...} (every setting, defaults
+    filled in) or None, "files": [absolute paths] or None, "from": the statistics or None,
+    "suggested": suggest_settings' answer or None, "parameters": the Parameters text}."""
+    if not any(k in entry for k in SHAPE_KEYS):
+        return None
+    raw = entry.get("shape")
+    if raw is not None and (not isinstance(raw, str) or raw.strip().lower() not in SHAPE_TYPES):
+        near = _nearest(str(raw), list(SHAPE_TYPES)) if isinstance(raw, str) else None
+        raise ValueError(f"{where}: shape = {raw!r} is not one of \"sphere\", \"polyhedron\", \"clump\""
+                         + (f"; did you mean {near!r}?" if near else ""))
+    kind = SHAPE_TYPES[raw.strip().lower()] if raw is not None else None
+    settings_in = entry.get("shape_settings")
+    if settings_in is not None and not isinstance(settings_in, dict):
+        raise ValueError(f"{where}: shape_settings must be a table, e.g. "
+                         "shape_settings = { Corners = 12, Elongation = 1.4 }")
+    files = entry.get("shape_file")
+    stats = entry.get("shape_from")
+    out = {"type": kind, "settings": None, "files": None, "from": None, "suggested": None, "parameters": ""}
+    if files is not None:
+        if stats is not None or settings_in is not None:
+            raise ValueError(f"{where}: shape_file gives the shapes by itself; leave out "
+                             + " and ".join(k for k in ("shape_settings", "shape_from") if k in entry))
+        if kind not in ("Polyhedron", "Clump"):
+            raise ValueError(f"{where}: shape_file needs shape = \"polyhedron\" (rows x,y,z) or "
+                             "shape = \"clump\" (rows x,y,z,r)")
+        names = [files] if isinstance(files, str) else files
+        if not isinstance(names, list) or not names or not all(isinstance(f, str) and f.strip() for f in names):
+            raise ValueError(f"{where}: shape_file must be a path in quotes or a list of them")
+        paths = []
+        for f in names:
+            fp = os.path.normpath(f if os.path.isabs(f) else os.path.join(base, f))
+            if not os.path.isfile(fp):
+                raise ValueError(f"{where}: shape_file {f!r} not found (looked for {fp})")
+            try:
+                check_shape_file(kind, fp)
+            except ValueError as exc:
+                raise ValueError(f"{where}: shape_file: {exc}") from None
+            paths.append(fp)
+        out["files"] = paths
+        out["parameters"] = "File = " + "; ".join(f"shapes/<file {k + 1}>" for k in range(len(paths)))
+        return out
+    if stats is not None:
+        if not isinstance(stats, dict):
+            raise ValueError(f"{where}: shape_from must be a table, e.g. shape_from = "
+                             "{ aspect = 1.35, circularity = 0.78, solidity = 0.95 }")
+        for k in stats:
+            if k not in STAT_KEYS + ("outlines",):
+                near = _nearest(k, STAT_KEYS + ("outlines",))
+                raise ValueError(f"{where}: shape_from: unknown key {k!r}" + (f"; did you mean {near!r}?" if near else "")
+                                 + " (it takes aspect, circularity, solidity and outlines)")
+        if "aspect" not in stats:
+            raise ValueError(f"{where}: shape_from needs aspect (major / minor axis of the outlines)")
+        vals = {k: _stat_values(stats[k], k, f"{where} shape_from") for k in STAT_KEYS if k in stats}
+        if min(vals["aspect"]) < 1:
+            raise ValueError(f"{where}: shape_from aspect {min(vals['aspect']):g} is below 1; aspect is the major / "
+                             "minor axis of an outline, at least 1 (minor / major was given? use 1 / value)")
+        if "solidity" in vals and max(vals["solidity"]) > 1.0:
+            raise ValueError(f"{where}: shape_from solidity {max(vals['solidity']):g} is above 1; solidity is area / "
+                             "convex area, at most 1 (a percentage? divide by 100)")
+        if "circularity" in vals and max(vals["circularity"]) > 1.1:
+            raise ValueError(f"{where}: shape_from circularity {max(vals['circularity']):g} is above 1.1; "
+                             "circularity is 4 pi area / perimeter^2, at most about 1 (a percentage? divide by 100)")
+        if "outlines" in stats:
+            n_out = stats["outlines"]
+            if isinstance(n_out, bool) or not isinstance(n_out, int) or n_out < 1:
+                raise ValueError(f"{where}: shape_from outlines must be the number of outlines measured")
+        sug = suggest_settings(vals["aspect"], vals.get("circularity"), vals.get("solidity"))
+        if kind is not None and kind != sug["type"]:
+            raise ValueError(f"{where}: shape = {raw!r} but the statistics suggest a {sug['type']} "
+                             f"(solidity {'below' if sug['type'] == 'Clump' else 'at or above'} 0.93); "
+                             "leave shape out, or give shape_settings without shape_from")
+        kind = sug["type"]
+        merged = dict(sug["settings"])
+        given = check_settings(kind, settings_in or {}, f"{where} shape_settings") if settings_in else {}
+        for k in (settings_in or {}):
+            name = next(n for n in SETTINGS[kind] if _norm(n) == _norm(k))
+            merged[name] = given[name]
+        out.update(type=kind, settings=check_settings(kind, merged, f"{where} shape_settings"),
+                   suggested=sug, overridden=sorted(next(n for n in SETTINGS[kind] if _norm(n) == _norm(k))
+                                                    for k in (settings_in or {})),
+                   **{"from": {**{k: (v[0] if len(v) == 1 else v) for k, v in vals.items()},
+                               **({"outlines": stats["outlines"]} if "outlines" in stats else {})}})
+        out["parameters"] = parameters_text(kind, out["settings"])
+        return out
+    if kind is None:
+        raise ValueError(f"{where}: shape_settings needs shape = \"polyhedron\" or \"clump\"")
+    if kind == "Sphere":
+        if settings_in:
+            raise ValueError(f"{where}: shape = \"sphere\" takes no shape_settings")
+        return out
+    out["settings"] = check_settings(kind, settings_in or {}, f"{where} shape_settings")
+    out["parameters"] = parameters_text(kind, out["settings"])
+    return out

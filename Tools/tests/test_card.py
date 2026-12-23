@@ -218,8 +218,16 @@ def test_overrides_and_contact_keys(tmp_path, lib):
     assert plan.unit_um == 20 and plan.tap_height == 2.0 and plan.width_units == 16.0
     assert p.get("Tap Count") == "10" and p.get("Bed 1 Grain 2 Static Friction") == "0.3"
     assert p.get("Settle Max Time") == "40" and p.get("Bed 1 Grain 2 Bounciness") == "0.2"
-    # JKR: 3 pi 0.01 N/m, / (20e-6)^2
-    assert float(p.get("Cohesion")) == pytest.approx(3 * math.pi * 0.01 / 4e-10, rel=1e-12)
+    # JKR: 3 pi 0.01 N/m, / (20e-6)^2 = 2.356e8 asked. With a Bounciness of 0.2 the limit is 0.005, the
+    # target 0.9 x 0.005 = 0.0045; the smallest grain is 'fine', 1 unit at 4000 kg/m3, m = 4000 pi/6.
+    # Even at the floor dt = 0.0025 the most that passes is 0.0045 m 0.02 / (0.25 x 0.0025^2)
+    # = 120637.2, to 3 figures down 1.21e5 -> 1.20e5 (floor): the cohesion is capped
+    assert plan.contact["cohesion_asked"] == pytest.approx(3 * math.pi * 0.01 / 4e-10, rel=1e-12)
+    m = 4000 * math.pi / 6
+    assert 0.0045 * m * 0.02 / (0.25 * 0.0025 ** 2) == pytest.approx(120637.2, rel=1e-6)
+    assert float(p.get("Cohesion")) == 120000.0 and plan.contact["capped"]
+    assert plan.contact["step_ratio_limit"] == 0.005
+    assert p.get("Fixed Delta Time") == "0.0025"
     assert p.get("Rolling Resistance") == "0.1"
     assert any("too few seeds" in w for w in plan.warnings)
     assert any("spec 9.1" in w for w in plan.warnings)
@@ -356,21 +364,22 @@ def test_blend_csv_holds_plain_numbers(tmp_path, lib):
     assert {r.split(",")[0] for r in rows[1:]} == {"20.0", "40.0"}
 
 
-@pytest.mark.parametrize("key, value, msg", [('"Grain Type"', '"Cube"', "spheres only"),
-                                             ('"Grain Scale"', "[1 1 1]", "Grain Scale")])
-def test_irregular_grains_are_refused_in_cards_for_now(tmp_path, lib, key, value, msg):
+@pytest.mark.parametrize("key, value, msg", [('"Grain Type"', '"Cube"', "shape = .*on each \\[\\[powder\\]\\]"),
+                                             ('"Grain Parameters"', '"Corners = 5"', "shape_settings"),
+                                             ('"Grain Scale"', "[1 1 1]", "Grain Scale.*Elongation")])
+def test_grain_type_and_shape_keys_go_on_the_powder(tmp_path, lib, key, value, msg):
     body = TWO.replace('mode = "pour+tap"', f'mode = "pour+tap"\n[parameters]\n{key} = {value}'.replace("[1 1 1]", "[1, 1, 1]"))
     with pytest.raises(C.CardError, match=msg):
         C.read_card(card_file(tmp_path, body))
-    ok = TWO.replace('mode = "pour+tap"', 'mode = "pour+tap"\n[parameters]\n"Grain Type" = "Sphere"')
-    assert C.read_card(card_file(tmp_path, ok, "ok.toml"))
 
 
 def test_hamaker_cohesion_in_the_card(tmp_path, lib):
-    # A / (6 z0^2) = 4e-19 / (6 x 0.16e-18) = 0.41667 N/m; unit 40 um: / (40e-6)^2 = 2.6042e8
+    # A / (6 z0^2) = 4e-19 / (6 x 0.16e-18) = 0.41667 N/m; unit 40 um: / (40e-6)^2 = 2.6042e8 asked
+    # (far above the step limit, so the run gets less: see the ladder tests)
     body = TWO.replace('mode = "pour+tap"', 'mode = "pour+tap"\n[contact]\nhamaker_J = 4e-19\nseparation_nm = 0.4')
     plan = C.plan_card(C.read_card(card_file(tmp_path, body)))
-    assert float(plan.params.get("Cohesion")) == pytest.approx(4e-19 / (6 * 0.16e-18) / 1.6e-9, rel=1e-12)
+    assert plan.contact["cohesion_asked"] == pytest.approx(4e-19 / (6 * 0.16e-18) / 1.6e-9, rel=1e-12)
+    assert float(plan.params.get("Cohesion")) < plan.contact["cohesion_asked"] and plan.contact["capped"]
 
 
 def test_time_limit_and_clean_stop_margin(tmp_path, lib):
@@ -385,10 +394,14 @@ def test_time_limit_and_clean_stop_margin(tmp_path, lib):
 
 
 def test_run_time_estimate_is_in_the_choices(tmp_path, lib):
-    # 1959 grains: 120 x (1959 / 900)^1.75 = 466 s = 7.8 minutes per run
+    # 1959 grains, 50 taps, spheres, no contact physics, dt 0.01:
+    # (t_pour + 50 t_tap) x (1959 / 1000)^b with the measured constants
+    n0, t0, b = C.RUNTIME_POUR
     plan = C.plan_card(C.read_card(card_file(tmp_path, TWO)))
+    est = (t0 + 50 * C.RUNTIME_TAP) * (1959 / n0) ** b
     text = dict(plan.choices)["Run time (rough)"]
-    assert f"about {120 * (1959 / 900) ** 1.75 / 60:.2g} minutes per run" in text and "rough" in plan.choices_text()
+    assert plan.estimate["seconds"] == pytest.approx(est, rel=1e-12)
+    assert f"about {est / 60:.2g} minutes per run" in text and "rough" in plan.choices_text()
 
 
 @pytest.mark.parametrize("total, ok", [(95, False), (99.6, True), (100.4, True), (100.6, False)])
@@ -458,3 +471,531 @@ def test_library_add_refuses_bad_dates_and_multiline_text(tmp_path):
         L.add("p1", str(src), material="x", density_g_cm3=4.5, density_source="x", date="2026-01-02",
               notes="first\rsecond")
     assert not os.path.exists(tmp_path / "L" / "p1.csv")
+
+
+# --- grain shapes per powder (spec 9.3, 9.4) ---------------------------------------------------
+def shaped(body, powder, keys):
+    """TWO with `keys` (TOML lines) added to the [[powder]] named `powder`."""
+    return body.replace(f'name = "{powder}"\n', f'name = "{powder}"\n{keys}\n', 1)
+
+
+def test_polyhedron_powder_sets_type_and_every_setting(tmp_path, lib):
+    # lower-case and snake-case setting names are the spec's names; the defaults are written out
+    body = shaped(TWO, "fine", 'shape = "Polyhedron"\nshape_settings = { corners = 12, ELONGATION = 1.4 }')
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body)))
+    p = plan.params
+    assert p.get("Bed 1 Grain 2 Type") == "Polyhedron"
+    assert p.get("Bed 1 Grain 2 Parameters") == "Corners = 12, Elongation = 1.4, Flatness = 1, Variation = 0, Shapes = 50"
+    assert p.get("Bed 1 Grain 1 Type") == "Sphere"
+    # equal-volume rule: the grain count and number shares are those of the all-sphere card (1959, 16/17)
+    assert plan.grains == 1959
+    assert {g["label"]: g["number_share"] for g in plan.groups}["fine"] == pytest.approx(16 / 17, rel=TOL)
+    assert "same as for spheres" in dict(plan.choices)["Grain shapes"]
+    assert "Polyhedron (Corners = 12" in plan.choices_text()
+
+
+def test_clump_settings_with_snake_case(tmp_path, lib):
+    body = shaped(TWO, "coarse", 'shape = "clump"\nshape_settings = { spheres = 3, size_ratio = 0.4, spread = 1.2 }')
+    p = C.plan_card(C.read_card(card_file(tmp_path, body))).params
+    assert p.get("Bed 1 Grain 1 Type") == "Clump"
+    assert p.get("Bed 1 Grain 1 Parameters") == "Spheres = 3, SizeRatio = 0.4, Spread = 1.2, Variation = 0, Shapes = 20"
+
+
+@pytest.mark.parametrize("keys, msg", [
+    ('shape = "polyhedron"\nshape_settings = { corner = 12 }', "did you mean 'Corners'"),
+    ('shape = "polyhedron"\nshape_settings = { Corners = 3 }', "Corners = 3 is outside 4 to 129"),
+    ('shape = "polyhedron"\nshape_settings = { Shapes = 201 }', "Shapes = 201 is outside 1 to 200"),
+    ('shape = "polyhedron"\nshape_settings = { Corners = 12.5 }', "whole number"),
+    ('shape = "clump"\nshape_settings = { SizeRatio = 0.4, Spread = 1.4 }', "below 1 \\+ SizeRatio = 1.4"),
+    ('shape = "clump"\nshape_settings = { Spheres = 65 }', "outside 1 to 64"),
+    ('shape = "clump"\nshape_settings = { Corners = 6 }', "unknown Clump setting 'Corners'"),
+    ('shape = "cube"', "did you mean 'clump'|not one of"),
+    ('shape_settings = { Corners = 6 }', "needs shape"),
+    ('shape = "sphere"\nshape_settings = { Corners = 6 }', "takes no shape_settings"),
+    ('shape = "polyhedron"\nshape_settings = { File = "a.csv" }', "shape_file"),
+    ('shape = "polyhedron"\nshape_file = "none.csv"', "not found"),
+    ('shape_file = "p.csv"', "needs shape"),
+    ('shape = "polyhedron"\nshape_from = { circularity = 0.8 }', "needs aspect"),
+    ('shape = "polyhedron"\nshape_from = { aspect = 1.4, roundness = 0.8 }', "unknown key 'roundness'"),
+    ('shape_form = "polyhedron"', "did you mean 'shape_from'"),
+])
+def test_shape_errors_name_the_key(tmp_path, lib, keys, msg):
+    (tmp_path / "p.csv").write_text("0,0,0\n1,0,0\n0,1,0\n0,0,1\n", encoding="utf-8")
+    with pytest.raises(C.CardError, match=msg):
+        C.read_card(card_file(tmp_path, shaped(TWO, "fine", keys)))
+
+
+def test_shape_file_is_checked_copied_and_named_in_the_parameters(tmp_path, lib):
+    # two spheres of radius 1, centres 1 apart: union 2 (4/3) pi - lens, lens = pi (2 - 1)^2 (1 + 4) / 12,
+    # so V = 8 pi / 3 - 5 pi / 12 = 9 pi / 4; centroid midway; outer radius at unit volume
+    # (0.5 + 1) x (pi/6 / (9 pi / 4))^(1/3) = 1.5 x (2/27)^(1/3) = 0.62996
+    (tmp_path / "pair.csv").write_text("x,y,z,r\n0,0,0,1\n1,0,0,1\n", encoding="utf-8")
+    body = shaped(TWO, "fine", 'shape = "clump"\nshape_file = "pair.csv"')
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body)))
+    assert plan.params.get("Bed 1 Grain 2 Type") == "Clump"
+    assert plan.params.get("Bed 1 Grain 2 Parameters") == "File = shapes/fine-1.csv"
+    g = {x["label"]: x for x in plan.groups}["fine"]
+    assert g["shape"]["outer_radius_bound"] == pytest.approx(1.5 * (2 / 27) ** (1 / 3), rel=3e-3)
+    out = tmp_path / "run"
+    C.write_plan(plan, str(out))
+    assert (out / "shapes" / "fine-1.csv").read_text(encoding="utf-8") == "x,y,z,r\n0,0,0,1\n1,0,0,1\n"
+    # each seed folder (the program's project folder) gets its copy before the run, outside Output1
+    C.run_plan(plan, str(tmp_path / "run2"), str(tmp_path / "no-such-program.exe"), log=lambda *a: None)
+    for s in plan.seeds:
+        assert os.path.isfile(tmp_path / "run2" / f"seed_{s}" / "shapes" / "fine-1.csv")
+
+
+def test_bad_shape_files_are_refused_before_running(tmp_path, lib):
+    (tmp_path / "flat.csv").write_text("0,0,0\n1,0,0\n0,1,0\n1,1,0\n", encoding="utf-8")
+    (tmp_path / "apart.csv").write_text("0,0,0,1\n5,0,0,1\n", encoding="utf-8")
+    with pytest.raises(C.CardError, match="enclose no volume"):
+        C.read_card(card_file(tmp_path, shaped(TWO, "fine", 'shape = "polyhedron"\nshape_file = "flat.csv"')))
+    with pytest.raises(C.CardError, match="do not overlap"):
+        C.read_card(card_file(tmp_path, shaped(TWO, "fine", 'shape = "clump"\nshape_file = "apart.csv"'), "b.toml"))
+
+
+def test_library_shape_is_the_default_and_the_card_replaces_it(tmp_path, lib):
+    with open(os.path.join(lib, "fine.toml"), "a", encoding="utf-8") as fh:
+        pass
+    text = open(os.path.join(lib, "fine.toml"), encoding="utf-8").read()
+    text = text.replace("\n[size]", '\nshape = "clump"\nshape_settings = { Spheres = 3, SizeRatio = 0.5 }\n[size]')
+    open(os.path.join(lib, "fine.toml"), "w", encoding="utf-8").write(text)
+    plan = C.plan_card(C.read_card(card_file(tmp_path, TWO)))
+    assert plan.params.get("Bed 1 Grain 2 Type") == "Clump"
+    assert "from the library" in plan.choices_text()
+    plan = C.plan_card(C.read_card(card_file(tmp_path, shaped(TWO, "fine", 'shape = "sphere"'), "s.toml")))
+    assert plan.params.get("Bed 1 Grain 2 Type") == "Sphere"
+    # a bad library shape is the library's error, naming its file
+    open(os.path.join(lib, "fine.toml"), "w", encoding="utf-8").write(text.replace("SizeRatio = 0.5", "SizeRatio = 5"))
+    with pytest.raises(C.CardError, match="fine.toml.*SizeRatio = 5 is outside"):
+        C.read_card(card_file(tmp_path, TWO, "t.toml"))
+
+
+def test_shape_from_outline_statistics(tmp_path, lib):
+    # solidity 0.95 >= 0.93 -> Polyhedron (shapes.suggest_settings); Variation from shape_settings
+    keys = 'shape_from = { aspect = 1.45, circularity = 0.74, solidity = 0.95, outlines = 250 }\nshape_settings = { Variation = 0.3 }'
+    plan = C.plan_card(C.read_card(card_file(tmp_path, shaped(TWO, "fine", keys))))
+    from particula import shapes as sh
+    sug = sh.suggest_settings([1.45], [0.74], [0.95])
+    assert plan.params.get("Bed 1 Grain 2 Type") == "Polyhedron" == sug["type"]
+    want = dict(sug["settings"], Variation=0.3)
+    assert plan.params.get("Bed 1 Grain 2 Parameters") == sh.parameters_text("Polyhedron", sh.check_settings("Polyhedron", want))
+    text = dict(plan.choices)["Shape of fine from outline statistics"]
+    assert "aspect 1.45, circularity 0.74, solidity 0.95, 250 outlines" in text
+    assert "medians given of 250 outlines" in text and "rough" in text and "Variation from shape_settings" in text
+    assert any("suggested from outline statistics" in w for w in plan.warnings)
+    with pytest.raises(C.CardError, match="suggest a Polyhedron"):
+        C.read_card(card_file(tmp_path, shaped(TWO, "fine", 'shape = "clump"\n' + keys), "b.toml"))
+
+
+def test_long_grains_widen_the_container(tmp_path, lib):
+    # Elongation 10, Flatness 3: corners on semi-axes 30, 3, 1; at unit volume the hull reaches about
+    # 3.6 to 4 diameters from its centre (the estimate is the largest of 1500 drawn shapes x 1.05, never
+    # below the one shape drawn here). The coarse grains are 1 unit, so the longest is 7 to 9 units and
+    # the 8-unit container is less than twice that: the tool widens it to at least 2 x longest and
+    # recomputes the grain count for the same pack height.
+    body = shaped(TWO, "coarse", 'shape = "polyhedron"\nshape_settings = { Elongation = 10, Flatness = 3 }')
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body)))
+    f = plan.fit
+    from particula import shapes as sh
+    exact = sh.hull_outer_radius(sh.make_polyhedron(20, 10, 3, rng=1))
+    assert f["outer_radius"] >= exact * 0.99 and f["longest"] == pytest.approx(2 * f["outer_radius"] * 1.0, rel=TOL)
+    assert 6 < f["longest"] < 9
+    assert plan.width_units >= 2 * f["longest"] and plan.width_units > 8
+    # N = 1958.4 x (width / 8)^2 for the same 6-diameter pack, at most max_grains = 4000; above it the
+    # pack is shorter, and a warning says so
+    need = 1958.4 * (plan.width_units / 8) ** 2
+    assert plan.grains == min(4000, math.ceil(need - 1e-9))
+    assert any("container widened" in w for w in plan.warnings)
+    if need > 4000:
+        assert any("coarse diameters tall" in w for w in plan.warnings)
+    assert "Container fit for irregular grains" in dict(plan.choices)
+    # a width the card fixes is kept with a warning, or refused when the grain cannot fit at all
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body.replace('mode = "pour+tap"', 'mode = "pour+tap"\nwidth_coarse = 12'), "w12.toml")))
+    assert plan.width_units == 12.0 and any("bridge the container" in w for w in plan.warnings)
+    with pytest.raises(C.CardError, match="Raise width_coarse to at least"):
+        C.plan_card(C.read_card(card_file(tmp_path, body.replace('mode = "pour+tap"', 'mode = "pour+tap"\nwidth_coarse = 5'), "w5.toml")))
+
+
+def test_compact_shapes_leave_the_container_alone(tmp_path, lib):
+    plan = C.plan_card(C.read_card(card_file(tmp_path, shaped(TWO, "coarse", 'shape = "clump"\nshape_settings = { Spheres = 2 }'))))
+    assert plan.width_units == 8.0 and plan.grains == 1959 and plan.fit["longest"] < 2
+
+
+def test_fines_cut_keeps_working_with_mixed_shapes(tmp_path, lib):
+    # the fines-cut test's blend with the coarse powder as clumps: same cut, same width, same count
+    body = FINES.replace('mode = "pour"', 'mode = "pour"\nmax_grains = 1000').replace(
+        'name = "coarse"\n', 'name = "coarse"\nshape = "clump"\nshape_settings = { Spheres = 3, SizeRatio = 0.5 }\n')
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body)))
+    assert plan.fines_cut["volume_percent"] == pytest.approx(3.0, rel=1e-12)
+    assert plan.width_units == 8.0 and plan.grains == 346
+    assert plan.params.get("Bed 1 Grain 1 Type") == "Clump"
+
+
+# --- contact physics: the step-ratio ladder (spec 9.1) -----------------------------------------
+# TWO at 40 um per unit: the smallest grain is 'fine', d = 0.5 units at 4000 kg/m3, m = 4000 pi 0.125 / 6
+# = 261.80. s = 3 C dt^2 / (2 pi rho d^2 delta) = C dt^2 / 41.888 at delta 0.02, i.e. C / 418879 at
+# dt = 0.01 (the coarse grains, d = 1 at 8000, have an eighth of that). Target 0.9 x 0.5 = 0.45.
+def contact(body, lines):
+    return body.replace('mode = "pour+tap"', 'mode = "pour+tap"\n[contact]\n' + lines, 1)
+
+
+def test_cohesion_below_the_limit_is_run_as_asked(tmp_path, lib):
+    # C = 1e5: s = 1e5 / 418879 = 0.23873 < 0.45: nothing changes but Max Angular Velocity
+    plan = C.plan_card(C.read_card(card_file(tmp_path, contact(TWO, "cohesion = 1e5"))))
+    assert plan.contact["step_ratio"] == pytest.approx(1e5 / 418879.02, rel=1e-6)
+    assert float(plan.params.get("Cohesion")) == 1e5 and plan.params.get("Fixed Delta Time") == "0.01"
+    assert not plan.contact["capped"] and "Cohesion step ratio" in dict(plan.choices)
+
+
+def test_time_step_is_lowered_first(tmp_path, lib):
+    # C = 7.5e5: s0 = 1.79049 at dt 0.01; dt for 0.45: 0.01 sqrt(0.45 / 1.79049) = 0.0050133, to 3
+    # figures down 0.00501, where s = 1.79049 x 0.501^2 = 0.44942. Cohesion as asked; rain held at
+    # 1 / (0.01 x 5) = 20 grains per simulated second.
+    plan = C.plan_card(C.read_card(card_file(tmp_path, contact(TWO, "cohesion = 7.5e5"))))
+    ct = plan.contact
+    assert ct["step_ratio_asked"] == pytest.approx(7.5e5 / 418879.02, rel=1e-6)
+    assert plan.params.get("Fixed Delta Time") == "0.00501" and plan.time_step == 0.00501
+    assert ct["step_ratio"] == pytest.approx(7.5e5 / 418879.02 * 0.501 ** 2, rel=1e-6)
+    assert float(plan.params.get("Cohesion")) == 7.5e5 and not ct["capped"]
+    assert float(plan.params.get("Deposition Rate Per Sec")) == pytest.approx(20.0, rel=TOL)
+    assert "time_step_floor" in dict(plan.choices)["Time step"]
+    # the run-time estimate pays for the shorter step: x 0.01 / 0.00501
+    assert plan.estimate["factors"]["time_step"] == pytest.approx(0.01 / 0.00501, rel=TOL)
+
+
+def test_cohesion_is_capped_below_the_floor_and_says_so(tmp_path, lib):
+    # C = 7.5e6: s0 = 17.905, needs dt 0.001585 < floor 0.0025; at 0.0025, s = 17.905 / 16 = 1.1191.
+    # Cap: 0.45 m delta / (d/4 dt^2) = 0.45 x 261.80 x 0.02 / (0.125 x 6.25e-6) = 3.0159e6 -> 3.01e6.
+    # Bond numbers 3 C / (rho g pi d^2): finest (20 um, 4000) 7.5e6 -> 730.07, 3.01e6 -> 293.0;
+    # coarsest (40 um, 8000) 91.26 -> 36.62.
+    plan = C.plan_card(C.read_card(card_file(tmp_path, contact(TWO, "cohesion = 7.5e6"))))
+    ct = plan.contact
+    assert plan.time_step == 0.0025 and ct["capped"]
+    assert float(plan.params.get("Cohesion")) == 3.01e6
+    bo = ct["bond"]
+    assert bo["finest"]["d_um"] == pytest.approx(20.0) and bo["finest"]["asked"] == pytest.approx(730.07, rel=1e-4)
+    assert bo["finest"]["run"] == pytest.approx(730.07 * 3.01e6 / 7.5e6, rel=1e-4)
+    assert bo["coarsest"]["asked"] == pytest.approx(91.26, rel=1e-3)
+    text = dict(plan.choices)["Cohesion capped"]
+    assert "40.1 % of the 7.5e+06 asked" in text and "cohesion_over_limit" in text and "Cohesion Range is not changed" in text
+    assert any("cohesion capped" in w for w in plan.warnings)
+    assert plan.params.get("Cohesion Range") is None          # never raised
+    with pytest.raises(C.CardError, match="refuse.*at most 3.01e\\+06"):
+        C.plan_card(C.read_card(card_file(tmp_path, contact(TWO, 'cohesion = 7.5e6\ncohesion_over_limit = "refuse"'), "r.toml")))
+
+
+def test_a_fixed_time_step_or_floor_is_kept(tmp_path, lib):
+    # dt fixed at 0.01: cap at 0.45 x 418879 = 188496 -> 1.88e5
+    body = contact(TWO, "cohesion = 7.5e5") + '[parameters]\n"Fixed Delta Time" = 0.01\n'
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body)))
+    assert plan.time_step == 0.01 and float(plan.params.get("Cohesion")) == 1.88e5
+    plan = C.plan_card(C.read_card(card_file(tmp_path, contact(TWO, "cohesion = 7.5e5\ntime_step_floor = 0.01"), "f.toml")))
+    assert plan.time_step == 0.01 and float(plan.params.get("Cohesion")) == 1.88e5
+    with pytest.raises(C.CardError, match="time_step_floor"):
+        C.read_card(card_file(tmp_path, contact(TWO, "cohesion = 1\ntime_step_floor = 0.02"), "g.toml"))
+
+
+def test_step_ratio_uses_the_smallest_grain_actually_run(tmp_path, lib):
+    # FINES with max_grains 1000 cuts the 4 um dust: the smallest grain run is coarse, 1 unit at 8000:
+    # s = 3 C dt^2 / (2 pi 8000 x 1 x 0.02) = 1e6 x 3e-4 / 1005.31 = 0.29842: no change. Without the
+    # cut (max_grains 20000) the dust, 0.1 unit, has 100 times that and the step is lowered.
+    body = FINES.replace('mode = "pour"', 'mode = "pour"\nmax_grains = 1000\n[contact]\ncohesion = 1e6')
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body)))
+    assert plan.fines_cut and plan.contact["step_ratio"] == pytest.approx(1e6 * 3e-4 / (2 * math.pi * 8000 * 0.02), rel=1e-9)
+    assert plan.time_step == 0.01
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body.replace("max_grains = 1000", "max_grains = 20000"), "n.toml")))
+    assert plan.fines_cut is None and plan.time_step < 0.01
+
+
+def test_max_angular_velocity(tmp_path, lib):
+    # with contact physics: 2 sqrt(2 g H) / d_min = 2 sqrt(2 x 9.81 x 12) / 0.5 = 61.38 -> 62 rad/s
+    plan = C.plan_card(C.read_card(card_file(tmp_path, contact(TWO, "rolling_resistance = 0.1"))))
+    assert plan.container_height == 12.0
+    assert float(plan.params.get("Max Angular Velocity")) == 62.0
+    assert "free fall" in dict(plan.choices)["Max Angular Velocity"]
+    plan = C.plan_card(C.read_card(card_file(tmp_path, contact(TWO, "rolling_resistance = 0.1\nmax_angular_velocity = 30"), "b.toml")))
+    assert float(plan.params.get("Max Angular Velocity")) == 30.0
+    # without contact physics the prefabs' 7 stays and the key is not written (the run is the old run)
+    plan = C.plan_card(C.read_card(card_file(tmp_path, TWO, "c.toml")))
+    assert plan.params.get("Max Angular Velocity") is None
+
+
+# --- tapping to a plateau (spec 9.2) -----------------------------------------------------------
+def test_plateau_chooses_taps_and_writes_the_rule(tmp_path, lib):
+    plan = C.plan_card(C.read_card(card_file(tmp_path, TWO.replace('mode = "pour+tap"', 'mode = "pour+tap"\nplateau = true'))))
+    p = plan.params
+    assert plan.taps == C.PLATEAU_TAPS == 200 and p.get("Tap Count") == "200"
+    assert p.get("Tap Until Plateau") == "True" and p.get("Tap Plateau Window") == "10" and p.get("Tap Plateau Change") == "0.002"
+    t = dict(plan.choices)["Taps"]
+    assert "ASTM B527" in t and "ISO 3953" in t and "lower bound" in t
+    # the estimate assumes 60 taps, the time limit covers all 200 at 1.5 x
+    n0, t0, b = C.RUNTIME_POUR
+    assert plan.estimate["seconds"] == pytest.approx((t0 + 60 * C.RUNTIME_TAP) * (1959 / n0) ** b, rel=1e-12)
+    assert plan.timeout_s >= 1.5 * plan.estimate["worst_seconds"]
+    # a wide window: taps = 2 x window
+    plan = C.plan_card(C.read_card(card_file(tmp_path, TWO.replace('mode = "pour+tap"', 'mode = "pour+tap"\nplateau = true\nplateau_window = 150\nplateau_change = 0.001'), "w.toml")))
+    assert plan.taps == 300 and plan.params.get("Tap Plateau Change") == "0.001"
+
+
+@pytest.mark.parametrize("lines, msg", [
+    ("plateau = true\nplateau_window = 15\ntaps = 25", "at least 2 x plateau_window = 30"),
+    ("plateau_change = 0.001", "go with plateau = true"),
+    ("plateau = true\nplateau_window = 0", "plateau_window must be positive"),
+])
+def test_plateau_errors(tmp_path, lib, lines, msg):
+    with pytest.raises(C.CardError, match=msg):
+        C.read_card(card_file(tmp_path, TWO.replace('mode = "pour+tap"', 'mode = "pour+tap"\n' + lines)))
+    with pytest.raises(C.CardError, match="needs mode"):
+        C.read_card(card_file(tmp_path, TWO.replace('mode = "pour+tap"', 'mode = "pour"\nplateau = true'), "p.toml"))
+
+
+@pytest.mark.parametrize("factor, kw", [("shape", dict(types=["Polyhedron"])), ("physics", dict(physics_on=True))])
+def test_estimate_factors(factor, kw):
+    base = dict(n=1000, taps=50, types=["Sphere"], shares=[1.0], physics_on=False, dt=0.01)
+    t0 = C.estimate_seconds(**base)["seconds"]
+    e = C.estimate_seconds(**{**base, **kw})
+    want = C.RUNTIME_SHAPE["Polyhedron"] if factor == "shape" else C.RUNTIME_PHYSICS
+    assert e["seconds"] == pytest.approx(t0 * want, rel=1e-12)
+    assert C.estimate_seconds(**{**base, "dt": 0.0025})["seconds"] == pytest.approx(4 * t0, rel=1e-12)
+
+
+def test_card_check_prints_choices_warnings_and_the_estimate(tmp_path, lib, capsys):
+    from particula.__main__ import main
+    body = contact(TWO, "cohesion = 7.5e6").replace('mode = "pour+tap"', 'mode = "pour+tap"\nplateau = true')
+    assert main(["card", "check", card_file(tmp_path, body)]) == 0
+    out = capsys.readouterr().out
+    for want in ("Cohesion capped", "Time step", "Max Angular Velocity", "Run time (rough)", "Warnings:",
+                 "Summary: 1959 grains", "estimated run time about", "Nothing has been run"):
+        assert want in out, want
+
+
+# --- review fixes ---------------------------------------------------------------------------------
+def test_cohesion_on_polyhedra_costs_more():
+    # half polyhedra, half spheres by number, cohesion on: (6.8 + 1.8) / 2 = 4.3; rolling resistance
+    # only (no cohesion): (1 + 1.8) / 2 = 1.4, it skips the polyhedra
+    base = dict(n=1000, taps=50, types=["Polyhedron", "Sphere"], shares=[0.5, 0.5], physics_on=True, dt=0.01)
+    assert C.estimate_seconds(**base, cohesion=True)["factors"]["physics"] == pytest.approx(4.3, rel=1e-12)
+    assert C.estimate_seconds(**base, cohesion=False)["factors"]["physics"] == pytest.approx(1.4, rel=1e-12)
+    # clumps with cohesion: 6 (the small sticky clump card); clumps with rolling resistance only: 1
+    clump = dict(base, types=["Clump"], shares=[1.0])
+    assert C.estimate_seconds(**clump, cohesion=True)["factors"]["physics"] == 6.0
+    assert C.estimate_seconds(**clump, cohesion=False)["factors"]["physics"] == 1.0
+
+
+def test_small_pack_run_time_has_a_step_count_floor():
+    """100 grains, 200 taps at Fixed Delta Time 0.0025 (rain min(100, 1 / (0.0025 x 5)) = 80 per s, taps
+    at 0.8 per s): simulated 100 / 80 + 18 + 200 / 0.8 = 269.25 s = 107 700 steps; at most 30 x 5 = 150
+    steps per wall second: 718 s + 10 s start-up = 728 s. The power law gives only
+    (55 + 200 x 3.9) x 0.1^1.9 x 4 = 42 s."""
+    e = C.estimate_seconds(100, 200, ["Sphere"], [1.0], False, 0.0025)
+    assert e["floor_seconds"] == pytest.approx(728.0, rel=1e-12) and e["seconds"] == e["floor_seconds"]
+    assert e["power_seconds"] == pytest.approx(835 * 0.1 ** 1.9 * 4, rel=1e-12)
+    assert "the step count governs" in e["text"]
+    # Time Scale 2.5 and Target Frame Rate 60 (still 150 steps/s), rain min(100, 160) = 100:
+    # 1 + 18 + 250 = 269 s / 0.0025 / 150 = 717.33 + 10
+    e = C.estimate_seconds(100, 200, ["Sphere"], [1.0], False, 0.0025,
+                           {"rain": 100.0, "time_scale": 2.5, "frame_rate": 60.0})
+    assert e["floor_seconds"] == pytest.approx(10 + 269 / 0.0025 / 150, rel=1e-12)
+    # a big pack at the default step: the power law governs
+    e = C.estimate_seconds(2000, 50, ["Sphere"], [1.0], False, 0.01)
+    assert e["seconds"] == e["power_seconds"] > e["floor_seconds"]
+
+
+def test_small_pack_gets_a_time_limit_from_the_step_count(tmp_path, lib):
+    # coarse only, 100 grains, 200 taps, Fixed Delta Time 0.0025 given: estimate = floor = 728 s (above);
+    # limit = max(600 + 100, 3 x 728, 1.5 x 728, 2 x 728) = 2184 s; Max Run Time 2184 - max(120, 5 %) = 2064
+    body = ('library = "lib"\n[[powder]]\nname = "coarse"\nweight_percent = 100\n[run]\nmode = "pour+tap"\n'
+            'grains = 100\ntaps = 200\nwidth_coarse = 5\n[parameters]\n"Fixed Delta Time" = 0.0025\n')
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body)))
+    assert plan.estimate["seconds"] == pytest.approx(728.0, rel=1e-12)
+    assert plan.timeout_s == pytest.approx(3 * 728.0, rel=1e-12)
+    assert plan.params.get("Max Run Time") == "2064"
+    # with plateau = true the estimate takes 60 taps: 10 + (1.25 + 18 + 75) / 0.0025 / 150 = 261.33 s, 3 x
+    # that 784 s, 1.5 x the 200-tap estimate 1092 s; 2 x the 200-tap step floor 1456 s is the limit
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body.replace("taps = 200", "taps = 200\nplateau = true"), "p.toml")))
+    assert plan.estimate["seconds"] == pytest.approx(10 + 94.25 / 0.0025 / 150, rel=1e-12)
+    assert plan.timeout_s == pytest.approx(2 * 728.0, rel=1e-12)
+    # the user's step changes the rain rate, and choices.txt says so: 80 per s against 20 at 0.01
+    assert "= 80 grains per simulated second, where the default step rains 20" in dict(plan.choices)["Deposition rate"]
+
+
+@pytest.mark.parametrize("line", ['"Fixed Delta Time" = 0', '"Fixed Delta Time" = -0.01', '"Fixed Delta Time" = true',
+                                  '"Time Scale" = 0', '"Tap Rate" = "fast"'])
+def test_time_parameters_must_be_positive_numbers(tmp_path, lib, line):
+    with pytest.raises(C.CardError, match="must be a positive number"):
+        C.read_card(card_file(tmp_path, TWO + "[parameters]\n" + line + "\n"))
+
+
+def test_deposition_rate_follows_the_time_scale_and_shakes_are_warned(tmp_path, lib):
+    # Time Scale 0.5: the default run rains min(100, 1 / (0.01 x 0.5) = 200) = 100 per s, so the lowered
+    # step keeps 100 (not 200)
+    body = contact(TWO, "cohesion = 7.5e5") + '[parameters]\n"Time Scale" = 0.5\n"Shake Transversely" = true\n'
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body)))
+    assert plan.time_step == 0.00501 and float(plan.params.get("Deposition Rate Per Sec")) == 100.0
+    assert any("Shake Transversely with Fixed Delta Time 0.00501" in w and "2 x as often" in w for w in plan.warnings)
+
+
+def test_sticky_text_judges_each_powder_with_its_density(tmp_path):
+    """fine 20 um at 4 g/cm3 and dense 16 um at 20 g/cm3; 1 unit = 20 um (the D90). Fixed Delta Time
+    0.04 given, so the cohesion is capped. Largest C for s = 0.45: 0.45 m delta / (d/4 dt^2) with
+    m = rho pi d^3 / 6: fine 0.45 x 2094.4 x 0.02 / (0.25 x 0.0016) = 47 124 -> 4.71e4; dense
+    0.45 x 5361.7 x 0.02 / (0.2 x 0.0016) = 150 797. The limit is the fine powder, not the smallest
+    diameter. Bond numbers (grain on a flat wall) 3 C / (rho g pi d^2) at 4.71e4: fine 1.146 (sticky),
+    dense 0.358 (not)."""
+    lib = str(tmp_path / "lib")
+    powder_file(lib, "fine", [20.0], 4.0)
+    powder_file(lib, "dense", [16.0], 20.0)
+    body = ('library = "lib"\n[[powder]]\nname = "fine"\nweight_percent = 50\n[[powder]]\nname = "dense"\n'
+            'weight_percent = 50\n[run]\nmode = "pour"\n[contact]\ncohesion = 1e6\n[parameters]\n'
+            '"Fixed Delta Time" = 0.04\n')
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body)))
+    assert plan.contact["cohesion"] == 4.71e4 and plan.contact["limiting_group"] == "fine"
+    text = dict(plan.choices)["Cohesion capped"]
+    assert "the most the smallest fine grain (20 um) allows" in text
+    assert "Fine (4 g/cm3): every size still has a Bond number (grain on a flat wall) above 1" in text
+    assert "dense (20 g/cm3): as asked, grains below 16 um would be sticky" in text and "in the run none is" in text
+    assert "coarsest class 20 um 24.3 -> 1.15" in text and "finest class 16 um 7.6 -> 0.358" in text
+
+
+def test_rolling_resistance_acts_on_spheres_only(tmp_path, lib):
+    both = shaped(shaped(TWO, "coarse", 'shape = "polyhedron"'), "fine", 'shape = "clump"')
+    plan = C.plan_card(C.read_card(card_file(tmp_path, contact(both, "rolling_resistance = 0.1"))))
+    ct = plan.contact
+    assert not ct["physics_on"] and not ct["rolling_acts"] and ct["rolling_none"] == ["coarse", "fine"]
+    assert any("acts on Sphere grains only" in w and "coarse, fine get none" in w and "acts on nothing" in w
+               for w in plan.warnings)
+    assert plan.params.get("Max Angular Velocity") is None and plan.estimate["factors"]["physics"] == 1.0
+    # one powder of spheres: it acts there; the polyhedra are named
+    plan = C.plan_card(C.read_card(card_file(tmp_path, contact(shaped(TWO, "coarse", 'shape = "polyhedron"'),
+                                                               "rolling_resistance = 0.1"), "b.toml")))
+    assert plan.contact["physics_on"] and plan.contact["rolling_none"] == ["coarse"]
+    assert any("coarse gets none" in w for w in plan.warnings)
+    assert "rolling resistance on the Sphere grains" in dict(plan.choices)["Max Angular Velocity"]
+    from particula import report as R
+    txt = "\n".join(R._contact_text(plan.contact, [], {}))
+    assert "rolling resistance: 0.1, on Sphere grains only (spec 9.1): coarse gets none" in txt
+
+
+@pytest.mark.parametrize("stats, msg", [("aspect = 0.8", "aspect 0.8 is below 1"),
+                                        ("aspect = 1.4, solidity = 95", "solidity 95 is above 1"),
+                                        ("aspect = 1.4, circularity = 78", "circularity 78 is above 1.1")])
+def test_shape_from_values_out_of_range_are_refused(tmp_path, lib, stats, msg):
+    with pytest.raises(C.CardError, match=msg):
+        C.read_card(card_file(tmp_path, shaped(TWO, "fine", "shape_from = { " + stats + " }")))
+
+
+def test_shape_from_outside_the_table_is_warned(tmp_path, lib):
+    # aspect 8: the table's polyhedra reach about 3 (Elongation 3), so the nearest is used and the match is poor
+    plan = C.plan_card(C.read_card(card_file(tmp_path, shaped(TWO, "fine", "shape_from = { aspect = 8 }"))))
+    w = " ".join(plan.warnings)
+    assert "median aspect 8 is outside the Polyhedron table" in w and "matches poorly" in w
+
+
+def test_widening_after_narrowing_rewrites_the_width_entries(tmp_path, lib):
+    # max_grains 600 narrows the 8-wide container to about 4.4 (a narrow-container warning); the long
+    # polyhedra then widen it past 5: the narrow warning goes and the width entry says widened
+    body = shaped(TWO, "coarse", 'shape = "polyhedron"\nshape_settings = { Elongation = 10, Flatness = 3 }')
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body.replace('mode = "pour+tap"', 'mode = "pour+tap"\nmax_grains = 600'))))
+    assert plan.width_units > 8
+    assert not any(w.startswith("narrow container") for w in plan.warnings)
+    assert "widened for the coarse grains" in dict(plan.choices)["Container width"]
+    assert any("it was then widened to" in w for w in plan.warnings)
+
+
+def test_width_coarse_given_warns_that_a_drawn_grain_can_still_be_refused(tmp_path, lib):
+    body = shaped(TWO, "coarse", 'shape = "clump"\nshape_settings = { Spheres = 2 }')
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body.replace('mode = "pour+tap"', 'mode = "pour+tap"\nwidth_coarse = 8'))))
+    assert any("a seed that draws a grain longer than the width is refused (exit 2)" in w for w in plan.warnings)
+    fit = dict(plan.choices)["Container fit for irregular grains"]
+    assert "an estimate, not a bound" in fit and "400" not in fit and "neither refuses" not in fit
+
+
+def test_cohesion_sets_a_taller_container(tmp_path, lib):
+    # TWO: 1959 grains, mean volume 0.2945 (as test_automatic_choices), width 8: expected poured height
+    # N vbar / (phi pi/4 64) at phi 0.55 -> 5.71, so 1.5 x 5.71 + 2 = 10.57 -> 11; at 0.30 (cohesion on)
+    # 10.47 -> 1.5 x 10.47 + 2 = 17.7 -> 18 (half units up)
+    dry = C.plan_card(C.read_card(card_file(tmp_path, TWO)))
+    wet = C.plan_card(C.read_card(card_file(tmp_path, contact(TWO, "cohesion = 1e5"), "w.toml")))
+    assert wet.expected_pack_height == pytest.approx(dry.expected_pack_height * 0.55 / 0.30, rel=1e-12)
+    assert wet.container_height == C._ceil_half(1.5 * wet.expected_pack_height + 2)
+    t = dict(wet.choices)["Container height"]
+    assert "packing of 0.3 (rule: 0.3 with cohesion on" in t and "flags it overfilled" in t
+    given = C.plan_card(C.read_card(card_file(tmp_path, contact(TWO, "cohesion = 1e5").replace("[run]\n", "[run]\npoured_packing = 0.55\n"), "g.toml")))
+    assert given.container_height == dry.container_height
+    with pytest.raises(C.CardError, match="poured_packing"):
+        C.read_card(card_file(tmp_path, TWO.replace('mode = "pour+tap"', 'mode = "pour+tap"\npoured_packing = 0.9'), "x.toml"))
+
+
+def test_outer_radius_sampler_follows_the_programs_rules():
+    """The program draws a polyhedron's points again while its hull holds less than 0.05 of its
+    ellipsoid's volume (a regular tetrahedron in the unit sphere holds 8 / (9 sqrt 3) = 0.513 of
+    4.189, 0.1225), and clamps each Variation draw to 2 standard deviations:
+    exp(0.5 x 1 x 2) = e, so with Variation = 1, Corners 20 stays within round(20 exp(+/- 1)) = 7 to
+    54 and E F within 2 e x e."""
+    import numpy as np
+    from particula import shapes as sh
+    from scipy.spatial import ConvexHull
+    r = np.random.default_rng(5)
+    s4 = sh.check_settings("Polyhedron", {"Corners": 4})
+    for _ in range(50):
+        p = sh.draw_polyhedron(s4, r)
+        assert ConvexHull(p).volume >= 0.05 * 4 / 3 * np.pi * (1 - 1e-12)
+    s = sh.check_settings("Polyhedron", {"Corners": 20, "Elongation": 2, "Variation": 1})
+    for _ in range(200):
+        p = sh.draw_polyhedron(s, r)
+        assert 7 <= len(p) <= 55
+        assert p[:, 0].max() <= 2 * math.e * math.e + 1e-9           # x <= E F <= 2 e x e
+    z = [sh._clamped_normal(r) for _ in range(20000)]                # 20000 draws pass 2 sigma ~900 times
+    assert max(z) == 2.0 and min(z) == -2.0
+    # the sample size: 10 x Shapes x seeds within 1000 to 6000, and 6000 at 8 corners or fewer
+    assert sh.bound_samples({"Shapes": 50}, 3) == 1500 and sh.bound_samples({"Shapes": 10}, 3) == 1000
+    assert sh.bound_samples({"Shapes": 200}, 5) == 6000 and sh.bound_samples({"Shapes": 1, "Corners": 6}, 1) == 6000
+    # the hard cap 2 (0.125 / 0.05)^(1/3) e^(2/3) f^(1/3): Corners 4, E = F = 1, Variation 0: 2 x 2.5^(1/3) = 2.714
+    assert sh.outer_radius_cap(s4) == pytest.approx(2 * 2.5 ** (1 / 3), rel=1e-12)
+    # every Variation draws the full sample (Variation 0 used to draw only 40)
+    calls = []
+    real = sh.draw_polyhedron
+    def counting(*a, **k):
+        calls.append(1)
+        return real(*a, **k)
+    sh._BOUND_MEMO.clear()
+    try:
+        sh.draw_polyhedron = counting
+        sh.outer_radius_bound("Polyhedron", {"Corners": 12, "Shapes": 10}, seeds=3)
+    finally:
+        sh.draw_polyhedron = real
+    assert len(calls) == 1000
+
+
+# --- end to end: shapes, contact ladder and plateau through the program ------------------------
+def test_shaped_sticky_plateau_card_runs(exe, legacy, tmp_path, lib):
+    """A clump-file powder and a sphere powder, cohesion that needs a shorter step, tapping to a
+    plateau: every seed saves, the program's own step ratio is the tool's (the program now weighs
+    every grain by its true volume; 0.5 % for the rounding of the logged value), the poured state's
+    settled verdict is reported, the shape file reached the program from the seed folder, and the
+    report reads the true shapes."""
+    from particula import report
+    if legacy:
+        pytest.skip("the 1.3 build has none of this")
+    (tmp_path / "pair.csv").write_text("0,0,0,1\n1,0,0,0.6\n", encoding="utf-8")
+    body = TWO.replace('name = "coarse"\n', 'name = "coarse"\nshape = "clump"\nshape_file = "pair.csv"\n') \
+              .replace('mode = "pour+tap"', 'mode = "pour+tap"\ngrains = 250\nseeds = 2\nplateau = true\ntaps = 30\n'
+                       'plateau_window = 5\nwidth_coarse = 5\nparallel = 2\ntimeout_minutes = 20\n'
+                       '[contact]\ncohesion = 7.5e5\nrolling_resistance = 0.1')
+    out = tmp_path / "run"
+    rep = C.run_card(card_file(tmp_path, body), exe, str(out), log=lambda *a: None)
+    plan = json.load(open(out / "choices.json", encoding="utf-8"))
+    assert plan["time_step"] == 0.00501
+    for r in rep["seeds"]:
+        assert r["exit_code"] == 0 and r["saved"], r
+        assert r["cohesion_step_ratio"] == pytest.approx(plan["contact"]["step_ratio"], rel=0.005)
+        assert r["poured_settled"] in (True, False)
+        assert r["cohesion_step_ratio"] <= 0.5
+        assert r["tap_state"] in ("plateau", "limit") and r["taps_done"] <= 30
+        assert r["poured"]["true_shapes"] and "Clump" in r["poured"]["shape_types"]
+        sj = json.load(open(out / f"seed_{r['seed']}" / "Output1" / "Shapes.json", encoding="utf-8"))
+        assert any(x.get("type") == "Clump" and len(x.get("spheres", [])) == 2 for x in sj["shapes"])
+    txt = (out / "report.txt").read_text(encoding="utf-8")
+    assert "Tap curve" in txt and "cohesion: asked 7.5e+05, run 7.5e+05" in txt and "true shapes" in txt
+    assert rep["summary"]["tap_curve"][0][0] == 0

@@ -40,6 +40,29 @@ The program then exits by itself with an exit code: 0 finished and saved; 2 para
 
 Size distributions (PSD files, called PDFs in the parameter names) are text files in the "PDF Folder Name" folder inside the project folder, one "diameter,proportion" row per line, diameters in simulation units. Each line is trimmed; a line starting with "-" is a comment unless a digit or "." follows the "-". Blank lines, a byte order mark and Windows line endings are accepted, and rows with proportion 0 are skipped. With "Use Volume Proportion = False" a proportion is a share of the number of grains; with "True" a share of volume. A relative "Project Folder Path" such as "./" is taken from the folder the program is started in. Any text editor can be used to modify the parameter file and the PSD files.
 
+Powder cards (simulating a lab powder from its size data):
+
+A powder card is a short TOML text file that names the powders (from a powder library or a size-data file), their weight percentages and what to run. The Python tools in Tools/particula build the PSD and parameter files, choose the unit size, container, grain count, seeds and taps, run the seeds and write a report. From the Tools folder:
+
+    python -m particula card check mix.toml                     (every automatic choice, every warning and a run-time estimate; nothing runs)
+    python -m particula card run mix.toml --exe Particula.exe   (runs the seeds, writes the run folder and report.txt)
+
+Every automatic choice is written to choices.txt in the run folder with the card key that changes it. The main keys:
+
+  [[powder]]  name (library) or file (size data), weight_percent, density_g_cm3, and the grain shape:
+              shape = "sphere" (default), "polyhedron" (angular, milled powder) or "clump" (satellites, agglomerates),
+              shape_settings = { Corners = 12, Elongation = 1.4 }   (the names of the spec, section 9.3; letter case does not matter),
+              or shape_file = "grain.csv" (x,y,z rows for a polyhedron, x,y,z,r for a clump),
+              or shape_from = { aspect = 1.45, circularity = 0.74, solidity = 0.95, outlines = 250 } (SEM outline statistics; the map to 3D shapes is rough).
+              Every grain has the volume of the sphere of its size, so the size data and weights need no change for shape.
+  [run]       mode = "pour" or "pour+tap"; plateau = true taps until the packing stops rising (as ASTM B527 / ISO 3953 tap until the volume no longer changes), with taps as the most allowed (200), plateau_window (10) and plateau_change (0.002).
+  [contact]   rolling_resistance, cohesion (or surface_energy_J_m2 or hamaker_J), cohesion_range, max_angular_velocity, time_step_floor, cohesion_over_limit.
+              Rolling resistance acts on Sphere grains only; card check names the polyhedron and clump powders that get none.
+
+Cohesion and the time step: the program refuses cohesion too strong for its time step (the cohesion step ratio of the smallest grain above 0.5, a Bond number of about 20 for a grain on a flat wall at the default Fixed Delta Time of 0.01; every Bond number the tools print is for a grain on a flat wall). Physical cohesion of fine powder is usually much stronger, so the card first lowers Fixed Delta Time, down to time_step_floor (0.0025 by default, about 4 times the run time), and then caps the cohesion at the largest value that passes. choices.txt and the report then give the Bond numbers asked and run for the finest and coarsest sizes. cohesion_over_limit = "refuse" stops instead of capping. Cohesion Range is never changed.
+
+The report (report.txt in the run folder) gives the poured and tapped packing fraction and density in g/cm3, the Hausner ratio from one measure, the spread over seeds, whether each state settled, whether tapping reached the plateau (a seed that hit the tap limit gives a tapped density that is only a lower bound), the contact settings run against those asked, the grain shapes and a plain-text tap curve. Packs of polyhedra and clumps are measured with their true shapes. README.md has three worked examples (a sphere blend, a milled powder as polyhedra, and a small demonstration of a sticky powder with satellites as clumps).
+
 ========================================================================================
 
 3. Modifying and compiling the source code:

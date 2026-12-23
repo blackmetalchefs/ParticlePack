@@ -23,7 +23,19 @@ Hausner ratio always compare the same region.
 - density in g/cm3 = fraction (of the chosen measure) x the pack's solid density;
 - Hausner ratio = tapped density / poured density, per seed;
 - from RunInfo.json: grains requested, saved and lost, settled, overfilled, and when the build
-  writes them (spec 9.2) taps_done and tap_plateau_reached; TapCurve.csv when present.
+  writes them (spec 9.1, 9.2) poured_fraction, final_fraction, taps_done, tap_plateau_reached,
+  cohesion_step_ratio and poured_settled; TapCurve.csv when present.
+Per seed and overall the report says whether the poured state settled (`poured_settled`, or
+`settled` in a pour-only run; "not reported" by a build without the field) and whether the final
+state settled (`settled`), whether tapping reached the plateau or hit the tap limit (then the tapped
+density is a lower bound, and the report says so), the contact settings run beside the ones asked
+(choices.json; the program's own cohesion_step_ratio per seed) and the grain shapes. Packs with
+Polyhedron or Clump grains are measured with their true shapes: load_pack reads Shapes.json beside
+Results.dat and density.py uses it, and a pack whose Shapes.json is missing is left out with a
+warning. Their grains have the volume of the sphere of their equal-volume diameter d, so the
+solid density's weights d^3 are their true volumes. The tap curve in report.txt is the mean over
+the seeds of TapCurve.csv's fraction, the program's whole-container value (spec 9.2), which is
+not the report's measure; it shows the shape of the curve.
 The summary gives mean, sample standard deviation (n - 1), minimum and maximum over the seeds that
 saved; seeds that did not save are listed and left out.
 """
@@ -34,6 +46,7 @@ import csv
 import json
 import math
 import os
+import re
 import sys
 
 import numpy as np
@@ -85,6 +98,11 @@ def measure_pack(path, margin):
         out["core_fraction"] = None
         out["core_warning"] = f"core region empty with margins of {margin:.3g} units ({exc})"
     out["solid_density_g_cm3"] = solid_density(pack)
+    shp = getattr(pack, "shapes", None)
+    ids = getattr(pack, "shape_id", None)
+    out["shape_types"] = (sorted({shp.shapes[i].type for i in set(ids.tolist()) if i >= 0})
+                          if shp is not None and ids is not None else ["Sphere"])
+    out["true_shapes"] = any(t in ("Polyhedron", "Clump") for t in out["shape_types"])
     return out
 
 
@@ -133,19 +151,39 @@ def _error_message(seed_dir):
     return None
 
 
+def _shapes_outer(seed_dir):
+    """{group: outer_radius_max} from the program's `SHAPES group=... outer_radius_max=...` lines."""
+    log = os.path.join(seed_dir, "run.log")
+    out = {}
+    if os.path.isfile(log):
+        with open(log, encoding="utf-8", errors="replace") as fh:
+            for m in re.finditer(r"SHAPES group=(\S+) type=\S+ shapes=\d+ outer_radius_max=([0-9.eE+-]+)", fh.read()):
+                try:
+                    out[m.group(1)] = float(m.group(2))
+                except ValueError:
+                    pass
+    return out
+
+
 def _tap_curve(path):
+    """(rows, problem): the rows of TapCurve.csv up to the first unreadable one (a missing field or a
+    value that is not a finite number), and a note on that row, or None when every row reads."""
     if not os.path.isfile(path):
-        return None
+        return None, None
     with open(path, encoding="utf-8-sig") as fh:
         rows = list(csv.DictReader(fh))
     out = []
-    for r in rows:
+    for k, r in enumerate(rows, 2):            # line 1 is the header
         try:
-            out.append({"tap": int(float(r["tap"])), "height": float(r["height"]),
-                        "fraction": float(r["fraction"])})
-        except (KeyError, ValueError):
-            return None
-    return out
+            row = {"tap": int(float(r["tap"])), "height": float(r["height"]), "fraction": float(r["fraction"])}
+            if not all(math.isfinite(v) for v in row.values()):
+                raise ValueError("not a finite number")
+        except (KeyError, ValueError, TypeError) as exc:
+            why = "a field is missing" if isinstance(exc, (KeyError, TypeError)) else "a value is not a finite number"
+            return out, (f"TapCurve.csv line {k} is unreadable ({why}); the tap curve keeps the {len(out)} "
+                         "rows before it")
+        out.append(row)
+    return out, None
 
 
 def build(folder: str) -> dict:
@@ -172,14 +210,24 @@ def build(folder: str) -> dict:
             with open(info_path, encoding="utf-8-sig") as fh:
                 info = json.load(fh)
         for k in ("requested_grains", "saved_grains", "lost_grains", "settled", "overfilled",
-                  "taps_done", "tap_plateau_reached", "poured_fraction", "final_fraction"):
+                  "taps_done", "tap_plateau_reached", "poured_fraction", "final_fraction",
+                  "cohesion_step_ratio", "poured_settled"):
             row[k] = None if info is None else info.get(k)
+        # poured and final state settled: in a pour-only run the final state is the poured one
+        row["final_settled"] = row["settled"]
+        if not tapped:
+            row["poured_settled"] = row["settled"]
         row["saved"] = row.get("exit_code") == 0 and os.path.isfile(os.path.join(save, "Results.dat"))
         row["poured"] = row["tapped"] = None
         if not row["saved"]:
             msg = row.get("error") or _error_message(sd)
             why = "killed at the time limit" if row.get("timed_out") else f"exit {row.get('exit_code')}"
             warnings.append(f"seed {s}: no final pack ({why}" + (f": {msg}" if msg else "") + "); left out")
+            if msg and "does not fit in the container" in msg:
+                warnings.append(f"seed {s}: the program refused this seed because one of the grains it drew is longer "
+                                "than the container is wide (its fit rule, spec 9.3); the tool's estimate of the "
+                                "longest grain was too short. Leave [run] width_coarse out so the tool widens the "
+                                "container, or give a larger width_coarse")
             if msg and "unknown" in msg.lower():
                 warnings.append("this build does not know a key the card asked for (spec 9.1/9.2 keys need the "
                                 "tap-density physics build)")
@@ -192,9 +240,25 @@ def build(folder: str) -> dict:
             except (ValueError, OSError) as exc:
                 row["saved"] = False
                 warnings.append(f"seed {s}: pack unreadable ({exc}); left out")
-        row["tap_curve"] = _tap_curve(os.path.join(save, "TapCurve.csv"))
+        row["outer_radius_max"] = _shapes_outer(sd)
+        row["tap_curve"], bad_curve = _tap_curve(os.path.join(save, "TapCurve.csv"))
+        if bad_curve:
+            warnings.append(f"seed {s}: {bad_curve}")
+        if not row["saved"]:
+            # the RunInfo.json of a seed without a final pack describes its poured save: no final state
+            row["final_settled"] = row["settled"] = row["overfilled"] = None
+            row["tap_plateau_reached"] = None
+            if tapped:
+                row["taps_done"] = max((t["tap"] for t in row["tap_curve"] or []), default=None)
         if row["settled"] is False:
             warnings.append(f"seed {s}: the pack had not settled when it was saved (settled: false)")
+        if tapped and row["poured_settled"] is False:
+            warnings.append(f"seed {s}: the poured pack had not settled when it was saved (poured_settled: false)")
+        # a seed without a final pack has no tapped state: no "lower bound" for it
+        row["tap_state"] = _tap_state(row, plan) if tapped and row["saved"] else None
+        if row["tap_state"] == "limit":
+            warnings.append(f"seed {s}: the tap limit ({row['taps_done']} taps) was reached before the plateau: its "
+                            "tapped density is a lower bound")
         if row["overfilled"] is True:
             warnings.append(f"seed {s}: overfilled: grains at rest above the rim")
         if isinstance(row["lost_grains"], int) and row["lost_grains"] > 0:
@@ -238,6 +302,15 @@ def build(folder: str) -> dict:
         summary["hausner"] = _stats([r["hausner"] for r in ok])
         summary["taps_done"] = [r["taps_done"] for r in ok]
         summary["tap_plateau_reached"] = [r["tap_plateau_reached"] for r in ok]
+        summary["tap_states"] = [r["tap_state"] for r in ok]
+        summary["tapped_lower_bound"] = any(t == "limit" for t in summary["tap_states"])
+        summary["tap_curve"] = mean_tap_curve([r["tap_curve"] for r in ok])
+    summary["poured_settled"] = [r["poured_settled"] for r in ok]
+    summary["final_settled"] = [r["final_settled"] for r in ok]
+    summary["cohesion_step_ratio"] = [r["cohesion_step_ratio"] for r in ok]
+    shapes_run = sorted({t for r in ok for st in states if r.get(st) for t in r[st]["shape_types"]})
+    summary["shape_types"] = shapes_run
+    summary["true_shapes"] = any(r[st]["true_shapes"] for r in ok for st in states if r.get(st))
     rep = {"folder": folder, "card": plan["card"], "title": plan["title"], "mode": plan["mode"],
            "validation_note": VALIDATION_NOTE, "summary": summary, "seeds": seeds,
            "warnings": list(dict.fromkeys(warnings)),
@@ -246,10 +319,52 @@ def build(folder: str) -> dict:
                         "seeds": plan["seeds"], "taps": plan["taps"], "tap_height": plan["tap_height"],
                         "friction": plan["friction"], "solid_density_g_cm3": plan["solid_density_g_cm3"],
                         "core_margin_units": margin, "fines_cut": plan.get("fines_cut"),
-                        "cohesion": plan.get("cohesion"),
+                        "cohesion": plan.get("cohesion"), "contact": plan.get("contact") or {},
+                        "plateau": plan.get("plateau"), "time_step": plan.get("time_step"),
                         "parameters_file": os.path.join(folder, "Parameters.txt"),
                         "groups": plan["groups"]}}
     return rep
+
+
+def _tap_state(row, plan):
+    """"plateau", "limit" (tap limit hit without the plateau), "fixed" (a fixed tap count, no
+    plateau asked) or None (not known)."""
+    if not plan.get("plateau"):
+        return "fixed"
+    if row.get("tap_plateau_reached") is True:
+        return "plateau"
+    if row.get("tap_plateau_reached") is False:
+        return "limit"
+    return None
+
+
+def mean_tap_curve(curves):
+    """[(tap, mean fraction, number of seeds)] over the seeds' tap curves; a tap counts the seeds
+    whose curve reaches it (a plateau run stops at its own tap)."""
+    acc = {}
+    for c in curves:
+        for r in c or []:
+            if math.isfinite(r["fraction"]):
+                acc.setdefault(r["tap"], []).append(r["fraction"])
+    return [(t, float(np.mean(v)), len(v)) for t, v in sorted(acc.items())]
+
+
+def tap_curve_text(curve, rows=21, width=40):
+    """A plain-text plot of the mean tap curve: at most `rows` lines (every k-th tap and the last),
+    a bar from the lowest to the highest mean fraction."""
+    if not curve:
+        return []
+    k = max(1, math.ceil((len(curve) - 1) / (rows - 1)))
+    pick = curve[::k]
+    if pick[-1][0] != curve[-1][0]:
+        pick.append(curve[-1])
+    lo = min(f for _, f, _ in curve)
+    hi = max(f for _, f, _ in curve)
+    span = hi - lo if hi > lo else 1.0
+    out = [f"  {'tap':>5} {'fraction %':>10} {'seeds':>5}  {lo * 100:.2f} % to {hi * 100:.2f} %"]
+    for t, f, n in pick:
+        out.append(f"  {t:>5} {f * 100:>10.2f} {n:>5}  " + "#" * (1 + int(round((f - lo) / span * (width - 1)))))
+    return out
 
 
 def _fmt(st, k=4, pct=False):
@@ -276,23 +391,38 @@ def text(rep: dict) -> str:
     other = "whole_fraction" if me == "core" else "core_fraction"
     L.append(f"  for comparison, {'whole pack' if me == 'core' else 'core'}: {_fmt(s['poured'][other], pct=True)}")
     if "tapped" in s:
-        done = ", ".join("-" if t is None else str(t) for t in s["taps_done"])
-        plat = ", ".join("-" if t is None else str(t) for t in s["tap_plateau_reached"])
+        done = ", ".join("-" if t is None else str(t) for t in s["taps_done"]) or "none (no seed saved a pack)"
+        plat = ", ".join("-" if t is None else str(t) for t in s["tap_plateau_reached"]) or "none"
         L.append(f"Tapped state ({st['taps']} taps asked; taps done per seed: {done}; plateau reached: {plat})")
         L.append(f"  packing fraction ({name}): {_fmt(s['tapped']['fraction'], pct=True)}")
         L.append(f"  density ({name}): {_fmt(s['tapped']['density_g_cm3'])} g/cm3")
         L.append(f"  for comparison, {'whole pack' if me == 'core' else 'core'}: {_fmt(s['tapped'][other], pct=True)}")
         L.append(f"Hausner ratio ({name}, tapped / poured density): {_fmt(s['hausner'])}")
+        states = s.get("tap_states") or []
+        if any(t == "limit" for t in states):
+            L.append(f"  The tap limit was hit before the plateau in {sum(t == 'limit' for t in states)} of {len(states)} "
+                     "seeds: their tapped density and Hausner ratio are lower bounds (raise [run] taps)")
+        elif states and all(t == "plateau" for t in states):
+            L.append("  Every seed reached the tap plateau (spec 9.2)")
+    L.append("")
+    L.append("States settled (per seed that saved): poured " + _flags(s.get("poured_settled"))
+             + "; final " + _flags(s.get("final_settled")))
+    if "tapped" in s:
+        L.append("Tapping per seed: " + (", ".join({"plateau": "plateau reached", "limit": "tap limit hit (lower bound)",
+                                                   "fixed": "fixed tap count"}.get(t, "not reported")
+                                                  for t in s.get("tap_states") or []) or "none (no seed saved a pack)"))
     L.append("")
     L.append(f"Seeds (fractions: {name}, %)")
-    L.append(f"  {'seed':>4} {'exit':>4} {'requested':>9} {'saved':>6} {'lost':>5} {'settled':>7} "
-             f"{'overfilled':>10} {'taps':>5} {'poured':>8} {'tapped':>8} {'hausner':>7}")
+    L.append(f"  {'seed':>4} {'exit':>4} {'requested':>9} {'saved':>6} {'lost':>5} {'poured settled':>14} "
+             f"{'final settled':>13} {'overfilled':>10} {'taps':>5} {'tapping':>9} {'poured':>8} {'tapped':>8} "
+             f"{'hausner':>7}")
     for r in rep["seeds"]:
         def f(x, k):
             return "-" if x is None else (f"{x * 100:.2f}" if k == "pct" else f"{x:.4g}" if k == "g" else str(x))
         L.append(f"  {r['seed']:>4} {f(r.get('exit_code'), ''):>4} {f(r['requested_grains'], ''):>9} "
-                 f"{f(r['saved_grains'], ''):>6} {f(r['lost_grains'], ''):>5} {f(r['settled'], ''):>7} "
-                 f"{f(r['overfilled'], ''):>10} {f(r['taps_done'], ''):>5} "
+                 f"{f(r['saved_grains'], ''):>6} {f(r['lost_grains'], ''):>5} {f(r.get('poured_settled'), ''):>14} "
+                 f"{f(r.get('final_settled'), ''):>13} {f(r['overfilled'], ''):>10} {f(r['taps_done'], ''):>5} "
+                 f"{f(r.get('tap_state'), ''):>9} "
                  f"{f(r['poured']['fraction'] if r.get('poured') else None, 'pct'):>8} "
                  f"{f(r['tapped']['fraction'] if r.get('tapped') else None, 'pct'):>8} {f(r['hausner'], 'g'):>7}")
     L.append("")
@@ -309,12 +439,86 @@ def text(rep: dict) -> str:
         act = g.get("weight_percent_actual", g["weight_percent"])
         L.append(f"  powder {g['label']}: {g['weight_percent']:g} wt % in the card, {act:.4g} wt % in the run, "
                  f"{g['density_g_cm3']:g} g/cm3, {g['number_share'] * 100:.3g} % of the grains ({g['source']})")
+    for g in st["groups"]:
+        line = f"  grains of {g['label']}: {_shape_text(g)}"
+        k = rep["settings"]["groups"].index(g) + 1
+        got = [r.get("outer_radius_max", {}).get(f"B1-G{k}") for r in rep["seeds"]]
+        if g.get("shape") and any(x is not None for x in got):
+            est = g["shape"].get("outer_radius_bound")
+            line += ("; largest outer radius the program drew, per seed: "
+                     + ", ".join("-" if x is None else f"{x:.3g}" for x in got)
+                     + (f" (the tool's estimate {est:.3g})" if est else ""))
+        L.append(line)
+    if s.get("true_shapes"):
+        L.append("  packing fractions of the Polyhedron and Clump grains are from their true shapes (Shapes.json); "
+                 "every grain has the volume of the sphere of its PSD diameter")
+    L += _contact_text(st.get("contact") or {}, s.get("cohesion_step_ratio") or [], st)
     L.append(f"  parameters: {st['parameters_file']}")
+    curve = s.get("tap_curve")
+    if curve:
+        L.append("")
+        L.append("Tap curve (mean over the seeds of TapCurve.csv: the program's whole-container fraction, not the "
+                 "measure above)")
+        L += tap_curve_text(curve)
+        if len({n for _, _, n in curve}) > 1:
+            L.append("  (each tap is the mean over the seeds still tapping, the 'seeds' column: when a seed stops, "
+                     "at its plateau or limit, the mean shifts to the others)")
     if rep["warnings"]:
         L.append("")
         L.append("Warnings")
         L += [f"  - {w}" for w in rep["warnings"]]
     return "\n".join(L) + "\n"
+
+
+def _flags(v):
+    if not v:
+        return "-"
+    return ", ".join("yes" if x is True else "NO" if x is False else "not reported" for x in v)
+
+
+def _shape_text(g):
+    sh = g.get("shape")
+    if not sh:
+        return "Sphere"
+    if sh.get("files"):
+        return f"{sh['type']} from {len(sh['files'])} shape file(s)"
+    return f"{sh['type']} ({sh.get('parameters', '')})" + (" suggested from outline statistics" if sh.get("suggested") else "")
+
+
+def _contact_text(ct, ratios, st):
+    if not ct:
+        return []
+    out = []
+    asked, run = ct.get("cohesion_asked"), ct.get("cohesion")
+    if asked:
+        out.append(f"  cohesion: asked {asked:.4g}, run {run:.4g} simulation units"
+                   + (f" (CAPPED at {run / asked * 100:.3g} % of the value asked: see choices.txt)" if ct.get("capped") else "")
+                   + f"; cohesion range {ct.get('cohesion_range', 0.02):g}")
+        planned = ct.get("step_ratio")
+        got = ", ".join("-" if x is None else f"{x:.3g}" for x in ratios)
+        out.append(f"  cohesion step ratio: planned {planned:.3g} (limit {ct.get('step_ratio_limit', 0.5):g}); "
+                   f"the program's per seed: {got}")
+        if ct.get("bond"):
+            b = ct["bond"]
+            out.append(f"  Bond number (grain on a flat wall) asked -> run: finest {b['finest']['d_um']:.3g} um {b['finest']['asked']:.3g} -> "
+                       f"{b['finest']['run']:.3g}; coarsest {b['coarsest']['d_um']:.3g} um {b['coarsest']['asked']:.3g} -> "
+                       f"{b['coarsest']['run']:.3g}")
+    else:
+        out.append("  cohesion: none")
+    rr = ct.get("rolling_resistance")
+    none = ct.get("rolling_none") or []
+    if rr and none:
+        out.append(f"  rolling resistance: {rr:g}, on Sphere grains only (spec 9.1): " + ", ".join(none)
+                   + (" gets" if len(none) == 1 else " get") + " none"
+                   + ("" if ct.get("rolling_acts", True) else "; no powder is spheres, so it acted on nothing"))
+    else:
+        out.append(f"  rolling resistance: {rr:g}" if rr else "  rolling resistance: none")
+    dt = ct.get("time_step", st.get("time_step") or 0.01)
+    out.append(f"  Fixed Delta Time {dt:g}" + (f" (lowered from {ct.get('time_step_default', 0.01):g} for the cohesion)"
+                                              if dt < ct.get("time_step_default", 0.01) and not ct.get("time_step_given") else ""))
+    w = ct.get("max_angular_velocity")
+    out.append(f"  Max Angular Velocity {w:g} rad/s" if w else "  Max Angular Velocity: the prefabs' 7 rad/s")
+    return out
 
 
 def _finite(o):
@@ -338,7 +542,8 @@ def write(rep: dict, folder: str):
             "lost_grains", "settled", "overfilled", "measure", "poured_fraction", "poured_density_g_cm3",
             "tapped_fraction", "tapped_density_g_cm3", "hausner", "poured_core_fraction",
             "poured_whole_fraction", "tapped_core_fraction", "tapped_whole_fraction",
-            "solid_density_g_cm3", "taps_done", "tap_plateau_reached"]
+            "solid_density_g_cm3", "taps_done", "tap_plateau_reached", "tap_state", "poured_settled",
+            "final_settled", "cohesion_step_ratio", "program_poured_fraction", "program_final_fraction"]
     with open(os.path.join(folder, "seeds.csv"), "w", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh, lineterminator="\n")
         w.writerow(cols)
@@ -349,7 +554,9 @@ def write(rep: dict, folder: str):
                         r["overfilled"], rep["summary"]["measure"], po.get("fraction"), po.get("density_g_cm3"),
                         ta.get("fraction"), ta.get("density_g_cm3"), r["hausner"], po.get("core_fraction"),
                         po.get("whole_fraction"), ta.get("core_fraction"), ta.get("whole_fraction"),
-                        (ta or po).get("solid_density_g_cm3"), r["taps_done"], r["tap_plateau_reached"]])
+                        (ta or po).get("solid_density_g_cm3"), r["taps_done"], r["tap_plateau_reached"],
+                        r.get("tap_state"), r.get("poured_settled"), r.get("final_settled"),
+                        r.get("cohesion_step_ratio"), r.get("poured_fraction"), r.get("final_fraction")])
 
 
 def main(argv=None) -> int:

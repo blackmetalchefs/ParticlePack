@@ -78,3 +78,56 @@ def test_lengths_must_be_finite_and_not_negative(bad):
 def test_nm_factor():
     # 2000 nm = 2 um = 0.1 units at 20 um per unit
     assert ph.nm_to_units(2000.0, 20.0) == pytest.approx(0.1, rel=TOL)
+
+
+# --- the cohesion step limit (spec 9.1) --------------------------------------------------------
+# A grain of d = 1 at rho = 6 / pi has mass rho pi d^3 / 6 = 1 exactly, which makes every value below
+# a one-line hand calculation.
+RHO1 = 6 / math.pi
+
+
+def test_sphere_mass_and_bond_numbers_by_hand():
+    assert ph.sphere_mass(1.0, RHO1) == pytest.approx(1.0, rel=TOL)
+    assert ph.sphere_mass(2.0, 4430.0) == pytest.approx(4430 * math.pi * 8 / 6, rel=TOL)
+    # C = 8: on a wall C d/2 = 4 over the weight g; an equal pair C d/4 = 2 over g
+    assert ph.bond_number(8.0, 1.0, RHO1) == pytest.approx(4 / 9.81, rel=TOL)
+    assert ph.bond_number_pair(8.0, 1.0, RHO1) == pytest.approx(2 / 9.81, rel=TOL)
+
+
+def test_step_ratio_by_hand():
+    # (C R*/m) dt^2 / delta = 8 x 0.25 / 1 x 1e-4 / 0.02 = 0.01
+    assert ph.cohesion_step_ratio(8.0, 1.0, RHO1, 0.01, 0.02) == pytest.approx(0.01, rel=TOL)
+    # closed form 3 C dt^2 / (2 pi rho d^2 delta) at d = 0.5, rho = 4000, C = 1e5:
+    # 3 x 1e5 x 1e-4 / (2 pi x 4000 x 0.25 x 0.02) = 30 / 125.6637 = 0.238732
+    assert ph.cohesion_step_ratio(1e5, 0.5, 4000.0, 0.01, 0.02) == pytest.approx(0.238732, rel=1e-5)
+    # s falls as dt^2 and as 1/d^2
+    s = ph.cohesion_step_ratio(1e5, 0.5, 4000.0, 0.01, 0.02)
+    assert ph.cohesion_step_ratio(1e5, 0.5, 4000.0, 0.005, 0.02) == pytest.approx(s / 4, rel=TOL)
+    assert ph.cohesion_step_ratio(1e5, 0.25, 4000.0, 0.01, 0.02) == pytest.approx(s * 4, rel=TOL)
+
+
+def test_largest_cohesion_and_time_step_that_pass():
+    # C for s = 0.5 at d = 1, m = 1, dt 0.01, delta 0.02: 0.5 x 1 x 0.02 / (0.25 x 1e-4) = 400
+    assert ph.max_cohesion_for_step(0.5, 1.0, RHO1, 0.01, 0.02) == pytest.approx(400.0, rel=TOL)
+    # dt for s = 0.5 with C = 8: sqrt(0.5 x 0.02 x 1 / (8 x 0.25)) = sqrt(0.005) = 0.0707107
+    assert ph.max_time_step_for_cohesion(0.5, 8.0, 1.0, RHO1, 0.02) == pytest.approx(math.sqrt(0.005), rel=TOL)
+    # both are the inverses of the step ratio
+    assert ph.cohesion_step_ratio(400.0, 1.0, RHO1, 0.01, 0.02) == pytest.approx(0.5, rel=TOL)
+    assert ph.cohesion_step_ratio(8.0, 1.0, RHO1, math.sqrt(0.005), 0.02) == pytest.approx(0.5, rel=TOL)
+
+
+@pytest.mark.parametrize("d, rho", [(1.0, 4430.0), (0.2, 7900.0), (3.0, 2700.0)])
+def test_the_limit_is_a_pair_bond_number_of_about_10_at_the_defaults(d, rho):
+    # pair Bond number = s delta / (g dt^2) = 0.5 x 0.02 / (9.81 x 1e-4) = 10.194 at any size and density
+    # (and the grain-on-wall Bond number twice that, 20.39)
+    C = ph.max_cohesion_for_step(0.5, d, rho, 0.01, 0.02)
+    assert ph.bond_number_pair(C, d, rho) == pytest.approx(0.5 * 0.02 / (9.81 * 1e-4), rel=1e-12)
+    assert ph.bond_number_pair(C, d, rho) == pytest.approx(10.194, rel=1e-4)
+    assert ph.bond_number(C, d, rho) == pytest.approx(20.387, rel=1e-4)
+
+
+def test_limits_and_spin():
+    assert ph.step_ratio_limit(False) == 0.5 and ph.step_ratio_limit(True) == 0.005
+    # free fall from 10 units: sqrt(2 x 9.81 x 10) = 14.007; rolling at 2 units/s, d 0.5: 8 rad/s
+    assert ph.free_fall_speed(10.0) == pytest.approx(math.sqrt(196.2), rel=TOL)
+    assert ph.rolling_spin(2.0, 0.5) == pytest.approx(8.0, rel=TOL)

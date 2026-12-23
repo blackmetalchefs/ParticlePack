@@ -161,3 +161,217 @@ def test_report_command_writes_the_files(folder, capsys):
         assert os.path.isfile(os.path.join(folder, f))
     rows = open(os.path.join(folder, "seeds.csv"), encoding="utf-8").read().splitlines()
     assert len(rows) == 4 and ",core," in rows[1]
+
+
+# --- settled states, the plateau, the tap curve, contact and shapes ------------------------------
+def planned_folder(tmp_path, card_extra, seeds=2):
+    """A planned run of the one-powder card with `card_extra` lines in [run] (and after), and the
+    lattice packs of `folder` in every seed; returns (folder, plan)."""
+    powder_file(str(tmp_path / "lib"), "p", [20.0], 8.0)
+    card = tmp_path / "c.toml"
+    card.write_text('library = "lib"\n[[powder]]\nname = "p"\nweight_percent = 100\n'
+                    f'[run]\nmode = "pour+tap"\nwidth_coarse = 8\nseeds = {seeds}\n' + card_extra, encoding="utf-8")
+    plan = C.plan_card(C.read_card(str(card)))
+    out = tmp_path / "run"
+    C.write_plan(plan, str(out))
+    for s in plan.seeds:
+        o = out / f"seed_{s}" / "Output1"
+        write_pack(str(o / "Results.dat"), 0.5, 0.5, 4.0, 5.5, 8000)
+        write_pack(str(o / "Results_poured.dat"), 0.5, 0.55, 4.0, 5.5, 8000)
+        (out / f"seed_{s}" / "run_result.json").write_text('{"exit_code": 0, "timed_out": false, "seconds": 1}')
+    return str(out), plan
+
+
+def info_file(folder, seed, **kw):
+    info = {"container": {"type": "Cylinder", "inner_diameter": 8.0, "height": 12.0, "floor_z": 0.0},
+            "requested_grains": 10, "saved_grains": 10, "lost_grains": 0, "settled": True, "overfilled": False}
+    info.update(kw)
+    with open(os.path.join(folder, f"seed_{seed}", "Output1", "RunInfo.json"), "w", encoding="utf-8") as fh:
+        json.dump(info, fh)
+
+
+def test_plateau_reached_or_tap_limit_hit(tmp_path):
+    folder, plan = planned_folder(tmp_path, "plateau = true\ntaps = 20\nplateau_window = 5\n")
+    info_file(folder, 1, taps_done=12, tap_plateau_reached=True)
+    info_file(folder, 2, taps_done=20, tap_plateau_reached=False)
+    rep = R.build(folder)
+    assert [r["tap_state"] for r in rep["seeds"]] == ["plateau", "limit"]
+    assert rep["summary"]["tapped_lower_bound"] is True
+    assert any("seed 2: the tap limit (20 taps) was reached before the plateau" in w and "lower bound" in w
+               for w in rep["warnings"])
+    assert not any("only 12 of 20 taps" in w for w in rep["warnings"])    # a plateau is not a short run
+    txt = R.text(rep)
+    assert "lower bounds" in txt and "plateau reached, tap limit hit (lower bound)" in txt
+    # both reached: no lower bound
+    info_file(folder, 2, taps_done=15, tap_plateau_reached=True)
+    rep = R.build(folder)
+    assert rep["summary"]["tapped_lower_bound"] is False and "Every seed reached the tap plateau" in R.text(rep)
+    # a seed stopped by Max Run Time (exit 5; the runner's own kill is timed_out with no exit code)
+    # has no tapped state, so no lower-bound warning; its RunInfo.json is the poured save's, so the
+    # final-state fields are blank and the taps done come from its tap curve (taps 0 to 7: 7)
+    (tmp_path / "run" / "seed_2" / "run_result.json").write_text('{"exit_code": 5, "timed_out": false}')
+    info_file(folder, 2, taps_done=0, tap_plateau_reached=False, settled=True)
+    with open(os.path.join(folder, "seed_2", "Output1", "TapCurve.csv"), "w", encoding="utf-8") as fh:
+        fh.write("tap,height,fraction\n" + "".join(f"{t},5.0,0.5\n" for t in range(8)))
+    rep = R.build(folder)
+    assert [r["tap_state"] for r in rep["seeds"]] == ["plateau", None]
+    assert not any("tap limit" in w for w in rep["warnings"])
+    assert any("seed 2: no final pack (exit 5" in w for w in rep["warnings"])
+    r2 = rep["seeds"][1]
+    assert r2["final_settled"] is None and r2["tap_plateau_reached"] is None and r2["taps_done"] == 7
+    # the runner's kill
+    (tmp_path / "run" / "seed_2" / "run_result.json").write_text('{"exit_code": null, "timed_out": true}')
+    assert any("seed 2: no final pack (killed at the time limit" in w for w in R.build(folder)["warnings"])
+
+
+def test_bad_tap_curve_rows_keep_the_good_ones(tmp_path):
+    # seed 1: a nan fraction on line 4 (tap 2): rows taps 0 and 1 kept; seed 2: a truncated row
+    # "1,5.1" on line 3: tap 0 kept. Mean: tap 0 (0.55 + 0.53) / 2 = 0.54 (2 seeds), tap 1 0.57 (1).
+    folder, _ = planned_folder(tmp_path, "taps = 2\n")
+    for s, body in ((1, "0,5.0,0.55\n1,5.0,0.57\n2,5.0,nan\n3,5.0,0.6\n"), (2, "0,5.0,0.53\n1,5.1\n")):
+        info_file(folder, s, taps_done=2)
+        with open(os.path.join(folder, f"seed_{s}", "Output1", "TapCurve.csv"), "w", encoding="utf-8") as fh:
+            fh.write("tap,height,fraction\n" + body)
+    rep = R.build(folder)
+    curve = rep["summary"]["tap_curve"]
+    assert [(t, n) for t, _, n in curve] == [(0, 2), (1, 1)]
+    assert [f for _, f, _ in curve] == pytest.approx([0.54, 0.57], rel=1e-12)
+    w = " ".join(rep["warnings"])
+    assert "seed 1: TapCurve.csv line 4 is unreadable (a value is not a finite number)" in w
+    assert "seed 2: TapCurve.csv line 3 is unreadable (a field is missing)" in w
+    txt = R.text(rep)                                   # the text report is still written
+    assert "Tap curve" in txt and "mean shifts to the others" in txt
+    # a non-finite fraction handed to the mean is skipped
+    assert R.mean_tap_curve([[{"tap": 0, "fraction": float("nan")}, {"tap": 1, "fraction": 0.5}]]) == [(1, 0.5, 1)]
+
+
+def test_fit_rule_refusal_is_said_in_plain_words(tmp_path):
+    folder, _ = planned_folder(tmp_path, "taps = 2\n")
+    sd = os.path.join(folder, "seed_2")
+    (tmp_path / "run" / "seed_2" / "run_result.json").write_text('{"exit_code": 2, "timed_out": false}')
+    with open(os.path.join(sd, "run.log"), "w", encoding="utf-8") as fh:
+        fh.write('PARTICULA ERROR code=2 msg="B1-G1 (Polyhedron): longest 9.1, width 8: the grain does not fit in '
+                 'the container; make the container wider"\n')
+    w = " ".join(R.build(folder)["warnings"])
+    assert "seed 2: the program refused this seed because one of the grains it drew is longer than the container" in w
+
+
+def test_poured_and_final_settled(tmp_path):
+    folder, _ = planned_folder(tmp_path, "taps = 5\n")
+    info_file(folder, 1, taps_done=5)                                   # a build without poured_settled
+    info_file(folder, 2, taps_done=5, poured_settled=False, settled=False)
+    rep = R.build(folder)
+    s = rep["summary"]
+    assert s["poured_settled"] == [None, False] and s["final_settled"] == [True, False]
+    w = " ".join(rep["warnings"])
+    assert "seed 2: the poured pack had not settled" in w and "seed 2: the pack had not settled" in w
+    assert "States settled (per seed that saved): poured not reported, NO; final yes, NO" in R.text(rep)
+
+
+def test_pour_only_run_takes_settled_for_the_poured_state(tmp_path):
+    powder_file(str(tmp_path / "lib"), "p", [20.0], 8.0)
+    card = tmp_path / "c.toml"
+    card.write_text('library = "lib"\n[[powder]]\nname = "p"\nweight_percent = 100\n[run]\nmode = "pour"\nseeds = 1\n',
+                    encoding="utf-8")
+    plan = C.plan_card(C.read_card(str(card)))
+    out = tmp_path / "run"
+    C.write_plan(plan, str(out))
+    write_pack(str(out / "seed_1" / "Output1" / "Results.dat"), 0.5, 0.5, 4.0, 5.5, 8000)
+    (out / "seed_1" / "run_result.json").write_text('{"exit_code": 0}')
+    info_file(str(out), 1, settled=False)
+    rep = R.build(str(out))
+    assert rep["seeds"][0]["poured_settled"] is False and rep["seeds"][0]["final_settled"] is False
+
+
+def test_mean_tap_curve_and_its_plot(tmp_path):
+    # seed 1: taps 0, 1, 2 at 0.55, 0.57, 0.58; seed 2 stopped after tap 1: 0.53, 0.55.
+    # mean: tap 0 (0.55 + 0.53) / 2 = 0.54 (2 seeds), tap 1 0.56 (2), tap 2 0.58 (1)
+    folder, _ = planned_folder(tmp_path, "taps = 2\n")
+    for s, rows in ((1, [(0, 0.55), (1, 0.57), (2, 0.58)]), (2, [(0, 0.53), (1, 0.55)])):
+        info_file(folder, s, taps_done=len(rows) - 1)
+        with open(os.path.join(folder, f"seed_{s}", "Output1", "TapCurve.csv"), "w", encoding="utf-8") as fh:
+            fh.write("tap,height,fraction\n" + "".join(f"{t},5.0,{f}\n" for t, f in rows))
+    rep = R.build(folder)
+    curve = rep["summary"]["tap_curve"]
+    assert [t for t, _, _ in curve] == [0, 1, 2] and [n for _, _, n in curve] == [2, 2, 1]
+    assert [f for _, f, _ in curve] == pytest.approx([0.54, 0.56, 0.58], rel=1e-12)
+    txt = R.text(rep)
+    assert "Tap curve (mean over the seeds of TapCurve.csv" in txt
+    lines = R.tap_curve_text(curve)
+    # bar from the lowest (one '#') to the highest (40)
+    assert lines[1].endswith(" #") and lines[-1].endswith("#" * 40) and "54.00" in lines[1]
+    # a long curve is thinned to at most 21 rows plus the header, and keeps the last tap
+    long = [(t, 0.5 + t * 1e-3, 3) for t in range(101)]
+    out = R.tap_curve_text(long)
+    assert len(out) <= 22 and out[-1].split()[0] == "100"
+
+
+def test_contact_settings_run_against_asked(tmp_path):
+    # the one-powder card: d = 1 unit at 8000 kg/m3; cohesion 1e8 is far above the limit and capped
+    folder, plan = planned_folder(tmp_path, "taps = 5\n[contact]\ncohesion = 1e8\nrolling_resistance = 0.1\n")
+    for s in (1, 2):
+        info_file(folder, s, taps_done=5, cohesion_step_ratio=0.46)
+    rep = R.build(folder)
+    assert rep["summary"]["cohesion_step_ratio"] == [0.46, 0.46]
+    txt = R.text(rep)
+    run = plan.contact["cohesion"]
+    assert f"cohesion: asked 1e+08, run {run:.4g} simulation units (CAPPED" in txt
+    assert "the program's per seed: 0.46, 0.46" in txt and "rolling resistance: 0.1" in txt
+    assert f"Fixed Delta Time {plan.time_step:g} (lowered from 0.01" in txt
+    assert "Max Angular Velocity" in txt and "Bond number (grain on a flat wall) asked -> run" in txt
+
+
+def test_polyhedron_and_clump_packs_are_measured_by_their_true_shapes(tmp_path):
+    """The report's measure loads Shapes.json beside the pack (density.py's true shapes), and the
+    solid density weights grains by their true volumes: polyhedra at 8000 and clumps at 4000 kg/m3,
+    Volume column pi d^3 / 6, so the expected value is sum(rho V) / sum(V) of that column."""
+    import shutil
+    from test_w4_shapes_density import make_pack
+    from particula import density as dn
+    from particula.results import load_pack
+    folder, _ = planned_folder(tmp_path, "taps = 5\n", seeds=1)
+    o = os.path.join(folder, "seed_1", "Output1")
+    for f in os.listdir(o):
+        os.remove(os.path.join(o, f))
+    make_pack(o)
+    rows = open(os.path.join(o, "Results.dat"), encoding="utf-8").read().splitlines()
+    out, rv = [rows[0]], []
+    for r in rows[1:]:
+        f = r.split()
+        rho = 8000 if "-G1-" in f[0] else 4000
+        f[12 - 1] = str(rho)
+        rv.append((rho, float(f[12])))
+        out.append(" ".join(f))
+    open(os.path.join(o, "Results.dat"), "w", encoding="utf-8").write("\n".join(out) + "\n")
+    shutil.copyfile(os.path.join(o, "Results.dat"), os.path.join(o, "Results_poured.dat"))
+    info_file(folder, 1, taps_done=5)
+    with open(os.path.join(o, "RunInfo.json"), encoding="utf-8") as fh:
+        info = json.load(fh)
+    info["container"] = {"type": "Cylinder", "inner_diameter": 6.6, "height": 6.0, "floor_z": 0.0}
+    with open(os.path.join(o, "RunInfo.json"), "w", encoding="utf-8") as fh:
+        json.dump(info, fh)
+    rep = R.build(folder)
+    m = rep["seeds"][0]["poured"]
+    assert m["true_shapes"] and m["shape_types"] == ["Clump", "Polyhedron"]
+    assert m["whole_fraction"] == pytest.approx(dn.whole_pack(load_pack(o, quiet=True)).fraction, rel=1e-12)
+    want = sum(r * v for r, v in rv) / sum(v for _, v in rv) / 1000
+    assert m["solid_density_g_cm3"] == pytest.approx(want, rel=1e-6)
+    assert "true shapes (Shapes.json)" in R.text(rep)
+    # without Shapes.json the pack is not measured as spheres by mistake: it is left out
+    os.remove(os.path.join(o, "Shapes.json"))
+    with open(os.path.join(o, "RunInfo.json"), "w", encoding="utf-8") as fh:
+        json.dump(dict(info, parameters={"Bed 1 Grain 1 Type": "Polyhedron"}), fh)
+    rep = R.build(folder)
+    assert not rep["seeds"][0]["saved"] and any("unreadable" in w for w in rep["warnings"])
+
+
+def test_program_outer_radius_is_quoted_per_seed(tmp_path):
+    folder, _ = planned_folder(tmp_path, "taps = 2\n")
+    for s, v in ((1, "1.71"), (2, "1.5")):
+        info_file(folder, s, taps_done=2)
+        with open(os.path.join(folder, f"seed_{s}", "run.log"), "w", encoding="utf-8") as fh:
+            fh.write(f"SHAPES group=B1-G1 type=Polyhedron shapes=200 outer_radius_max={v} source=settings seconds=0.4\n")
+    rep = R.build(folder)
+    assert [r["outer_radius_max"] for r in rep["seeds"]] == [{"B1-G1": 1.71}, {"B1-G1": 1.5}]
+    rep["settings"]["groups"][0]["shape"] = {"type": "Polyhedron", "parameters": "Corners = 4", "outer_radius_bound": 1.84}
+    assert "largest outer radius the program drew, per seed: 1.71, 1.5 (the tool's estimate 1.84)" in R.text(rep)

@@ -150,3 +150,58 @@ def tap_height_units(diameters, coarse_um, unit_um):
 def lift_mm_in_diameters(lift_mm, coarse_um):
     """A tapper's lift (mm) expressed in grain diameters (3 mm / 45 um = 66.7)."""
     return _pos(lift_mm, "lift (mm)") * 1000.0 / _pos(coarse_um, "coarse diameter (um)")
+
+
+# -- the cohesion step limit (spec 9.1) ---------------------------------------------------------
+# The program applies cohesion once per physics step, so it refuses a run whose cohesion step ratio
+#     s = (C R* / m) dt^2 / Cohesion Range
+# for an equal pair of the smallest grain (R* = R / 2 with R = d / 2 the equal-volume radius, m the
+# grain's mass) is above 0.5, or above 0.005 when anything has a Bounciness above 0. With the true
+# sphere mass m = rho pi d^3 / 6:
+#     s = (C d / 4) dt^2 / (m delta) = 3 C dt^2 / (2 pi rho d^2 delta).
+# The pair's Bond number C R* / (m g) is s delta / (g dt^2): at dt = 0.01 and delta = 0.02 that is
+# 20.4 s, so the limit 0.5 is a pair Bond number of 10.2 (a grain-on-wall Bond number, `bond_number`,
+# of 20.4). s falls as dt^2, so halving the time step allows four times the cohesion.
+STEP_RATIO_LIMIT = 0.5
+STEP_RATIO_LIMIT_BOUNCY = 0.005
+
+
+def step_ratio_limit(bouncy: bool) -> float:
+    """The largest cohesion step ratio the program runs: 0.5, or 0.005 with any Bounciness above 0."""
+    return STEP_RATIO_LIMIT_BOUNCY if bouncy else STEP_RATIO_LIMIT
+
+
+def sphere_mass(d, rho):
+    """rho pi d^3 / 6: the mass of a grain of equal-volume diameter d (every Sphere, Polyhedron and
+    Clump grain has the volume of the sphere of its PSD diameter)."""
+    return rho * math.pi * d ** 3 / 6.0
+
+
+def bond_number_pair(C, d, rho, g=G):
+    """Bond number of an equal pair: pull-off force C R* (R* = d / 4) over one grain's weight."""
+    return C * (d / 4.0) / (sphere_mass(d, rho) * g)
+
+
+def cohesion_step_ratio(C, d, rho, dt, cohesion_range):
+    """(C R* / m) dt^2 / Cohesion Range for an equal pair of grains of diameter d (R* = d / 4)."""
+    return C * (d / 4.0) / sphere_mass(d, rho) * dt * dt / cohesion_range
+
+
+def max_cohesion_for_step(limit, d, rho, dt, cohesion_range):
+    """The largest Cohesion whose step ratio for grains of diameter d is `limit`."""
+    return limit * sphere_mass(d, rho) * cohesion_range / ((d / 4.0) * dt * dt)
+
+
+def max_time_step_for_cohesion(limit, C, d, rho, cohesion_range):
+    """The largest Fixed Delta Time at which Cohesion C has the step ratio `limit` for diameter d."""
+    return math.sqrt(limit * cohesion_range * sphere_mass(d, rho) / (C * d / 4.0))
+
+
+def free_fall_speed(height, g=G):
+    """sqrt(2 g h): the speed after a free fall from `height` (units per simulated second)."""
+    return math.sqrt(2.0 * g * height)
+
+
+def rolling_spin(speed, d):
+    """2 v / d: the spin (rad/s) of a grain of diameter d rolling without slipping at speed v."""
+    return 2.0 * speed / d

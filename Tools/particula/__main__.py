@@ -92,12 +92,16 @@ def _card_cmd(a):
         print(plan.choices_text(), end="")
         print("\nParameter file that would be written:\n")
         print(plan.params.text(), end="")
+        print("\n" + card.summary_line(plan))
+        print("Nothing has been run. Run it with: python -m particula card run "
+              f"{a.card} --exe <Particula program>")
         return 0
     exe = a.exe or os.environ.get("PARTICULA_EXE")
     if not exe or not os.path.isfile(exe):
         raise ValueError("give --exe <Particula program> or set PARTICULA_EXE")
     out = a.out or card.default_out(a.card)
     print(plan.choices_text())
+    print(card.summary_line(plan))
     print(f"running {len(plan.seeds)} seeds into {out}")
     rep = card.run_plan(plan, out, exe, parallel=a.parallel)
     print(report.text(rep), end="")

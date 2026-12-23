@@ -27,6 +27,11 @@ the `.ocf` that holds the basis). A powder file holds:
     # import options, when the file needs them: basis, columns, sizes, edge_side, sheet, column,
     # unit_um, mesh, pan_lower_um, weight_column
     notes = "free text"
+    # grain shape (optional; a card's powder can override it as a whole): spec 9.3 and card.py
+    shape = "polyhedron"                       # "sphere" (default), "polyhedron" or "clump"
+    shape_settings = { Corners = 12, Elongation = 1.4 }
+    # or shape_file = "<points or spheres file beside this one>"
+    # or shape_from = { aspect = 1.4, circularity = 0.8 }   (statistics of SEM outlines)
 
 or, instead of size_file, the size data in the file itself:
 
@@ -47,12 +52,14 @@ import shutil
 from dataclasses import dataclass, field
 
 from . import importers
+from . import shapes as _shapes
 from .tomlio import TomlError, dumps_value, load_toml
 
 NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 KEYS = {"name", "material", "density_g_cm3", "density_source", "size_source", "date", "size_file",
         "format", "sha256", "notes", "size", "basis", "columns", "sizes", "edge_side", "sheet",
-        "column", "unit_um", "mesh", "pan_lower_um", "weight_column"}
+        "column", "unit_um", "mesh", "pan_lower_um", "weight_column",
+        "shape", "shape_settings", "shape_file", "shape_from"}
 REQUIRED = ("name", "material", "density_g_cm3", "density_source", "size_source", "date")
 IMPORT_OPTIONS = ("basis", "columns", "sizes", "edge_side", "sheet", "column", "unit_um", "mesh",
                   "pan_lower_um", "weight_column")
@@ -111,6 +118,7 @@ class Powder:
     path: str = ""
     notes: str = ""
     entry: dict = field(default_factory=dict, repr=False)
+    shape: dict | None = None             # shapes.parse_shape of the shape keys, or None (sphere)
 
 
 def _positive(v, what, where):
@@ -160,8 +168,12 @@ def parse_entry(entry: dict, path: str) -> Powder:
             raise LibraryError(f"{path}: size data: {exc}") from None
     else:
         sd = _inline_size(entry["size"], path)
+    try:
+        shape = _shapes.parse_shape(entry, path, os.path.dirname(os.path.abspath(path)))
+    except ValueError as exc:
+        raise LibraryError(str(exc)) from None
     return Powder(name, entry["material"], dens, entry["density_source"], entry["size_source"],
-                  entry["date"], sd, path, entry.get("notes", ""), entry)
+                  entry["date"], sd, path, entry.get("notes", ""), entry, shape)
 
 
 def _inline_size(tab, path):

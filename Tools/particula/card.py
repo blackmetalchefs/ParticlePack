@@ -17,22 +17,31 @@ A card (TOML; `#` starts a comment):
     density_g_cm3 = 4.43                # needed for a file; for a library powder it overrides
     weight_percent = 50
     # label = "fines"   format = "table"   basis = "volume"   (import options, see importers)
+    shape = "polyhedron"                # "sphere" (default), "polyhedron" or "clump" (spec 9.3)
+    shape_settings = { Corners = 12, Elongation = 1.4, Variation = 0.3 }
+    # or  shape_file = "grain.csv"      (rows x,y,z for a polyhedron, x,y,z,r for a clump)
+    # or  shape_from = { aspect = 1.4, circularity = 0.8, solidity = 0.96, outlines = 300 }
+    #     (SEM outline statistics, medians or one value per outline -> shapes.suggest_settings;
+    #     shape_settings then overrides single suggested settings)
 
     [run]
     mode = "pour+tap"                   # "pour" or "pour+tap"
     # Optional overrides of the automatic choices (each is explained in choices.txt):
-    # seeds = 3, taps = 50, tap_height_coarse = 1.0, plateau = false, friction = 0.5,
-    # unit_um = 45, width_coarse = 8, height_coarse = 6, grains = 3000, max_grains = 4000,
-    # max_fines_cut_percent = 5, parallel = 3, timeout_minutes = 60
+    # seeds = 3, taps = 50, tap_height_coarse = 1.0, plateau = false, plateau_change = 0.002,
+    # plateau_window = 10, friction = 0.5, unit_um = 45, width_coarse = 8, height_coarse = 6,
+    # grains = 3000, max_grains = 4000, max_fines_cut_percent = 5, parallel = 3, timeout_minutes = 60
 
     [contact]                           # optional, spec 9.1 (needs a build that has these keys)
     # rolling_resistance = 0.1
     # surface_energy_J_m2 = 0.05  (adhesion_model = "jkr" or "dmt")  or  hamaker_J = 3e-19,
     # separation_nm = 0.4  or  cohesion = 1.0e6 (simulation value);  cohesion_range = 0.02
+    # max_angular_velocity = 200        (rad/s; chosen automatically with rolling resistance or cohesion)
+    # time_step_floor = 0.0025          (the smallest Fixed Delta Time the tool may choose)
+    # cohesion_over_limit = "cap"       ("cap" or "refuse": what to do when even the floor is not enough)
 
     [parameters]                        # optional: parameter-file keys written as given
     # "Settle Max Time" = 40
-    # "Grain Type" = "Sphere"           # "Grain <setting>" applies to every powder's grain group
+    # "Grain Bounciness" = 0.1          # "Grain <setting>" applies to every powder's grain group
 
 Why TOML: the standard library reads it (Python 3.11+; the `tomli` backport on 3.9 and 3.10), it
 allows comments, and its values are typed, so `50` is a number and `"50"` is text, with no YAML
@@ -60,25 +69,59 @@ density. "Coarse diameter" d_c is the blend's volume-weighted D90.
    further, to no less than 3 coarse diameters. Below 3 the card is refused (raise max_grains or the
    fines cut). Each step taken is a warning in choices.txt and in the report, and so is any width
    under 5 coarse diameters.
-5. Container height: 1.5 x the expected poured pack height (packing 0.55) + 2 units, rounded up to
-   0.5, so the pack stays below the rim.
+5. Container height: 1.5 x the expected poured pack height + 2 units, rounded up to 0.5, so a pack
+   poured at the expected packing stays below the rim: 0.55, or 0.30 with cohesion on (a strongly
+   cohesive pack poured at 0.28); `[run] poured_packing` sets it. A looser pack can still stand above
+   the rim, and the report flags it overfilled.
 6. Seeds: 3; 5 when the blend's expected number of grains coarser than its volume D50 is below 50
    (fewer coarse grains make the coarse volume share vary from seed to seed). Seeds are 1, 2, 3...
    so the same card repeats exactly.
 7. Taps: 50 taps of 1 coarse diameter (in units), tap rate 0.8 per simulated second; the
-   validation found tap count and height move the result by 1 pp or less.
+   validation found tap count and height move the result by 1 pp or less. With `plateau = true`
+   (ASTM B527 / ISO 3953: tap until the volume no longer changes) tapping stops at the plateau of
+   spec 9.2 and `taps` is the most allowed: PLATEAU_TAPS by default, and never fewer than
+   2 x `plateau_window` (the program's rule). `plateau_change` and `plateau_window` set the rule.
 8. Friction 0.5, static and dynamic, grains and container (validation: Ti-6Al-4V on itself is 0.3
    to 0.5; 0.05 makes the poured pack already randomly close packed).
 9. One grain group per powder, with that powder's density, its rows of the blend PSD and its number
    share of the grains, so a blend of two materials keeps each grain's own density. Use Volume
    Proportion = False. A fines cut removes weight from the finer powders: the weight split in the
    run is stored beside the card's, and a warning is given when they differ by more than 0.5 wt %.
-10. Runs: `parallel` = 3 at once; time limit per run 10 minutes + 1 s per grain (not calibrated),
-    `Max Run Time` set 5 % (at least 2 minutes, at most a quarter of the limit) below it so the
-    program stops cleanly (exit 5) before it is killed. A rough run-time estimate,
-    120 s x (N / 900)^1.75 per run with 3 at once, is written into choices.txt; it is fitted to a few
-    runs on one computer and can be several times off.
-Cards run spheres only for now: `"Grain Type"` other than Sphere and `"Grain Scale"` are refused.
+10. Runs: `parallel` = 3 at once; time limit per run the longest of 10 minutes + 1 s per grain,
+    3 x the run-time estimate and 1.5 x the estimate with every tap allowed; `Max Run Time` set
+    5 % (at least 2 minutes, at most a quarter of the limit) below it so the program stops cleanly
+    (exit 5) before it is killed.
+    The run-time estimate (`estimate_seconds`) is the larger of a power law fitted to runs of the
+    snap build on one computer, 3 at a time (a factor of 2 off on the same computer, more on
+    another), and a step-count floor: simulated time (pour at the rain rate, settling, taps at the
+    tap rate) / Fixed Delta Time at the program's ceiling of Target Frame Rate x Time Scale steps
+    per wall second (150 with the template), so small packs at short steps get a long enough limit;
+    the limit also covers 2 x that floor with every tap allowed.
+11. Grain shapes (spec 9.3): each powder's `shape` becomes its group's `Type` and `Parameters`
+    (every setting written out, defaults filled in). Sphere, Polyhedron and Clump grains have the
+    volume of the sphere of their PSD diameter, so the size data, the weight shares, the grain count
+    and the fines cut need no change for shape. A shape file is copied into `shapes/` of the run
+    folder and of every seed folder (inside the program's project folder, outside its save folder).
+    The program refuses a group whose longest grain, 2 x outer radius x largest diameter, is wider
+    than the container, and warns above half the width: the tool estimates the outer radius from
+    the settings (`shapes.outer_radius_bound`: the largest of 1000 to 6000 shapes drawn by the
+    program's rule, x 1.05, x 1.10 at 8 corners or fewer; a rare drawn grain can still be longer) and widens the container to at
+    least twice the longest grain; with `width_coarse` given it warns instead (a seed can then be
+    refused, exit 2), and refuses a grain wider than the container.
+12. Contact (spec 9.1): the cohesion step ratio s of the smallest grain run (after the fines cut,
+    each group with its density) must stay under the program's limit (0.5; 0.005 with a Bounciness
+    above 0). The tool aims at STEP_SAFETY = 0.9 of it, a margin: the program computes s itself for
+    every group and refuses the run above the limit. Above it: (a) `Fixed Delta Time` is lowered, as far as
+    `time_step_floor` (TIME_STEP_FLOOR = 0.0025, a quarter of 0.01: up to 16 times the cohesion, for
+    about 4 times the run time), with `Deposition Rate Per Sec` held at the default run's rain rate,
+    min(the template's 100, 1 / (0.01 x Time Scale)) = 20 grains per simulated second; (b) then the cohesion is capped at the value that passes, and the Bond
+    numbers asked and run are written down; `cohesion_over_limit = "refuse"` refuses instead.
+    `Cohesion Range` is never changed. Rolling resistance acts on Sphere grains only: the tool names
+    the powders that get none, and with no Sphere powder it counts as off. With rolling resistance
+    (on spheres) or cohesion on, Max Angular Velocity is
+    2 x sqrt(2 g H) / d_min (rounded up, at least 7): the spin of the finest grain rolling at the
+    speed of a free fall from the top of the container (H, its height); the prefabs' 7 rad/s would
+    stop such a grain rolling at 7 d/2 units/s and make it slide instead.
 '''
 from __future__ import annotations
 
@@ -95,40 +138,57 @@ import numpy as np
 
 from . import importers, physical
 from . import psd as P
+from . import shapes as SH
 from .library import Library, LibraryError, nearest, unknown_key_message
 from .params import Params, fmt_number
 from .tomlio import TomlError, load_toml
 
 TOP_KEYS = {"title", "library", "powder", "run", "contact", "parameters"}
 POWDER_KEYS = {"name", "file", "weight_percent", "density_g_cm3", "label", "format", "basis",
-               "columns", "sizes", "edge_side", "sheet", "column", "mesh", "pan_lower_um"}
-RUN_KEYS = {"mode", "seeds", "taps", "tap_height_coarse", "plateau", "friction", "unit_um",
-            "width_coarse", "height_coarse", "grains", "max_grains", "max_fines_cut_percent",
-            "parallel", "timeout_minutes"}
+               "columns", "sizes", "edge_side", "sheet", "column", "mesh", "pan_lower_um",
+               *SH.SHAPE_KEYS}
+RUN_KEYS = {"mode", "seeds", "taps", "tap_height_coarse", "plateau", "plateau_change", "plateau_window",
+            "friction", "unit_um", "width_coarse", "height_coarse", "grains", "max_grains",
+            "max_fines_cut_percent", "parallel", "timeout_minutes", "poured_packing"}
 CONTACT_KEYS = {"rolling_resistance", "cohesion", "surface_energy_J_m2", "adhesion_model",
-                "hamaker_J", "separation_nm", "cohesion_range"}
+                "hamaker_J", "separation_nm", "cohesion_range", "max_angular_velocity",
+                "time_step_floor", "cohesion_over_limit"}
 MODES = ("pour", "pour+tap")
+OVER_LIMIT = ("cap", "refuse")
+
+DT_DEFAULT = 0.01             # the template's Fixed Delta Time
+RANGE_DEFAULT = 0.02          # the program's Cohesion Range
+TIME_STEP_FLOOR = 0.0025      # the smallest Fixed Delta Time the tool chooses by itself
+STEP_SAFETY = 0.9             # aim at this share of the program's step-ratio limit
+PREFAB_SPIN = 7.0             # the grain prefabs' Max Angular Velocity (rad/s)
+PLATEAU_TAPS = 200            # most taps with plateau = true when taps is not given
+PLATEAU_TAPS_EXPECTED = 60    # taps the run-time estimate assumes with plateau = true
+PLATEAU_WINDOW = 10           # the program's Tap Plateau Window
+PLATEAU_CHANGE = 0.002        # the program's Tap Plateau Change
+# [parameters] keys the tool divides by: they must be positive numbers (true/false is not one)
+POSITIVE_PARAMS = ("Fixed Delta Time", "Time Scale", "Target Frame Rate", "Tap Rate", "Deposition Rate Per Sec")
+TAP_STANDARDS = "ASTM B527 / ISO 3953 (tap until the volume no longer changes)"
 
 DEFAULTS = {"seeds": 3, "taps": 50, "tap_height_coarse": 1.0, "friction": 0.5, "width_coarse": 8.0,
             "height_coarse": 6.0, "max_grains": 4000, "max_fines_cut_percent": 5.0, "parallel": 3,
             "tap_rate": 0.8}
 PHI_COUNT = 0.60
 PHI_POUR = 0.55
+PHI_POUR_COHESIVE = 0.30   # expected poured packing with cohesion on (a strongly cohesive pack poured at 0.28)
 MIN_WIDTH = 5.0
 FLOOR_WIDTH = 3.0
 MIN_GRAINS = 200
 WEIGHT_SHIFT_WARN = 0.5   # wt %: warn when the run's weight split moves this far from the card's
-RUNTIME_REF = (900, 120.0, 1.75)   # rough run time: 120 s x (N / 900)^1.75, 3 runs at once (see choices)
 WIDTH_TOL = 0.01      # widths are rounded to 3 figures; 1 % below a limit still counts as at it
 
 # parameter-file keys the card may set through [parameters]
 SPEC_NEW_KEYS = {"Random Seed", "Settle Max Time", "Settle Speed Threshold", "Settle Hold Time",
                  "Max Run Time", "Save Poured State", "Tap Count", "Tap Height", "Tap Rate",
                  "Shake After Deposition", "Shake Frequency", "Shake Duration", "Lid During Agitation",
-                 "Rolling Resistance", "Cohesion", "Cohesion Range",           # spec 9.1
+                 "Rolling Resistance", "Cohesion", "Cohesion Range", "Max Angular Velocity",  # 9.1
                  "Tap Until Plateau", "Tap Plateau Change", "Tap Plateau Window"}  # spec 9.2
-SPEC_91_92 = {"Rolling Resistance", "Cohesion", "Cohesion Range", "Tap Until Plateau",
-              "Tap Plateau Change", "Tap Plateau Window"}
+SPEC_91_92 = {"Rolling Resistance", "Cohesion", "Cohesion Range", "Max Angular Velocity",
+              "Tap Until Plateau", "Tap Plateau Change", "Tap Plateau Window"}
 # keys the tool sets itself, with the card key that controls them
 OWNED = {"Grain Count Goal": "[run] grains", "Container Scale": "[run] width_coarse / height_coarse",
          "Container Type": None, "Modify Scale Automatically": None, "Number of Beds": None,
@@ -138,6 +198,10 @@ OWNED = {"Grain Count Goal": "[run] grains", "Container Scale": "[run] width_coa
          "Tap Until Plateau": "[run] plateau", "Cohesion": "[contact]",
          "Rolling Resistance": "[contact] rolling_resistance",
          "Cohesion Range": "[contact] cohesion_range", "Max Run Time": "[run] timeout_minutes",
+         "Max Angular Velocity": "[contact] max_angular_velocity",
+         "Tap Plateau Change": "[run] plateau_change", "Tap Plateau Window": "[run] plateau_window",
+         "Grain Type": "shape = \"polyhedron\" or \"clump\" on each [[powder]]",
+         "Grain Parameters": "shape_settings or shape_file on each [[powder]]",
          "Grain PDF": None, "Grain Proportion": None, "Grain Density": None, "Grain Name": None,
          "Grain PDF Multiplier": None, "Grain PDF Offset": None, "Grain Count": None}
 
@@ -169,6 +233,8 @@ class PowderUse:
     source: str                       # "library <name>" or "file <path>"
     material: str = ""
     density_source: str = ""
+    shape: dict | None = None         # shapes.parse_shape, or None for spheres
+    shape_source: str = ""            # "card", "library" or "" (sphere by default)
 
 
 @dataclass
@@ -260,10 +326,25 @@ def read_card(path: str, library: str | None = None) -> Card:
             checked[k] = _num(v, k, w, positive=False, minimum=0)
             if checked[k] >= 50:
                 raise CardError(f"{w}: max_fines_cut_percent {v} is not a small cut; use under 50")
-        elif k == "friction":
+        elif k in ("friction", "plateau_change"):
             checked[k] = _num(v, k, w, positive=False, minimum=0)
+        elif k == "plateau_window":
+            checked[k] = _num(v, k, w, integer=True, minimum=1)
         else:
             checked[k] = _num(v, k, w)
+    if "poured_packing" in checked and not 0.1 <= checked["poured_packing"] <= 0.74:
+        raise CardError(f"{w}: poured_packing = {checked['poured_packing']:g} must be a packing fraction "
+                        "between 0.1 and 0.74 (the expected poured packing that sets the container height)")
+    if not checked.get("plateau") and ("plateau_change" in checked or "plateau_window" in checked):
+        raise CardError(f"{w}: plateau_change and plateau_window go with plateau = true")
+    if checked.get("plateau") and mode != "pour+tap":
+        raise CardError(f"{w}: plateau = true needs mode = \"pour+tap\"")
+    if checked.get("plateau") and "taps" in checked:
+        win = checked.get("plateau_window", PLATEAU_WINDOW)
+        if checked["taps"] < 2 * win:
+            raise CardError(f"{w}: taps = {checked['taps']} with plateau = true: the program needs at least "
+                            f"2 x plateau_window = {2 * win} taps (it compares two windows of {win} taps); "
+                            "raise taps or lower plateau_window")
     if checked.get("seeds") is not None and checked["seeds"] > 50:
         raise CardError(f"{w}: seeds = {checked['seeds']} is more than 50")
     if "timeout_minutes" in checked and checked["timeout_minutes"] < 2:
@@ -283,11 +364,19 @@ def read_card(path: str, library: str | None = None) -> Card:
     if "separation_nm" in contact and "hamaker_J" not in contact:
         raise CardError(f"{path} [contact]: separation_nm goes with hamaker_J")
     for k in ("rolling_resistance", "cohesion", "surface_energy_J_m2", "hamaker_J", "separation_nm",
-              "cohesion_range"):
+              "cohesion_range", "max_angular_velocity", "time_step_floor"):
         if k in contact:
             _num(contact[k], k, f"{path} [contact]", positive=k in ("hamaker_J", "separation_nm",
-                                                                    "surface_energy_J_m2", "cohesion_range"),
+                                                                    "surface_energy_J_m2", "cohesion_range",
+                                                                    "max_angular_velocity", "time_step_floor"),
                  minimum=0)
+    if "time_step_floor" in contact and contact["time_step_floor"] > DT_DEFAULT:
+        raise CardError(f"{path} [contact]: time_step_floor = {contact['time_step_floor']:g} is above the default "
+                        f"Fixed Delta Time {DT_DEFAULT:g}; give {DT_DEFAULT:g} to keep the default step, or less")
+    if "cohesion_over_limit" in contact and contact["cohesion_over_limit"] not in OVER_LIMIT:
+        near = nearest(str(contact["cohesion_over_limit"]), OVER_LIMIT)
+        raise CardError(f"{path} [contact]: cohesion_over_limit must be \"cap\" or \"refuse\""
+                        + (f"; did you mean {near[0]!r}?" if near else ""))
     params = doc.get("parameters", {})
     if not isinstance(params, dict):
         raise CardError(f"{path} [parameters] must be a table")
@@ -300,14 +389,14 @@ def read_card(path: str, library: str | None = None) -> Card:
                             (f"; use {via}" if via else "; it cannot be changed from a card"))
         if k not in valid:
             raise CardError(unknown_key_message(k, valid - set(OWNED), f"{path} [parameters]"))
-        if k == "Grain Type" and str(v).strip().lower() != "sphere":
-            raise CardError(f"{path} [parameters]: \"Grain Type\" = {v!r}: cards run spheres only for now; "
-                            "irregular grains in cards are coming (the grain types and their volumes are being "
-                            "added to the program and the report)")
         if k == "Grain Scale":
             raise CardError(f"{path} [parameters]: \"Grain Scale\" changes the grain size after the container "
-                            "and the grain count were chosen, so cards refuse it; irregular grains in cards are "
-                            "coming")
+                            "and the grain count were chosen, so cards refuse it; for elongated or flat grains "
+                            "give a powder shape = \"polyhedron\" with Elongation and Flatness")
+        if k in POSITIVE_PARAMS and (isinstance(v, bool) or not isinstance(v, (int, float))
+                                     or not math.isfinite(v) or v <= 0):
+            raise CardError(f"{path} [parameters]: {k!r} = {v!r} must be a positive number "
+                            "(the tool divides by it for the time step, rain rate and run time)")
         if isinstance(v, str) and (any(ch in v for ch in "\r\n") or not v.strip()):
             raise CardError(f"{path} [parameters]: {k!r} must be one line of text")
         if isinstance(v, (dict, list)) and not (isinstance(v, list) and all(isinstance(x, (int, float)) for x in v)):
@@ -341,6 +430,10 @@ def read_card(path: str, library: str | None = None) -> Card:
                 raise CardError(f"{where}: density_g_cm3 = {dens:g} is not a solid density in g/cm3 (0.5 to 25)")
         opts = {k: p[k] for k in ("basis", "columns", "sizes", "edge_side", "sheet", "column", "mesh",
                                   "pan_lower_um") if k in p}
+        try:
+            card_shape = SH.parse_shape(p, where, base)
+        except ValueError as exc:
+            raise CardError(str(exc)) from None
         if "name" in p:
             if opts or "format" in p:
                 raise CardError(f"{where}: import options ({sorted(opts) + (['format'] if 'format' in p else [])}) "
@@ -355,8 +448,12 @@ def read_card(path: str, library: str | None = None) -> Card:
             label = p.get("label", pw.name)
             d_use = dens if dens is not None else pw.density_g_cm3
             src = f"library {pw.name}" + (f" (density {dens:g} from the card)" if dens is not None else "")
+            if card_shape is not None:
+                shape, shape_src = card_shape, "card" + (" (replaces the library's)" if pw.shape else "")
+            else:
+                shape, shape_src = pw.shape, ("library" if pw.shape else "")
             uses.append(PowderUse(label, wp, d_use, pw.size, src, pw.material,
-                                  "card" if dens is not None else pw.density_source))
+                                  "card" if dens is not None else pw.density_source, shape, shape_src))
         else:
             f = p["file"]
             fp = f if os.path.isabs(f) else os.path.join(base, f)
@@ -367,7 +464,8 @@ def read_card(path: str, library: str | None = None) -> Card:
             except ValueError as exc:
                 raise CardError(f"{where}: {exc}") from None
             label = p.get("label", os.path.splitext(os.path.basename(f))[0])
-            uses.append(PowderUse(label, wp, dens, sd, f"file {f}", "", "card"))
+            uses.append(PowderUse(label, wp, dens, sd, f"file {f}", "", "card", card_shape,
+                                  "card" if card_shape else ""))
     total = sum(u.weight_percent for u in uses)
     if abs(total - 100) > 0.5:
         raise CardError(f"{path}: weight_percent of the powders sums to {total:g}, not 100 "
@@ -410,6 +508,11 @@ class Plan:
     timeout_s: float = 600.0
     params: Params | None = None
     cohesion: float | None = None
+    contact: dict = field(default_factory=dict)
+    fit: dict | None = None
+    estimate: dict | None = None
+    plateau: dict | None = None
+    time_step: float = DT_DEFAULT
 
     def choices_text(self) -> str:
         lines = [f"Powder card: {self.card.path}", f"Title: {self.card.title}", ""]
@@ -423,7 +526,7 @@ class Plan:
                          f"{g.get('weight_percent_actual', g['weight_percent']):.4g} wt % in the run ({g['source']}), density "
                          f"{g['density_g_cm3']:g} g/cm3, {len(g['rows'])} PSD rows, "
                          f"{g['number_share'] * 100:.4g} % of the grains (about {g['grains_expected']} grains), "
-                         f"{g['volume_share'] * 100:.4g} % of the solid volume")
+                         f"{g['volume_share'] * 100:.4g} % of the solid volume; grains: {shape_summary(g)}")
         if self.warnings:
             lines.append("")
             lines.append("Warnings:")
@@ -443,7 +546,32 @@ class Plan:
                 "groups": [{k: v for k, v in g.items() if k != "rows"} for g in self.groups],
                 "choices": [{"topic": t, "text": s} for t, s in self.choices],
                 "warnings": list(self.warnings), "parallel": self.parallel, "timeout_s": self.timeout_s,
-                "cohesion": self.cohesion}
+                "cohesion": self.cohesion, "contact": self.contact, "fit": self.fit,
+                "estimate": self.estimate, "plateau": self.plateau, "time_step": self.time_step}
+
+
+def summary_line(plan) -> str:
+    """One line for the end of `card check`: grains, seeds, warnings and the run-time estimate."""
+    est = plan.estimate or {"seconds": 0.0}
+    n_seeds = len(plan.seeds)
+    par = max(1, min(plan.parallel, n_seeds))
+    total = math.ceil(n_seeds / par) * est["seconds"]
+    return (f"Summary: {plan.grains} grains, {n_seeds} seeds ({par} at a time), {len(plan.warnings)} warning(s); "
+            f"estimated run time about {est['seconds'] / 60:.2g} minutes per seed, {total / 60:.2g} minutes in all "
+            "(rough: a factor of 2 either way, more on a busy or slower computer; see 'Run time' above)")
+
+
+def shape_summary(g: dict) -> str:
+    """One line: the grain type and its settings or files, as the parameter file gets them."""
+    sh = g.get("shape") or {"type": "Sphere"}
+    if sh["type"] == "Sphere":
+        return "Sphere" + (" (shape from the card)" if g.get("shape_source") == "card" else "")
+    how = (f"files {', '.join(os.path.basename(f) for f in sh['files'])}" if sh.get("files")
+           else sh["parameters"])
+    src = {"card": "", "library": ", from the library"}.get(g.get("shape_source", ""), f", {g.get('shape_source')}")
+    if sh.get("suggested"):
+        src += ", suggested from outline statistics"
+    return f"{sh['type']} ({how}{src})"
 
 
 def _sig3(x):
@@ -586,11 +714,68 @@ def plan_card(card: Card) -> Plan:
         warns.append(f"narrow container: {width / dc:.3g} coarse diameters (under {MIN_WIDTH:g}); "
                      "whole-pack values read low in narrow containers (validation: about -2 pp at 5 and "
                      "-6 pp at 2.5 coarse diameters)")
+    width = _sig3(width)
+    # irregular grains: the program's fit rule (spec 9.3)
+    fit = _fit_container(card, d, labels, keep, dc)
+    if fit is not None:
+        fit["width_before"] = width
+        if width < fit["width_ok"] * (1 - 1e-9):
+            if "width_coarse" in r:
+                if width < fit["longest"]:
+                    raise CardError(f"{card.path} [run]: width_coarse = {n_w:g} gives a container {width:.4g} units "
+                                    f"wide, but the longest {fit['powder']} grain may be {fit['longest']:.3g} units "
+                                    f"long ({fit['text']}); the program refuses a grain longer than the width. "
+                                    f"Raise width_coarse to at least {math.ceil(fit['width_ok'] / dc * 10) / 10:g} "
+                                    "or leave it out")
+                warns.append(f"the longest {fit['powder']} grain may be {fit['longest']:.3g} units long, more than "
+                             f"half the container's width {width:.4g} ({fit['text']}): such grains bridge the "
+                             "container and pack looser, and a seed whose program draws a grain longer than the "
+                             "width is refused (exit 2) ([run] width_coarse; leave it out and the tool widens the "
+                             f"container to {math.ceil(fit['width_ok'] / dc * 10) / 10:g} coarse diameters)")
+            else:
+                new = _ceil_sig3(math.ceil(fit["width_ok"] / dc * 10 - 1e-9) / 10 * dc)
+                need_new = grains_needed(new, H, vbar)
+                if fixed_n is None:
+                    N = min(cap, max(MIN_GRAINS, int(math.ceil(need_new - 1e-9))))
+                warns.append(f"container widened from {width / dc:.3g} to {new / dc:.3g} coarse diameters for the "
+                             f"{fit['powder']} grains: the longest may be {fit['longest']:.3g} units ({fit['text']}), "
+                             "and the program warns above half the width and refuses above the width"
+                             + (f"; {need_new:.0f} grains would fill the pack height, {N} are used" if need_new > N + 0.5
+                                else "") + " ([run] width_coarse)")
+                # the width entries written before the fit step are stale now
+                for i, (k, v) in enumerate(choices):
+                    if k == "Container width":
+                        choices[i] = (k, f"{new / dc:.3g} coarse diameters = {new:.4g} units, widened for the "
+                                         f"{fit['powder']} grains (see 'Container fit for irregular grains'; before "
+                                         f"the fit step: {v})")
+                for i, w in enumerate(warns):
+                    if "the container was narrowed to" in w:
+                        warns[i] = w + f"; it was then widened to {new / dc:.3g} for the {fit['powder']} grains"
+                if new >= MIN_WIDTH * dc * (1 - WIDTH_TOL):
+                    warns[:] = [w for w in warns if not w.startswith("narrow container")]
+                width = new
+        fit["width"] = width
+        if "width_coarse" in r and width >= fit["width_ok"] * (1 - 1e-9) and fit.get("estimated"):
+            warns.append(f"[run] width_coarse is given, so the tool does not widen the container for the "
+                         f"{fit['powder']} grains: their longest is estimated at {fit['longest']:.3g} units against a "
+                         f"width of {width:.4g}, but the program draws its own shapes, and a seed that draws a grain "
+                         "longer than the width is refused (exit 2); leave width_coarse out to let the tool keep "
+                         "a margin")
+        choices.append(("Container fit for irregular grains", f"longest grain {fit['longest']:.3g} units "
+                        f"({fit['text']}); the tool makes the container ({width:.4g} units) at least twice that, "
+                        "because the program refuses a grain longer than the width and warns above half of it. "
+                        + ("The outer radius is measured on the shape files." if not fit.get("estimated") else
+                           "The outer radius is an estimate, not a bound: the largest of "
+                           f"{fit['samples']} shapes drawn by the program's rule (shapes.outer_radius_bound: "
+                           f"10 x Shapes x seeds, 1000 to 6000), x {SH.FIT_MARGIN} (x {SH.FIT_MARGIN_LOW_CORNERS} at 8 "
+                           "corners or fewer), at most the largest the program's rules allow; the program draws its own "
+                           "shapes, so a rare one can be longer and that seed is then refused (exit 2)")))
     choices.append(("Grains", f"{N} requested" + (" ([run] grains)." if fixed_n is not None else
                                                   f" (rule above; at least {MIN_GRAINS}, at most "
                                                   f"[run] max_grains = {max_grains}).")))
-    width = _sig3(width)
-    exp_h = N * vbar / (PHI_POUR * math.pi / 4.0 * width * width)
+    cohesive = bool(_cohesion(card, unit_um)[0])
+    phi_pour = r.get("poured_packing", PHI_POUR_COHESIVE if cohesive else PHI_POUR)
+    exp_h = N * vbar / (phi_pour * math.pi / 4.0 * width * width)
     height = max(4.0, _ceil_half(1.5 * exp_h + 2.0))
     tall = N * vbar / (PHI_COUNT * math.pi / 4 * width ** 2) / dc
     if tall > 1.5 * n_h or tall < n_h / 1.5:
@@ -600,7 +785,11 @@ def plan_card(card: Card) -> Plan:
                         f"of the minimum of {MIN_GRAINS} grains" if N == MIN_GRAINS else "of the grain limit")
                      + "; change width_coarse or grains to follow it")
     choices.append(("Container height", f"{height:g} units: 1.5 x the expected poured pack height "
-                    f"({exp_h:.3g} units at a packing of {PHI_POUR}) + 2, so the pack stays below the rim. "
+                    f"({exp_h:.3g} units at a packing of {phi_pour:g}"
+                    + (" ([run] poured_packing)" if "poured_packing" in r else
+                       f" (rule: {PHI_POUR_COHESIVE:g} with cohesion on, else {PHI_POUR:g}; [run] poured_packing)")
+                    + ") + 2, so a pack poured at that packing stays below the rim; a looser pack can stand "
+                    "above it, and the report then flags it overfilled. "
                     f"Expected tapped pack height {N * vbar / (PHI_COUNT * math.pi / 4 * width ** 2) / dc:.3g} "
                     f"coarse diameters ([run] height_coarse = {n_h:g})."))
     # groups
@@ -619,7 +808,11 @@ def plan_card(card: Card) -> Plan:
              "density_source": u.density_source, "rows": list(zip(dk[m].tolist(), (pk[m] / share).tolist())),
              "number_share": share, "volume_share": float(vol[m].sum() / vol.sum()),
              "grains_expected": int(round(N * share)), "size_format": u.size.format,
-             "size_source": u.size.source, "size_notes": list(u.size.notes)}
+             "size_source": u.size.source, "size_notes": list(u.size.notes),
+             "shape": u.shape if (u.shape and u.shape["type"] != "Sphere") else None,
+             "shape_source": u.shape_source}
+        if g["shape"] is not None:
+            g["shape"] = dict(g["shape"], outer_radius_bound=_outer_bound(u, r.get("seeds", 5)))
         groups.append(g)
         warns += [f"powder {u.label}: {n[len('warning: '):]}" for n in u.size.notes if n.startswith("warning")]
         if g["grains_expected"] < 20:
@@ -653,36 +846,169 @@ def plan_card(card: Card) -> Plan:
                      "coarse share of each pack varies between seeds")
     if n_seeds < 3:
         warns.append(f"too few seeds ({n_seeds}): the spread over seeds needs at least 3")
+    shaped = [g for g in groups if g["shape"]]
+    if shaped:
+        choices.append(("Grain shapes", "; ".join(f"{g['label']}: {shape_summary(g)}" for g in groups)
+                        + ". Sphere, Polyhedron and Clump grains have the volume of the sphere of their PSD "
+                        "diameter (spec 9.3), so the size data, the weight shares, the grain count and the fines "
+                        "cut are the same as for spheres (shape, shape_settings, shape_file or shape_from on the "
+                        "[[powder]])"))
+        for g in shaped:
+            sh = g["shape"]
+            if sh.get("suggested"):
+                sug = sh["suggested"]
+                over = sh.get("overridden") or []
+                notes = list(sug["notes"])
+                if not any(isinstance(v, list) for v in sh["from"].values()):
+                    # medians given: suggest_settings saw one value each, so its count notes do not apply
+                    n_out = sh["from"].get("outlines")
+                    notes = ([f"medians given" + (f" of {n_out} outlines" if n_out else " (number of outlines not given)")]
+                             + (["fewer than 100 outlines: the medians are uncertain by several per cent"]
+                                if n_out is not None and n_out < 100 else [])
+                             + notes[-1:])
+                choices.append((f"Shape of {g['label']} from outline statistics",
+                                f"{sug['type']} {sh['parameters']}, from {_stats_text(sh['from'])} "
+                                f"(shapes.suggest_settings: {'; '.join(notes)}; match {sug['match']:.3g}, 0 is exact)"
+                                + (f"; {', '.join(over)} from shape_settings" if over else "")
+                                + ". The map from 2D outlines to 3D settings is rough: many 3D shapes give the same "
+                                "outlines, Flatness cannot be seen in one projection, and circularity depends on "
+                                "the image resolution, so treat Corners as good to a factor of 2 and check the "
+                                "packing against a measurement ([[powder]] shape_settings overrides any setting)"))
+                warns.append(f"powder {g['label']}: grain shape suggested from outline statistics; the map is rough "
+                             "(see choices)")
+                warns += [f"powder {g['label']}: shape_from: {w}" for w in sug.get("warnings", [])]
     taps = r.get("taps", DEFAULTS["taps"]) if card.mode == "pour+tap" else 0
     tap_h = r.get("tap_height_coarse", DEFAULTS["tap_height_coarse"]) * dc
-    if card.mode == "pour+tap":
+    plateau = None
+    if card.mode == "pour+tap" and r.get("plateau"):
+        win = r.get("plateau_window", PLATEAU_WINDOW)
+        chg = r.get("plateau_change", PLATEAU_CHANGE)
+        taps = r["taps"] if "taps" in r else max(PLATEAU_TAPS, 2 * win)
+        plateau = {"window": win, "change": chg, "max_taps": taps}
+        choices.append(("Taps", f"until the plateau, at most {taps} taps of {tap_h:.3g} unit(s) = "
+                        f"{r.get('tap_height_coarse', DEFAULTS['tap_height_coarse']):g} coarse diameter, "
+                        f"{DEFAULTS['tap_rate']} per simulated second. As {TAP_STANDARDS}: tapping stops when "
+                        f"the mean packing fraction of the last {win} taps is less than {chg:g} x higher than "
+                        f"that of the {win} before (spec 9.2; [run] plateau_window, plateau_change). At most "
+                        + (f"{taps} ([run] taps)" if "taps" in r else
+                           f"{taps} taps (rule: {PLATEAU_TAPS}, and at least 2 x plateau_window as the program "
+                           "needs; [run] taps)")
+                        + "; a run that reaches the limit without the plateau gives a tapped density that is a "
+                        "lower bound"))
+    elif card.mode == "pour+tap":
         choices.append(("Taps", f"{taps} taps of {tap_h:.3g} unit(s) = "
                         f"{r.get('tap_height_coarse', DEFAULTS['tap_height_coarse']):g} coarse diameter, "
-                        f"{DEFAULTS['tap_rate']} per simulated second ([run] taps, tap_height_coarse)"
-                        + ("; tapping stops at a plateau (spec 9.2, [run] plateau)" if r.get("plateau") else "")))
+                        f"{DEFAULTS['tap_rate']} per simulated second ([run] taps, tap_height_coarse; "
+                        f"[run] plateau = true taps until the volume no longer changes, as {TAP_STANDARDS})"))
     else:
         choices.append(("Taps", "none (mode = \"pour\")"))
     friction = r.get("friction", DEFAULTS["friction"])
     choices.append(("Friction", f"{friction:g}, static and dynamic, grains and container ([run] friction)"))
     parallel = r.get("parallel", DEFAULTS["parallel"])
-    timeout = r["timeout_minutes"] * 60 if "timeout_minutes" in r else 600 + 1.0 * N
-    n0, t0, ex = RUNTIME_REF
-    est = t0 * (N / n0) ** ex
-    batches = math.ceil(n_seeds / max(1, min(parallel, n_seeds)))
-    choices.append(("Runs", f"{min(parallel, n_seeds)} at a time ([run] parallel); time limit {timeout / 60:.3g} "
-                    "minutes per run ([run] timeout_minutes)"))
-    choices.append(("Run time (rough)", f"about {est / 60:.2g} minutes per run, {batches * est / 60:.2g} minutes for "
-                    f"all {n_seeds} seeds: {t0:g} s x (grains / {n0})^{ex}, fitted to a few runs on one computer with 3 "
-                    "at a time; fine-rich blends and other computers can differ several-fold"))
-    if est > timeout:
-        warns.append(f"the rough run-time estimate ({est / 60:.2g} min) is above the time limit "
-                     f"({timeout / 60:.3g} min); raise [run] timeout_minutes or lower the grain count")
     blend = P.PSD(dk, pk, unit_um, lk.tolist())
     plan = Plan(card, float(unit_um), float(coarse_um), float(width), float(height), N,
                 list(range(1, n_seeds + 1)), int(taps), float(tap_h), float(friction), groups, blend,
-                rho_s, choices, warns, fines_cut, float(exp_h), int(parallel), float(timeout))
+                rho_s, choices, warns, fines_cut, float(exp_h), int(parallel), 0.0)
+    plan.fit, plan.plateau = fit, plateau
+    plan_contact(plan)
+    # run time and the time limit
+    types = [g["shape"]["type"] if g["shape"] else "Sphere" for g in groups]
+    shares = [g["number_share"] for g in groups]
+    phys = plan.contact.get("physics_on", False)
+    taps_expected = min(taps, max(2 * plateau["window"], PLATEAU_TAPS_EXPECTED)) if plateau else taps
+    rates = {"rain": plan.contact["rain_rate"], "tap": _number_param(card, "Tap Rate", DEFAULTS["tap_rate"]),
+             "time_scale": _number_param(card, "Time Scale", 5.0),
+             "frame_rate": _number_param(card, "Target Frame Rate", 30.0)}
+    coh = bool(plan.contact.get("cohesion"))
+    est = estimate_seconds(N, taps_expected, types, shares, phys, plan.time_step, rates, coh)
+    worst_e = estimate_seconds(N, taps, types, shares, phys, plan.time_step, rates, coh) if plateau else est
+    worst = worst_e["seconds"]
+    if plateau:
+        est["text"] += (f"; with plateau = true the estimate takes {taps_expected} taps (the sphere runs measured "
+                        f"reached the plateau after 42 to 46 taps); all {taps} taps would take about "
+                        f"{worst / 60:.2g} minutes per run")
+    est["worst_seconds"] = worst
+    plan.estimate = est
+    timeout = r["timeout_minutes"] * 60 if "timeout_minutes" in r else max(600 + 1.0 * N, 3 * est["seconds"],
+                                                                           1.5 * worst, 2 * worst_e["floor_seconds"])
+    plan.timeout_s = float(timeout)
+    batches = math.ceil(n_seeds / max(1, min(parallel, n_seeds)))
+    choices.append(("Runs", f"{min(parallel, n_seeds)} at a time ([run] parallel); time limit {timeout / 60:.3g} "
+                    "minutes per run ([run] timeout_minutes)"
+                    + ("" if "timeout_minutes" in r else
+                       " (rule: 10 minutes + 1 s per grain, or 3 x the estimate below, or 1.5 x the estimate for every tap allowed, "
+                       "or 2 x the step-count floor for every tap allowed, whichever is longest)")))
+    choices.append(("Run time (rough)", f"about {est['seconds'] / 60:.2g} minutes per run, "
+                    f"{batches * est['seconds'] / 60:.2g} minutes for all {n_seeds} seeds ({est['text']})"))
+    if est["seconds"] > timeout:
+        warns.append(f"the rough run-time estimate ({est['seconds'] / 60:.2g} min) is above the time limit "
+                     f"({timeout / 60:.3g} min); raise [run] timeout_minutes or lower the grain count")
     plan.params = build_params(plan)
     return plan
+
+
+def _round_sig(x, n, up):
+    """x rounded up (up=True) or down to n significant figures (x > 0)."""
+    e = math.floor(math.log10(x)) - (n - 1)
+    m = round(x / 10 ** e, 9)
+    m = math.ceil(m) if up else math.floor(m)
+    return float(f"{m * 10 ** e:.{n}g}")
+
+
+def _ceil_sig3(x):
+    return _round_sig(x, 3, True)
+
+
+def _floor_sig3(x):
+    return _round_sig(x, 3, False)
+
+
+def _ceil_sig2(x):
+    return _round_sig(x, 2, True)
+
+
+def _stats_text(st):
+    def one(v):
+        if isinstance(v, list):
+            return f"{len(v)} values, median {float(np.median(v)):.3g}"
+        return f"{v:g}"
+    parts = [f"{k} {one(st[k])}" for k in SH.STAT_KEYS if k in st]
+    if "outlines" in st:
+        parts.append(f"{st['outlines']} outlines")
+    return ", ".join(parts)
+
+
+def _outer_bound(u: PowderUse, seeds: int = 5) -> float:
+    if "outer_radius_bound" not in u.shape:
+        try:
+            u.shape["outer_radius_bound"] = SH.outer_radius_bound(u.shape["type"], u.shape.get("settings"),
+                                                                  u.shape.get("files"), seeds=seeds)
+        except ValueError as exc:
+            raise CardError(f"powder {u.label}: {exc}") from None
+    return u.shape["outer_radius_bound"]
+
+
+def _fit_container(card, d, labels, keep, dc):
+    """The longest grain of the Polyhedron and Clump powders (units) and the width that holds it
+    twice over, or None when every powder is spheres. The largest diameter of each powder is the
+    largest of its rows (the fines cut removes only the finest rows)."""
+    worst = None
+    for u in card.powders:
+        if not u.shape or u.shape["type"] == "Sphere":
+            continue
+        m = (labels == u.label) & keep
+        if not m.any():
+            continue
+        outer = _outer_bound(u, card.run.get("seeds", 5))
+        dmax = float(d[m].max())
+        longest = 2 * outer * dmax
+        if worst is None or longest > worst["longest"]:
+            est = not u.shape.get("files")
+            worst = {"powder": u.label, "outer_radius": outer, "d_max_units": dmax, "longest": longest,
+                     "width_ok": 2 * longest, "estimated": est,
+                     "samples": SH.bound_samples(u.shape["settings"], card.run.get("seeds", 5)) if est else None,
+                     "text": f"2 x outer radius {outer:.3g} x largest diameter {dmax:.3g} units"}
+    return worst
 
 
 # ---------------------------------------------------------------------------------------------
@@ -706,6 +1032,221 @@ def _cohesion(card: Card, unit_um: float):
     return None, None
 
 
+def sticky_size_um(C, rho, unit_um):
+    """Diameter (um) below which a grain of density rho (kg/m3) has a Bond number (grain on a flat
+    wall) above 1 at cohesion C (simulation units): sqrt(3 C / (rho g pi)) units."""
+    return math.sqrt(3 * C / (rho * physical.G * math.pi)) * unit_um
+
+
+def _sticky_one(asked_um, run_um, lo, hi):
+    if run_um >= hi:
+        return (f"every size still has a Bond number (grain on a flat wall) above 1, sticky, in the run, only less so: as asked "
+                f"grains up to {asked_um:.3g} um would be sticky, in the run up to {run_um:.3g} um")
+    if asked_um <= lo:
+        return "no size is sticky (Bond number, grain on a flat wall, above 1) as asked or in the run"
+    if run_um <= lo:
+        return (f"as asked, grains below {min(asked_um, hi):.3g} um would be sticky (Bond number, grain on a flat wall, above 1); in the "
+                "run none is: they are run less sticky than asked")
+    return (f"as asked, grains below {min(asked_um, hi):.3g} um would be sticky (Bond number, grain on a flat wall, above 1); in the run "
+            f"only grains below {run_um:.3g} um are: grains from {run_um:.3g} to {min(asked_um, hi):.3g} um flow "
+            "freely although they should stick")
+
+
+def _sticky_text(groups, C_asked, C_run, unit_um):
+    """Which sizes the cap turns from sticky (Bond number, grain on a flat wall, above 1) to
+    free-flowing, judged for each powder with its own density and size range."""
+    parts = []
+    for g in groups:
+        sizes = [dd * unit_um for dd, _ in g["rows"]]
+        rho = g["density_g_cm3"] * 1000.0
+        t = _sticky_one(sticky_size_um(C_asked, rho, unit_um), sticky_size_um(C_run, rho, unit_um),
+                        min(sizes), max(sizes))
+        parts.append(t if len(groups) == 1 else f"{g['label']} ({g['density_g_cm3']:.3g} g/cm3): {t}")
+    text = "; ".join(parts)
+    return text[0].upper() + text[1:] + "."
+
+
+def _template_number(key, default):
+    """The template parameter file's value of `key` as a number, or `default`."""
+    try:
+        return float(Params.template().get(key, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _number_param(card, key, default):
+    v = card.parameters.get(key)
+    if v is None:
+        return default
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        raise CardError(f"{card.path} [parameters]: {key!r} must be a number, not {v!r}") from None
+
+
+def plan_contact(plan: Plan) -> dict:
+    """Cohesion, rolling resistance, the time step and Max Angular Velocity (spec 9.1): the step-ratio
+    ladder of the module docstring, item 12. Fills plan.contact and plan.time_step and adds every
+    step to plan.choices (and plan.warnings when the physics is changed)."""
+    card, choices, warns = plan.card, plan.choices, plan.warnings
+    c = card.contact
+    C_asked, why = _cohesion(card, plan.unit_um)
+    if C_asked == 0:
+        C_asked = None
+    rolling = c.get("rolling_resistance")
+    rng = float(c.get("cohesion_range", RANGE_DEFAULT))
+    dt_given = "Fixed Delta Time" in card.parameters
+    dt0 = _number_param(card, "Fixed Delta Time", DT_DEFAULT)
+    bouncy = any(_number_param(card, k, 0.0) > 0 for k in ("Grain Bounciness", "Container Bounciness"))
+    limit = physical.step_ratio_limit(bouncy)
+    target = STEP_SAFETY * limit
+    floor = float(c.get("time_step_floor", TIME_STEP_FLOOR))
+    mins = [(min(dd for dd, _ in g["rows"]), g["density_g_cm3"] * 1000.0, g["label"]) for g in plan.groups]
+    rows = [(dd, g["density_g_cm3"] * 1000.0) for g in plan.groups for dd, _ in g["rows"]]
+    fine, coarse = min(rows), max(rows)
+    not_spheres = [g["label"] for g in plan.groups if g["shape"]]
+    rolling_acts = bool(rolling) and len(not_spheres) < len(plan.groups)
+    if rolling and not_spheres:
+        msg = (f"rolling resistance {rolling:g} acts on Sphere grains only (spec 9.1): "
+               + ", ".join(not_spheres) + (" gets" if len(not_spheres) == 1 else " get")
+               + " none, nor their contacts with spheres"
+               + ("; no powder is spheres, so it acts on nothing in this run" if not rolling_acts else ""))
+        warns.append(msg)
+        choices.append(("Rolling resistance", msg + " ([contact] rolling_resistance)"))
+    info = {"cohesion_asked": C_asked, "cohesion_how": why, "cohesion": C_asked, "rolling_resistance": rolling,
+            "cohesion_range": rng, "time_step": dt0, "time_step_default": DT_DEFAULT, "time_step_floor": floor,
+            "time_step_given": dt_given, "step_ratio_limit": limit, "step_ratio_target": target,
+            "bouncy": bouncy, "capped": False, "deposition_rate": None, "max_angular_velocity": None,
+            "step_ratio_asked": None, "step_ratio": None, "physics_on": rolling_acts or bool(C_asked),
+            "rolling_acts": rolling_acts, "rolling_none": not_spheres if rolling else []}
+
+    def s_at(C, dt):
+        return max(physical.cohesion_step_ratio(C, dd, rho, dt, rng) for dd, rho, _ in mins)
+
+    dt = dt0
+    if C_asked:
+        s0 = s_at(C_asked, dt0)
+        info["step_ratio_asked"] = s0
+        lim_text = (f"the program refuses above {limit:g}" + (" (0.005 because a Bounciness is above 0)" if bouncy else "")
+                    + f"; the tool aims at {STEP_SAFETY:g} x that = {target:.3g}, a margin: the program computes the "
+                    "ratio itself for every group and refuses the run above the limit, and rounding of the "
+                    "cohesion and the step must not tip it over")
+        worst = max(mins, key=lambda m: physical.cohesion_step_ratio(C_asked, m[0], m[1], dt0, rng))
+        choices.append(("Cohesion step ratio", f"(C R*/m) dt^2 / Cohesion Range for an equal pair of the smallest "
+                        f"grain run ({worst[2]}, {worst[0] * plan.unit_um:.3g} um after any fines cut) = {s0:.3g} at "
+                        f"Fixed Delta Time {dt0:g} and Cohesion Range {rng:g}; {lim_text} (spec 9.1)"))
+        if s0 > target:
+            dt_need = min(physical.max_time_step_for_cohesion(target, C_asked, dd, rho, rng) for dd, rho, _ in mins)
+            if dt_given:
+                choices.append(("Time step", f"Fixed Delta Time = {dt0:g} is given in [parameters], so the tool does "
+                                f"not lower it (it would need {dt_need:.3g})"))
+            elif floor >= dt0:
+                choices.append(("Time step", f"not lowered: [contact] time_step_floor = {floor:g} (it would need "
+                                f"{dt_need:.3g})"))
+            else:
+                dt = max(_floor_sig3(dt_need), floor)
+                info["time_step"] = dt
+                choices.append(("Time step", f"Fixed Delta Time lowered from {dt0:g} to {dt:g}"
+                                + (f" (the floor; {dt_need:.3g} would be needed)" if dt == floor and dt_need < floor else "")
+                                + f" so the cohesion step ratio falls from {s0:.3g} to {s_at(C_asked, dt):.3g} "
+                                f"(it falls as dt^2). Cost: about {dt0 / dt:.2g} x the run time (physics steps per "
+                                f"simulated second). [contact] time_step_floor = {floor:g} is the lowest the tool "
+                                f"goes (default {TIME_STEP_FLOOR:g}); [parameters] \"Fixed Delta Time\" fixes the step"))
+                warns.append(f"Fixed Delta Time lowered to {dt:g} for the cohesion (about {dt0 / dt:.2g} x the run time)")
+                if "Deposition Rate Per Sec" not in card.parameters:
+                    ts = _number_param(card, "Time Scale", 5.0)
+                    tmpl = _template_number("Deposition Rate Per Sec", 100.0)
+                    default_rate = min(tmpl, 1.0 / (DT_DEFAULT * ts))
+                    info["deposition_rate"] = default_rate
+                    choices.append(("Deposition rate", f"Deposition Rate Per Sec = {default_rate:g}: the program "
+                                    f"rains min(Deposition Rate Per Sec, 1 / (Fixed Delta Time x Time Scale)) grains "
+                                    f"per simulated second, so the step {dt:g} would rain "
+                                    f"{min(tmpl, 1.0 / (dt * ts)):.3g} per second (and throw more grains out); this "
+                                    f"keeps the default run's min({tmpl:g}, 1 / ({DT_DEFAULT:g} x {ts:g})) = "
+                                    f"{default_rate:g} ([parameters] \"Deposition Rate Per Sec\")"))
+            s1 = s_at(C_asked, dt)
+            if s1 > target:
+                C_max = _floor_sig3(min(physical.max_cohesion_for_step(target, dd, rho, dt, rng) for dd, rho, _ in mins))
+                if c.get("cohesion_over_limit", "cap") == "refuse":
+                    raise CardError(
+                        f"{card.path} [contact]: the cohesion asked ({C_asked:.4g} simulation units, {why}) has a cohesion "
+                        f"step ratio of {s1:.3g} at Fixed Delta Time {dt:g} for the smallest grain run, above "
+                        f"{target:.3g} ({STEP_SAFETY:g} x the program's limit {limit:g}); cohesion_over_limit = \"refuse\". "
+                        f"Lower the cohesion to at most {C_max:.4g} (simulation units), lower [contact] time_step_floor "
+                        f"(the time step would need {min(physical.max_time_step_for_cohesion(target, C_asked, dd, rho, rng) for dd, rho, _ in mins):.3g}), "
+                        "cut more fines ([run] max_fines_cut_percent), or set cohesion_over_limit = \"cap\"")
+                info["cohesion"] = C_max
+                info["capped"] = True
+                k = C_max / C_asked
+                lim_g = min(mins, key=lambda m: physical.max_cohesion_for_step(target, m[0], m[1], dt, rng))
+                info["limiting_group"] = lim_g[2]
+                bo = {nm: {"d_um": dd * plan.unit_um, "asked": physical.bond_number(C_asked, dd, rho),
+                           "run": physical.bond_number(C_max, dd, rho)} for nm, (dd, rho) in
+                      (("finest", fine), ("coarsest", coarse))}
+                info["bond"] = bo
+                sticky = _sticky_text(plan.groups, C_asked, C_max, plan.unit_um)
+                info["sticky_text"] = sticky
+                text = (f"Cohesion capped at {C_max:.4g} simulation units, {k * 100:.3g} % of the {C_asked:.4g} asked, "
+                        f"the most the smallest {lim_g[2]} grain ({lim_g[0] * plan.unit_um:.3g} um) allows at Fixed "
+                        f"Delta Time {dt:g}. Every grain is run less "
+                        f"sticky than asked by that factor. Bond number (grain on a flat wall: pull-off / weight), asked -> "
+                        f"run: finest class {bo['finest']['d_um']:.3g} um {bo['finest']['asked']:.3g} -> "
+                        f"{bo['finest']['run']:.3g}, coarsest class {bo['coarsest']['d_um']:.3g} um "
+                        f"{bo['coarsest']['asked']:.3g} -> {bo['coarsest']['run']:.3g}. "
+                        + sticky +
+                        " Cohesion Range is not changed. "
+                        "[contact] cohesion_over_limit = \"refuse\" refuses instead; a lower time_step_floor or a larger "
+                        "fines cut allows more")
+                choices.append(("Cohesion capped", text))
+                warns.append(f"cohesion capped at {k * 100:.3g} % of the value asked (limited by the smallest "
+                             f"{lim_g[2]} grain), so every grain is less sticky than asked: finest class Bond number "
+                             f"(grain on a flat wall) {bo['finest']['asked']:.3g} asked, {bo['finest']['run']:.3g} run; "
+                             + sticky)
+        info["step_ratio"] = s_at(info["cohesion"], dt)
+        choices.append(("Cohesion", f"{info['cohesion']:.4g} simulation units ({why}"
+                        + (f"; capped from {C_asked:.4g}" if info["capped"] else "") + f"); cohesion step ratio "
+                        f"{info['step_ratio']:.3g} at Fixed Delta Time {dt:g}; Bond number (grain on a flat wall) of the finest class "
+                        f"({fine[0] * plan.unit_um:.3g} um) {physical.bond_number(info['cohesion'], *fine):.3g}, of the "
+                        f"coarsest ({coarse[0] * plan.unit_um:.3g} um) {physical.bond_number(info['cohesion'], *coarse):.3g}; "
+                        "spec 9.1"))
+        plan.cohesion = info["cohesion"]
+    plan.time_step = dt
+    ts = _number_param(card, "Time Scale", 5.0)
+    if dt_given and dt != DT_DEFAULT and "Deposition Rate Per Sec" not in card.parameters:
+        tmpl = _template_number("Deposition Rate Per Sec", 100.0)
+        choices.append(("Deposition rate", f"Fixed Delta Time = {dt:g} from [parameters] makes the program rain "
+                        f"min({tmpl:g}, 1 / ({dt:g} x {ts:g})) = {min(tmpl, 1 / (dt * ts)):.3g} grains per simulated "
+                        f"second, where the default step rains {min(tmpl, 1 / (DT_DEFAULT * ts)):g}; set "
+                        "[parameters] \"Deposition Rate Per Sec\" to choose it"))
+    info["rain_rate"] = min(float(info["deposition_rate"] or _number_param(card, "Deposition Rate Per Sec",
+                                                                         _template_number("Deposition Rate Per Sec", 100.0))),
+                            1.0 / (dt * ts))
+    shakes = [k for k in ("Shake Transversely", "Shake Rotationally") if card.parameters.get(k) is True]
+    if shakes and dt < DT_DEFAULT:
+        warns.append(f"{' and '.join(shakes)} with Fixed Delta Time {dt:g}: the program's shake jumps once per "
+                     f"Fixed Delta Time x Time Scale, so at this step it shakes {DT_DEFAULT / dt:.2g} x as often as "
+                     "at the default step")
+    # Max Angular Velocity
+    if "max_angular_velocity" in c:
+        info["max_angular_velocity"] = float(c["max_angular_velocity"])
+        choices.append(("Max Angular Velocity", f"{c['max_angular_velocity']:g} rad/s ([contact] max_angular_velocity)"))
+    elif info["physics_on"]:
+        v = physical.free_fall_speed(plan.container_height)
+        w = max(PREFAB_SPIN, _ceil_sig2(physical.rolling_spin(v, fine[0])))
+        info["max_angular_velocity"] = w
+        why_on = ("cohesion" if C_asked else "") + (" and " if C_asked and rolling_acts else "") + \
+                 ("rolling resistance on the Sphere grains" if rolling_acts else "")
+        choices.append(("Max Angular Velocity", f"{w:g} rad/s (because of the {why_on}): 2 v / d_min, the spin of the finest grain "
+                        f"({fine[0] * plan.unit_um:.3g} um = {fine[0]:.3g} units) rolling at v = sqrt(2 g H) = {v:.3g} "
+                        f"units/s, the speed of a free fall from the top of the container (H = {plan.container_height:g} "
+                        f"units; a tap's fall from {plan.tap_height:.3g} units is slower), rounded up, at least "
+                        f"{PREFAB_SPIN:g}. The prefabs' {PREFAB_SPIN:g} rad/s would let that grain roll at only "
+                        f"{PREFAB_SPIN * fine[0] / 2:.3g} units/s, so faster it would slide, an extra rolling friction "
+                        "that grows as grains get finer ([contact] max_angular_velocity)"))
+    plan.contact = info
+    return info
+
+
 def build_params(plan: Plan) -> Params:
     card = plan.card
     p = Params.template()
@@ -724,28 +1265,38 @@ def build_params(plan: Plan) -> Params:
             "Container Dynamic Friction": plan.friction, "Container Static Friction": plan.friction,
             "Use Volume Proportion": False, "Grain Count Goal": plan.grains, "Number of Beds": 1,
             "Bed 1 Number of Grains": n, "Random Seed": 0,
-            "Max Run Time": plan.timeout_s - min(max(120.0, 0.05 * plan.timeout_s), 0.25 * plan.timeout_s)}
+            "Max Run Time": int(round(plan.timeout_s - min(max(120.0, 0.05 * plan.timeout_s), 0.25 * plan.timeout_s)))}
     for k, (g, pr) in enumerate(zip(plan.groups, props), 1):
         pre = f"Bed 1 Grain {k} "
         vals.update({pre + "Name": g["label"], pre + "PDF": g["label"], pre + "Proportion": pr,
                      pre + "Density": physical.g_cm3_to_kg_m3(g["density_g_cm3"]),
                      pre + "Dynamic Friction": plan.friction, pre + "Static Friction": plan.friction})
+        sh = g.get("shape")
+        if sh:
+            vals[pre + "Type"] = sh["type"]
+            vals[pre + "Parameters"] = ("File = " + "; ".join(shape_file_names(g)) if sh.get("files")
+                                        else sh["parameters"])
     if card.mode == "pour+tap":
         vals.update({"Save Poured State": True, "Tap Count": plan.taps, "Tap Height": plan.tap_height,
                      "Tap Rate": DEFAULTS["tap_rate"]})
-        if card.run.get("plateau"):
-            vals["Tap Until Plateau"] = True
+        if plan.plateau:
+            vals.update({"Tap Until Plateau": True, "Tap Plateau Window": plan.plateau["window"],
+                         "Tap Plateau Change": plan.plateau["change"]})
     else:
         vals.update({"Save Poured State": False, "Tap Count": 0})
-    coh, why = _cohesion(card, plan.unit_um)
-    if coh is not None:
-        vals["Cohesion"] = coh
-        plan.cohesion = coh
-        plan.choices.append(("Cohesion", f"{coh:.4g} simulation units ({why}); spec 9.1"))
+    ct = plan.contact
+    if ct.get("cohesion"):
+        vals["Cohesion"] = ct["cohesion"]
     if "rolling_resistance" in card.contact:
         vals["Rolling Resistance"] = card.contact["rolling_resistance"]
     if "cohesion_range" in card.contact:
         vals["Cohesion Range"] = card.contact["cohesion_range"]
+    if ct.get("max_angular_velocity") is not None:
+        vals["Max Angular Velocity"] = ct["max_angular_velocity"]
+    if ct.get("time_step") is not None and not ct.get("time_step_given") and ct["time_step"] != DT_DEFAULT:
+        vals["Fixed Delta Time"] = ct["time_step"]
+    if ct.get("deposition_rate"):
+        vals["Deposition Rate Per Sec"] = ct["deposition_rate"]
     p.update(vals)
     for key, v in card.parameters.items():
         if key.startswith("Grain "):
@@ -759,6 +1310,114 @@ def build_params(plan: Plan) -> Params:
         plan.warnings.append(f"the parameter file uses {', '.join(new)} (spec 9.1/9.2); a build without "
                              "the tap-density physics refuses them (exit 2, unknown key)")
     return p
+
+
+def shape_file_names(g: dict) -> list:
+    """The names a powder's shape files get in shapes/ of the run folder and of every seed folder
+    (the program's project folder): <label>-<k><extension>, so a name holds no ',' '=' or ';'."""
+    return [f"shapes/{g['label']}-{k}{os.path.splitext(f)[1].lower() or '.txt'}"
+            for k, f in enumerate(g["shape"]["files"], 1)]
+
+
+def copy_shape_files(plan: Plan, folder: str):
+    """Copy every shape file into folder/shapes/ under the names the parameter file uses."""
+    for g in plan.groups:
+        if g.get("shape") and g["shape"].get("files"):
+            for src, name in zip(g["shape"]["files"], shape_file_names(g)):
+                dest = os.path.join(folder, *name.split("/"))
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copyfile(src, dest)
+
+
+# ---------------------------------------------------------------------------------------------
+# Run-time estimate, measured with the snap build (docs in the module docstring, item 10)
+# Wall seconds per run on the lab computer (32 logical cores) while other programs' runs shared it
+# (5 to 15 other Particula processes); blend 0.5 to 1 unit, cylinder 8 units wide, 3 seeds at once:
+#   pour only: 500 grains 22 s, 1000 grains 55 s, 2000 grains 310 s (b = log(310/22) / log 4 = 1.9)
+#   50 taps of 1000 grains: 250 s, so (250 - 55) / 50 = 3.9 s per tap
+# Factors, 600 grains + 20 taps, all six cases at once (2 seeds each, the same load):
+#   spheres 157 s, Polyhedron (12 corners) 201 s = 1.3, Clump (3 spheres) 232 s = 1.5,
+#   cohesion + rolling resistance 284 s = 1.8, Fixed Delta Time 0.005: 310 s = 2.0 (1 / dt).
+# Check: the README blend example (1490 spheres, 23 to 33 taps) took 950 to 1120 s per seed against
+# an estimate of 600 s, and the milled example (1472 polyhedra, rolling resistance, 40 to 60 taps)
+# 1380 to 1590 s against 1380 s, with up to 20 Particula processes sharing the 32 cores.
+RUNTIME_POUR = (1000, 55.0, 1.9)     # pour and settle: 55 s x (N / 1000)^1.9
+RUNTIME_TAP = 3.9                    # s per tap at 1000 grains (x (N / 1000)^1.9 as well)
+RUNTIME_SHAPE = {"Sphere": 1.0, "Polyhedron": 1.3, "Clump": 1.5}
+RUNTIME_PHYSICS = 1.8                # rolling resistance or cohesion on (spheres; clumps with cohesion)
+# Cohesion between polyhedra (measured by the program's maintainers, 500 grains, 20 taps, Bond number
+# 5, one run at a time): Polyhedron 51 s without, 346 s with = 6.8; Sphere 93 / 134 s; Clump 90 / 98 s
+RUNTIME_COHESION_POLYHEDRON = 6.8
+# Cohesion on Clump grains: 2.2 at Bond number 5 (the maintainers' 90 / 98 s is with Bond 5 and no
+# rolling resistance on spheres beside them); the README's small sticky clump card (Bond number 11 to
+# 43, grain on a flat wall, rolling resistance on its spheres, 386 grains, 60 taps) took 590 to 870 s
+# per seed against 100 s for the same card without the contact physics: 6. The larger is used.
+RUNTIME_COHESION_CLUMP = 6.0
+
+
+# The step-count floor: the program advances at most Target Frame Rate x Time Scale physics steps
+# per wall second (30 x 5 = 150 with the template). Measured on the snap build, 150 grains, 20 taps,
+# one run at a time: 107 steps/s at Fixed Delta Time 0.01 (3945 steps in 37 s after start-up),
+# 142 at 0.0025 (16 345 in 115 s), 107 at 0.00125 (35 590 in 332 s): never above 150.
+STEPS_PER_FRAME_PER_TIME_SCALE = 1.0   # steps per wall second = this x Target Frame Rate x Time Scale
+STARTUP_S = 10.0                       # wall seconds to start the program and load the shapes
+SETTLE_SIM_S = 18.0                    # simulated seconds of settling, before and after the taps
+                                       # (measured 5 to 24 s before, 2 to 3 s after)
+
+
+def step_floor_seconds(n, taps, dt, rain_rate, tap_rate, time_scale=5.0, frame_rate=30.0) -> dict:
+    """The least wall time a run can take: its simulated time (n / rain rate + SETTLE_SIM_S + taps /
+    tap rate) in physics steps of dt, at the program's ceiling of Target Frame Rate x Time Scale
+    steps per wall second, plus STARTUP_S."""
+    sim = n / rain_rate + SETTLE_SIM_S + taps / tap_rate
+    sps = STEPS_PER_FRAME_PER_TIME_SCALE * frame_rate * time_scale
+    return {"seconds": STARTUP_S + sim / dt / sps, "simulated_s": sim, "steps": sim / dt, "steps_per_s": sps}
+
+
+def _physics_factor(t, physics_on, cohesion):
+    """Run-time factor of the contact physics for grains of type t. cohesion None: physics_on alone
+    decides, for every type alike (RUNTIME_PHYSICS)."""
+    if not physics_on:
+        return 1.0
+    if cohesion is None:
+        return RUNTIME_PHYSICS
+    if t == "Polyhedron":
+        return RUNTIME_COHESION_POLYHEDRON if cohesion else 1.0   # rolling resistance skips polyhedra
+    if t == "Clump":
+        return RUNTIME_COHESION_CLUMP if cohesion else 1.0
+    return RUNTIME_PHYSICS
+
+
+def estimate_seconds(n, taps, types, shares, physics_on, dt, rates=None, cohesion=None) -> dict:
+    """Rough wall seconds per run (3 runs at once): {"seconds", "text", "factors", "power_seconds",
+    "floor_seconds"}. The larger of the power law
+    t = (pour + taps x tap) x (N / 1000)^b x shape factor (number-weighted over the groups) x
+    contact factor x (0.01 / Fixed Delta Time)
+    and the step-count floor (`step_floor_seconds`) with `rates` = {"rain", "tap", "time_scale",
+    "frame_rate"} (the defaults: rain min(100, 1 / (dt x 5)), tap 0.8, 5, 30)."""
+    rates = dict({"rain": min(100.0, 1.0 / (dt * 5.0)), "tap": DEFAULTS["tap_rate"], "time_scale": 5.0,
+                  "frame_rate": 30.0}, **(rates or {}))
+    n0, t0, b = RUNTIME_POUR
+    size = (n / n0) ** b
+    shape_f = sum(s * RUNTIME_SHAPE.get(t, 1.0) for t, s in zip(types, shares)) / (sum(shares) or 1)
+    phys_f = sum(s * _physics_factor(t, physics_on, cohesion) for t, s in zip(types, shares)) / (sum(shares) or 1)
+    step_f = DT_DEFAULT / dt
+    power = (t0 + taps * RUNTIME_TAP * n0 / 1000) * size * shape_f * phys_f * step_f
+    fl = step_floor_seconds(n, taps, dt, rates["rain"], rates["tap"], rates["time_scale"], rates["frame_rate"])
+    sec = max(power, fl["seconds"])
+    text = (f"({t0:g} s + {taps} taps x {RUNTIME_TAP:g} s) x (grains / {n0})^{b:g}"
+            + (f" x {shape_f:.2g} for the grain shapes" if abs(shape_f - 1) > 1e-9 else "")
+            + (f" x {phys_f:.2g} for the contact physics" if abs(phys_f - 1) > 1e-9 else "")
+            + (f" x {step_f:.2g} for the time step" if abs(step_f - 1) > 1e-9 else "")
+            + f" = {power / 60:.2g} min, or at least the step count: {fl['simulated_s']:.4g} simulated s "
+            f"(pour {n} grains at {rates['rain']:g}/s, settling {SETTLE_SIM_S:g} s, {taps} taps at "
+            f"{rates['tap']:g}/s) / {dt:g} = {fl['steps']:.3g} steps at most {fl['steps_per_s']:g} per wall "
+            f"second (Target Frame Rate x Time Scale) + {STARTUP_S:g} s = {fl['seconds'] / 60:.2g} min"
+            + ("; the step count governs" if fl["seconds"] > power else "")
+            + "; measured on the snap build, 3 runs at once, on one computer while other runs shared it: "
+            "expect a factor of 2 either way, more on a busy or slower computer")
+    return {"seconds": float(sec), "text": text, "power_seconds": float(power), "floor_seconds": float(fl["seconds"]),
+            "factors": {"size": size, "shape": shape_f, "physics": phys_f, "time_step": step_f}}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -788,6 +1447,7 @@ def write_plan(plan: Plan, out: str) -> str:
             fh.write(",".join(fmt_number(x) for x in (di * plan.unit_um, di, pi, vi)) + f",{lab}\n")
     for g in plan.groups:
         P.write_psd(os.path.join(out, "PDFs", g["label"] + ".txt"), g["rows"])
+    copy_shape_files(plan, out)
     plan.params.save(os.path.join(out, "Parameters.txt"))
     return out
 
@@ -802,6 +1462,7 @@ def run_plan(plan: Plan, out: str, exe: str, *, parallel: int | None = None, log
     def one(seed):
         wd = os.path.join(out, f"seed_{seed}")
         try:
+            copy_shape_files(plan, wd)          # the program reads them from its project folder
             r = runner.run(exe, plan.params, wd, psd=psd_files, timeout=plan.timeout_s, seed=seed)
             res = {"exit_code": r.exit_code, "timed_out": r.timed_out, "seconds": r.seconds}
         except (OSError, ValueError) as exc:          # one seed failing must not lose the others

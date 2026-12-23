@@ -235,6 +235,185 @@ card key that overrides it), the size and parameter files, one folder per seed a
 the Hausner ratio and the spread over seeds. As the report says, these are comparisons between runs
 set up the same way, not validated predictions of a measured tap density.
 
+**Grain shape.** Each `[[powder]]` (or library powder, as a default the card can replace) may
+carry a shape. `shape = "sphere"` is the default; `"polyhedron"` (angular, for milled or
+fractured powder) and `"clump"` (overlapping spheres, for satellites and agglomerates) take their
+settings in `shape_settings`, with the names of `docs/FANG_LAB_SPEC.md` 9.3 (Corners, Elongation,
+Flatness, Variation, Shapes; Spheres, SizeRatio, Spread, Variation, Shapes; letter case and `_`
+do not matter). `shape_file = "grain.csv"` takes the shape from a file instead (rows `x,y,z` for
+a polyhedron, `x,y,z,r` for a clump; the tool copies it next to each run). `shape_from = { aspect =
+.., circularity = .., solidity = .., outlines = .. }` takes statistics of SEM outlines (medians, or
+one value per outline) and lets `shapes.suggest_settings` choose the type and settings; any
+`shape_settings` given beside it override single settings. Every grain has the volume of the sphere
+of its size, so size data and weight shares need no change. The tool widens the container when a
+long grain would not fit twice across it (the program refuses a grain longer than the width). For
+shapes made from settings the longest grain is an estimate (the largest of 1000 to 6000 shapes drawn
+by the program's rule, plus 5 %, or 10 % for polyhedra of 8 corners or fewer): a rare grain the program draws can still be longer, and that seed
+is refused (exit 2); the report says so. With `width_coarse` fixed in the card this is more likely.
+
+**Contact physics.** `[contact]` takes `rolling_resistance`, a cohesion (`cohesion` in simulation
+units, `surface_energy_J_m2`, or `hamaker_J`), `cohesion_range` and `max_angular_velocity`. The
+program refuses cohesion too strong for its time step (the cohesion step ratio of the smallest
+grain above 0.5, which is a Bond number of about 20 at the default step and range; every Bond
+number the tool prints is for a grain on a flat wall, twice that of an equal pair). Real fines have
+Bond numbers of hundreds, so the tool first lowers `Fixed Delta Time` down to `time_step_floor` (0.0025
+by default: up to 16 times more cohesion for about 4 times the run time) and then, if that is not
+enough, caps the cohesion and writes the Bond numbers asked and run into `choices.txt` and the
+report (`cohesion_over_limit = "refuse"` stops instead). It never changes `Cohesion Range`.
+Rolling resistance acts on Sphere grains only: `card check` names the Polyhedron and Clump powders
+that get none, and with no Sphere powder it counts as off. With rolling resistance (on spheres) or
+cohesion on the tool raises Max Angular Velocity above the prefabs' 7 rad/s so the finest grain can
+roll as fast as a free fall from the top of the container. With cohesion on it also makes the
+container taller, for a poured packing of 0.30 instead of 0.55 (`[run] poured_packing`), because
+sticky powder pours loose.
+
+**Tapping to a plateau.** `plateau = true` in `[run]` taps until the packing fraction stops rising,
+as ASTM B527 and ISO 3953 tap until the volume no longer changes; `taps` is then the most allowed
+(200 by default), and `plateau_window` (10) and `plateau_change` (0.002) set the rule. A seed that
+hits the tap limit first is reported, and its tapped density is a lower bound.
+
+`card check` prints every automatic choice, every warning and a run-time estimate before anything
+runs. The estimate was measured on one computer and can be a factor of 2 off. It is never below the
+step count: the program runs at most Target Frame Rate x Time Scale (30 x 5 = 150) physics steps per
+wall second, so a small pack at a short time step still takes minutes.
+
+#### Worked examples
+
+The powders are invented. The library folder `lib/` holds one TOML file per powder, for example:
+
+```toml
+# lib/atomised-coarse.toml
+name = "atomised-coarse"
+material = "made-up alloy A"
+density_g_cm3 = 4.43
+density_source = "handbook"
+size_source = "invented example"
+date = "2026-01-15"
+[size]
+lower_um = [45, 53, 63, 75, 90]
+upper_um = [53, 63, 75, 90, 106]
+percent = [10, 25, 35, 20, 10]
+basis = "volume"
+```
+
+`atomised-fine` is 15 to 45 um, `milled-angular` 20 to 90 um at 7.9 g/cm3, and `satellited` 45 to
+90 um with its shape in the library file:
+
+```toml
+shape = "clump"
+shape_settings = { Spheres = 4, SizeRatio = 0.3, Spread = 1.05, Variation = 0.3 }
+```
+
+**1. A two-powder sphere blend.**
+
+```toml
+# blend.toml
+title = "Coarse and fine spheres, 70:30 by weight"
+library = "lib"
+
+[[powder]]
+name = "atomised-coarse"
+weight_percent = 70
+
+[[powder]]
+name = "atomised-fine"
+weight_percent = 30
+
+[run]
+mode = "pour+tap"
+plateau = true
+max_grains = 1500          # a quick first look; leave it out for the default 4000
+```
+
+```
+python -m particula card check blend.toml
+python -m particula card run blend.toml --exe /path/to/Particula.x86_64
+```
+
+`card check` says the coarse diameter is the blend's volume D90, 82 um, which becomes one
+simulation unit, and that 1500 grains fill a container only 5.8 coarse diameters wide (a warning:
+leave `max_grains` out for 8). On the test build, with the computer shared with other runs, the
+three seeds took 22 to 24 minutes each (`card check` said about 10). The report used the whole pack (the narrow container leaves
+no core wide enough), gave a poured fraction of 58.1 % +/- 1.2 and a tapped one of 59.8 % +/- 0.4,
+a Hausner ratio of 1.03 +/- 0.02; every seed settled before and after tapping and reached the
+plateau (after 23 to 33 taps).
+
+**2. An angular milled powder as polyhedra, from SEM outline statistics.**
+
+```toml
+# milled.toml
+title = "Milled angular powder as polyhedra from SEM outlines"
+library = "lib"
+
+[[powder]]
+name = "milled-angular"
+weight_percent = 100
+shape_from = { aspect = 1.45, circularity = 0.74, solidity = 0.95, outlines = 250 }
+shape_settings = { Variation = 0.3 }      # overrides the suggested Variation
+
+[run]
+mode = "pour+tap"
+plateau = true
+max_grains = 1500
+```
+
+No `rolling_resistance` here: it acts on Sphere grains only, so on polyhedra it would do nothing
+(`card check` says so when it is given). `card check` shows the suggestion (solidity 0.95 is convex, so a Polyhedron: Corners = 8,
+Elongation = 1.5), the statistics it came from and the warning that the map from outlines to 3D
+shapes is rough; the longest grain (about 3.0 units, an estimate from 6000 drawn shapes) is more
+than half of the 5.9 coarse diameters that 1500 grains allow, so the tool widens the container to 6.1
+and says so. On the test build, with up to ten runs sharing the computer, the seeds took about 44
+minutes each (`card check` said about 14 on a quieter computer). Every seed settled and reached the
+plateau (after 49 to 55 taps); the report (core) gave poured 60.4 % +/- 0.9, tapped 64.6 % +/- 0.4
+(whole pack 49.6 % and 56.1 %), Hausner ratio 1.07 +/- 0.02. The packing fractions are from the
+polyhedra's true volumes (`Shapes.json`). The largest outer radius the program drew was 1.18 to 1.40
+per seed, against the tool's estimate of 1.51.
+
+**3. A small demonstration: a sticky powder with satellites as clumps, beside spheres.**
+
+```toml
+# satellites_small.toml
+title = "Satellited powder with atomised spheres, sticky (small demonstration)"
+library = "lib"
+
+[[powder]]
+name = "satellited"              # a clump in the library file
+weight_percent = 70
+
+[[powder]]
+name = "atomised-coarse"         # spheres: rolling resistance acts on these
+weight_percent = 30
+
+[run]
+mode = "pour+tap"
+plateau = true
+taps = 60                        # a short demonstration: the plateau may not come this soon
+max_grains = 400
+
+[contact]
+surface_energy_J_m2 = 0.0005     # an effective value for rough grains, far below the smooth-sphere one
+rolling_resistance = 0.1
+```
+
+This card is kept small (about 400 grains, a narrow 45 to 106 um blend, at most 60 taps) so it
+finishes in minutes; it shows the steps, not a tap density to quote. `card check` shows the
+ladder: the 49 um satellited grains have a cohesion step ratio of 1.06 at the default step, so
+`Fixed Delta Time` is lowered to 0.0065 (about 1.5 times the run time) and the cohesion is run as
+asked (Bond number, grain on a flat wall, 43 for the finest class and 11 for the coarsest). It warns
+that rolling resistance reaches only the atomised spheres, makes the container taller for a loose
+sticky pour (packing 0.30), and raises Max Angular Velocity to 67 rad/s. `card check` estimates
+about 8 minutes a seed; on the test build, with other runs sharing the computer, the seeds took 8 to
+14 minutes. The report used the whole pack (the narrow container leaves no core wide enough):
+poured 40.2 % +/- 0.5, tapped 48.1 % +/- 0.3, Hausner ratio 1.20 +/- 0.02. Every seed hit the 60-tap
+limit before the plateau, so the report marks the tapped values as lower bounds (the tap curve was
+still rising). The program's cohesion step ratio was 0.45, as planned, and the largest clump it drew
+had an outer radius of 0.82 against the tool's estimate of 0.88.
+
+A fine sticky powder (for example 10 % of 15 to 45 um fines) needs the time-step floor 0.0025 and a
+capped cohesion, and many more taps: at 1500 grains such a card took about 30 minutes to pour and
+settle and 40 seconds a tap on the test build, and was still densifying after 26 taps. Start such a
+run before leaving for the day.
+
 ### Building
 
 Open `Source/` in Unity **2020.3.48f1**, or build from the command line with the script in
