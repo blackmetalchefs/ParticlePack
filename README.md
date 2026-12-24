@@ -116,7 +116,7 @@ All are optional; a 1.3 file without them runs with these defaults.
 
 | Key | Default | Meaning |
 |---|---|---|
-| Random Seed | 0 | 0 picks a seed and logs it; any other value repeats grain sizes, order and spawn points |
+| Random Seed | 0 | 0 picks a seed and logs it; any other value repeats grain sizes, order and spawn points. The Windows and Linux builds give different packs for one seed, alike within the spread between seeds |
 | Settle Max Time | 30 | Longest wait for settling, in simulated seconds. 0 saves at once, as 1.3 did |
 | Settle Speed Threshold | 0.02 | Settled when no grain has moved faster than this, on average, over one hold window (units per simulated second) |
 | Settle Hold Time | 1 | Length of that window, in simulated seconds (above 0) |

@@ -126,7 +126,7 @@ mark at the start of the file is accepted. Rules that are new:
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| Random Seed | integer | 0 | 0 picks a seed (not from the clock, so runs started together differ) and logs it; any other value makes grain sizes, order and spawn points repeat |
+| Random Seed | integer | 0 | 0 picks a seed (not from the clock, so runs started together differ) and logs it; any other value makes grain sizes, order and spawn points repeat. Without a window the same build, files and seed give the same saved files; the Windows and Linux builds do not give the same pack for one seed (200 spheres, one seed: packing fractions 0.498 and 0.496, inside the spread between seeds) |
 | Settle Max Time | number | 30 | Simulated seconds to wait after the last grain (or after agitation) at most. 0 gives the 1.3 behaviour: save at once |
 | Settle Speed Threshold | number | 0.02 | Settled when, over one `Settle Hold Time`, no grain has moved further than this threshold times the hold time (so it is a mean speed, in units per simulated second; a grain that only jitters in place does not block settling) |
 | Settle Hold Time | number | 1 | Length of the window, in simulated seconds, over which movement is judged. Must be greater than 0 |
