@@ -662,6 +662,8 @@ class Plan:
         lines.append("Size data, as read (every assumption the reader made):")
         for g in self.groups:
             lines.append(f"- {g['label']} ({g.get('size_format') or 'size data'}):")
+            if g.get("as_read"):
+                lines.append(f"    {as_read_text(g['as_read'])}")
             lines += [f"    {n}" for n in g.get("size_notes") or ["(no notes)"]]
         if self.warnings:
             lines.append("")
@@ -977,6 +979,7 @@ def plan_card(card: Card) -> Plan:
              "grains_expected": int(round(N * share)),   # Python's round = Mathf.RoundToInt (half to even)
              "size_format": u.size.format,
              "size_source": u.size.source, "size_notes": list(u.size.notes),
+             "as_read": size_as_read(u.size),
              "shape": u.shape if (u.shape and u.shape["type"] != "Sphere") else None,
              "shape_source": u.shape_source}
         if g["shape"] is not None:
@@ -1147,12 +1150,7 @@ def plan_card(card: Card) -> Plan:
                         f"{TIMEOUT_MAX_MINUTES} to run with that limit")
     plan.timeout_s = float(timeout)
     batches = math.ceil(n_seeds / max(1, min(parallel, n_seeds)))
-    if batches * timeout > CARD_TIME_MAX_MINUTES * 60:
-        raise CardError(f"{card.path}: {n_seeds} seeds, {min(parallel, n_seeds)} at a time, make {batches} batches of "
-                        f"up to {duration(timeout, 3)} each ([run] timeout_minutes or the tool's limit), "
-                        f"{duration(batches * timeout, 3)} in all, more than the limit of {CARD_TIME_MAX_MINUTES} "
-                        "minutes for a card (CARD_TIME_MAX_MINUTES). Raise [run] parallel, give fewer seeds, "
-                        "or lower the time limit per run (fewer grains or taps, or [run] timeout_minutes)")
+    check_card_time(plan, min(parallel, n_seeds))
     choices.append(("Runs", f"{min(parallel, n_seeds)} at a time ([run] parallel"
                     + ("" if "parallel" in r else f"; rule: every seed at once, at most {PARALLEL_MAX} and the "
                        "logical cores, since a run with one job worker barely slows the others") + f"); time limit "
@@ -1887,6 +1885,39 @@ def write_plan(plan: Plan, out: str) -> str:
     return out
 
 
+def size_as_read(sd) -> dict:
+    """The check against the instrument's own report: volume d10/d50/d90 of the size data as read
+    (before any fines cut) and the number of channels or measured particles."""
+    pc = sd.volume_percentiles()
+    out = {"d10_um": float(pc[10]), "d50_um": float(pc[50]), "d90_um": float(pc[90]), "format": sd.format}
+    if sd.kind == "diameters":
+        out["particles"] = int(len(sd.diameters_um))
+    else:
+        out["channels"] = int(len(sd.share))
+    return out
+
+
+def as_read_text(a: dict) -> str:
+    n = f"{a['particles']} particles" if "particles" in a else f"{a['channels']} channels"
+    return (f"as read: volume d10 / d50 / d90 = {a['d10_um']:.4g} / {a['d50_um']:.4g} / {a['d90_um']:.4g} um, "
+            f"{n} ({a['format']}); compare with the instrument's own report")
+
+
+def check_card_time(plan, parallel_used: int):
+    """CardError when the seeds, `parallel_used` at a time, can take more than CARD_TIME_MAX_MINUTES
+    in all (batches x the time limit per run); planning checks the card's parallel, run_plan the one
+    used (a --parallel on the command line)."""
+    n_seeds, timeout = len(plan.seeds), plan.timeout_s
+    par = max(1, min(int(parallel_used), n_seeds))
+    batches = math.ceil(n_seeds / par)
+    if batches * timeout > CARD_TIME_MAX_MINUTES * 60:
+        raise CardError(f"{plan.card.path}: {n_seeds} seeds, {par} at a time, make {batches} batches of "
+                        f"up to {duration(timeout, 3)} each ([run] timeout_minutes or the tool's limit), "
+                        f"{duration(batches * timeout, 3)} in all, more than the limit of {CARD_TIME_MAX_MINUTES} "
+                        "minutes for a card (CARD_TIME_MAX_MINUTES). Raise [run] parallel (or --parallel), give "
+                        "fewer seeds, or lower the time limit per run (fewer grains or taps, or [run] timeout_minutes)")
+
+
 def run_plan(plan: Plan, out: str | None, exe: str, *, parallel: int | None = None, log=print,
              card_path: str | None = None) -> dict:
     """Write the run folder (out, or a new default one beside the card), run every seed (at most
@@ -1895,11 +1926,12 @@ def run_plan(plan: Plan, out: str | None, exe: str, *, parallel: int | None = No
     "interrupted": True."""
     import threading
     from . import report, runner
+    par = max(1, min(parallel or plan.parallel, len(plan.seeds)))
+    check_card_time(plan, par)              # again with the parallel actually used (--parallel)
     out = make_default_out(card_path or plan.card.path) if out is None else check_out(out)
     out = write_plan(plan, out)
     log(f"running {len(plan.seeds)} seeds into {out}")
     psd_files = {g["label"]: g["rows"] for g in plan.groups}
-    par = max(1, min(parallel or plan.parallel, len(plan.seeds)))
     stop = threading.Event()
 
     def one(seed):

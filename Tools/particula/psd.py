@@ -638,7 +638,9 @@ def format_compare(res: dict, unit_um: float | None = None) -> str:
     u = unit_um
     hdr = f"{'class (units)':>22} {'share':>9} {'expected':>9} {'saved':>7} {'short':>8} {'sd':>7} {'z':>6}"
     hidden = f"hidden by Disappear At Bottom {res['disappeared']}  " if res.get("disappeared") else ""
-    if res["lost"] is not None:
+    if res.get("missing", 0) < 0:
+        lost = (f"the saved pack holds {-res['missing']} more grains than requested (check --requested)")
+    elif res["lost"] is not None:
         lost = f"lost {res['lost']}"
     elif res.get("disappeared") is None:
         lost = (f"missing {res['missing']} (lost or hidden: the Disappear At Bottom count is not known for "

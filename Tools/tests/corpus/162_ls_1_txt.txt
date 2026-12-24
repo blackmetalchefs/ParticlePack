@@ -1,0 +1,25 @@
+File name:	sample.$ls
+Sample ID:	A
+LS 230	
+Optical model:	Ti.rf780d PIDS included
+Residual:	0.45%
+Volume Statistics (Arithmetic)	sample.$ls
+Calculations from 0.040 um to 2000 um
+Volume:	100%
+Mean:	29.2 um
+Median:	28.1 um
+D10:	16.2 um
+
+Channel Diameter (Lower) um	Diff. Volume %
+10	0
+11.892	1
+14.142	3
+16.818	8
+20	15
+23.784	22
+28.284	21
+33.636	15
+40	9
+47.568	4
+56.569	2
+67.272	0

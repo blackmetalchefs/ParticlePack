@@ -448,3 +448,19 @@ def test_compare_on_the_poured_file_does_not_use_the_final_hidden_count(tmp_path
     # a hidden count that does not fit the pack never gives a negative lost
     res = P.compare_pack(str(tmp_path / "Results_poured.dat"), P.PSD([1.0], [1.0]), 100, disappeared=30)
     assert res["lost"] is None and res["missing"] == 10 and "lost -" not in P.format_compare(res)
+
+
+def test_compare_with_too_small_a_requested_count_prints_no_negative_count(tmp_path, capsys):
+    hdr = ("Name PositionX PositionY PositionZ RotationEu1 RotationEu2 RotationEu3 ScaleX ScaleY "
+           "ScaleZ Mass Density Volume SurfaceArea")
+    res_file = tmp_path / "Results_poured.dat"
+    res_file.write_text(hdr + "\n" + "\n".join(f"B1-G1-I{i} 0 0 0 0 0 0 1 1 1 1 1 1 1" for i in range(60)) + "\n")
+    pf = tmp_path / "Mix.txt"
+    P.write_psd(str(pf), P.PSD([1.0], [1.0]))
+    for f in (res_file,):
+        assert P.main(["compare", str(f), str(pf), "--requested", "50"]) == 0
+        out = capsys.readouterr().out
+        first = out.splitlines()[0]             # the per-class shortfall below may be negative; the counts not
+        assert not __import__("re").search(r"-\d", first) and "the saved pack holds 10 more grains than requested" in first
+    res = P.compare_pack(str(res_file), P.PSD([1.0], [1.0]), 50)
+    assert res["lost"] is None and "holds 10 more grains" in P.format_compare(res)

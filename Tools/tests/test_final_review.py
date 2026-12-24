@@ -947,3 +947,44 @@ def test_numpy_scalars_are_written_as_plain_numbers():
     assert fmt_number(np.float64(0.1)) == "0.1" and fmt_number(np.int64(4)) == "4"
     with pytest.raises(ValueError, match="cannot write nan"):
         dumps_value(np.float64("nan"))
+
+
+def test_a_parallel_given_at_run_time_is_checked_against_the_card_time_cap(tmp_path, lib, monkeypatch):
+    # 8 seeds x 1000 min: 4 at a time is 2 batches (2000 min), --parallel 1 is 8 batches (8000 > 5760)
+    plan = C.plan_card(C.read_card(card_file(tmp_path, MONO + "grains = 300\nseeds = 8\nparallel = 4\n"
+                                             "timeout_minutes = 1000\n")))
+    started = []
+    monkeypatch.setattr(runner, "run", lambda *a, **k: started.append(1))
+    with pytest.raises(C.CardError, match="8 seeds, 1 at a time, make 8 batches.*--parallel"):
+        C.run_plan(plan, str(tmp_path / "o"), "x.exe", parallel=1, log=lambda *a: None)
+    assert not started and not os.path.exists(tmp_path / "o")
+    from particula.__main__ import main
+    exe = tmp_path / "fake.exe"
+    exe.write_text("")
+    card = card_file(tmp_path, MONO + "grains = 300\nseeds = 8\nparallel = 4\ntimeout_minutes = 1000\n", "m.toml")
+    assert main(["card", "run", card, "--exe", str(exe), "--parallel", "1", "--out", str(tmp_path / "o2")]) == 2
+    assert not started
+
+
+# --- review T13: each powder's size data as read, to compare with the instrument's report ------------
+def test_choices_and_report_give_d10_d50_d90_and_the_count_as_read(tmp_path, lib):
+    # channels 10-20 / 20-40 / 40-80 um at 20 / 50 / 30 % by volume: 3 channels; one measured
+    # diameter of 40 um: d10 = d50 = d90 = 40, 1 particle
+    from particula import report as R
+    (tmp_path / "ch.csv").write_text("Lower (um),Upper (um),Volume %\n10,20,20\n20,40,50\n40,80,30\n", encoding="utf-8")
+    body = ('library = "lib"\n[[powder]]\nname = "coarse"\nweight_percent = 50\n'
+            '[[powder]]\nlabel = "chan"\nfile = "ch.csv"\ndensity_g_cm3 = 8.0\nweight_percent = 50\n'
+            '[run]\nmode = "pour"\ngrains = 2000\n')
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body)))
+    from particula.importers import read
+    pc = read(str(tmp_path / "ch.csv")).volume_percentiles()
+    text = plan.choices_text()
+    assert "as read: volume d10 / d50 / d90 = 40 / 40 / 40 um, 1 particles" in text
+    assert (f"as read: volume d10 / d50 / d90 = {pc[10]:.4g} / {pc[50]:.4g} / {pc[90]:.4g} um, 3 channels") in text
+    out = tmp_path / "run"
+    C.write_plan(plan, str(out))
+    assert "as read: volume d10 / d50 / d90" in open(out / "choices.txt", encoding="utf-8").read()
+    groups = json.load(open(out / "choices.json", encoding="utf-8"))["groups"]
+    assert [g["as_read"].get("channels", g["as_read"].get("particles")) for g in groups] == [1, 3]
+    rep = R.build(str(out))
+    assert R.text(rep).count("size data as read: volume d10 / d50 / d90") == 2

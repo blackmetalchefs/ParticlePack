@@ -526,6 +526,9 @@ def text(rep: dict) -> str:
                + f"; {act:.4g} planned)") if wr.get("n") else f"{act:.4g} wt % planned (no pack saved)"
         L.append(f"  powder {g['label']}: {g['weight_percent']:g} wt % in the card, {got}, "
                  f"{g['density_g_cm3']:g} g/cm3, {g['number_share'] * 100:.3g} % of the grains ({g['source']})")
+        if g.get("as_read"):
+            from .card import as_read_text
+            L.append(f"    size data {as_read_text(g['as_read'])}")
     for g in st["groups"]:
         line = f"  grains of {g['label']}: {_shape_text(g)}"
         k = rep["settings"]["groups"].index(g) + 1

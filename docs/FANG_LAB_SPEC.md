@@ -552,14 +552,16 @@ are, and of an `.ocf` only a `std:` value of up to three digits. Limits: a card 
 `parallel` up to 8 and the logical cores, `taps` up to 5000 (TAPS_MAX), and `timeout_minutes` up to
 2880, which also caps the time limit the tool computes when `timeout_minutes` is not given (the
 refusal names the keys that drive it), and the batches of seeds times the time limit per run at most
-5760 minutes for a card (CARD_TIME_MAX_MINUTES); a size file at most
+5760 minutes for a card (CARD_TIME_MAX_MINUTES, checked again by `card run` with a `--parallel`
+given there); a size file at most
 20 MB, 200000 rows and 500 columns, and an Excel workbook at most 100 MB unpacked, 30 MB per sheet part and 2 million cells per sheet
 (counted from the file before it is opened). A WingSALD export with more than 5 % below its
 smallest size is read with a warning (its range is the instrument's); any other table with more
 than 5 % below its smallest size is refused as cut. A card refuses shake keys in `[parameters]` (a card models a
 pour and taps; only values that turn the shake off pass), a Tap Rate too fast for the tap height
 (when not given it is min(0.8, 0.98 x the fastest the program allows)), and a powder that the
-program's rounding gives no grains. Values the card and the report state are read back from the
+program's rounding gives no grains. For each powder `card check`, `choices.txt` and the report give the volume d10/d50/d90 of the size
+data as read and its number of channels or particles (`as_read` in choices.json). Values the card and the report state are read back from the
 parameter file, so `[parameters]` overrides show as run, and the report lists them.
 `seeds.csv` and the report's seed table carry `disappeared_grains` from RunInfo.json (grains hidden
 by Disappear At Bottom, 0 when the key is absent, empty without a RunInfo.json); such grains are

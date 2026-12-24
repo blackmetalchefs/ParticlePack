@@ -264,7 +264,34 @@ tie only each run (and what it starts) to its own job, so processes your script 
 
 Size files can be Shimadzu WingSALD `.dat` or `.csv` exports, WingSALD II Excel reports, CSV or Excel tables of size
 channels (differential or cumulative), sieve analyses and lists of measured diameters (see
-`Tools/particula/importers.py`). The run folder holds `choices.txt` (each automatic choice and the
+`Tools/particula/importers.py`).
+
+**Check the size data as read.** The WingSALD readers were checked on the lab's real exports; the
+readers for every other instrument and table were checked on invented files only (the corpus in
+`Tools/tests/corpus`). For each powder, `card check`, `choices.txt` and the report print the volume
+d10, d50 and d90 as read and the number of channels or particles on one line ("as read: ..."):
+compare these three numbers with the instrument's own report before trusting a run. A WingSALD II
+Excel table is checked against the Median D of its own sheet and refused when they are more than one
+channel apart; a statistics sheet (a mean of several measurements) has none, so its d50 is compared
+with the other sheets' Median D values and a d50 outside their range is a warning.
+
+Known limits of the size readers (each is a row of the corpus test, so a change shows):
+- side-by-side column groups of several samples (as Malvern exports them) are refused without
+  saying why; export one sample per file;
+- a cumulative column whose last cell is blank is used ahead of a differential column beside it,
+  and the file is refused as ending below 100 %;
+- differential headers such as "Volume % in class below" or "(above background)" are read as
+  cumulative and refused; rename the column (for example "Volume %");
+- a list of diameters with text columns beside it (an image label or name) finds no numbers, and a
+  "Total" row above such a list makes it refused; keep only the diameter column;
+- a WingSALD Excel table whose header repeats part way down is refused or read only to the repeat;
+- a table split by a blank line is read only to the blank (with a warning) when its sizes are not
+  sorted, its first column is the share or a constant sample number;
+- two samples one below the other with only a text line between them (no second header) are merged
+  (the warning says the shares sum to 200 %); one sample per file;
+- a title line or "n/a" inside a one-column list of diameters makes it refused as text in a column.
+
+The run folder holds `choices.txt` (each automatic choice and the
 card key that overrides it), the size and parameter files, one folder per seed and
 `report.txt`/`report.json`/`seeds.csv`: poured and tapped packing fraction and density in g/cm3,
 the Hausner ratio, the spread over seeds and each powder's weight share in the packs per seed. As the

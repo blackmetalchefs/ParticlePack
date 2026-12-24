@@ -1,0 +1,7 @@
+Sieve No.,Opening (um),Mass retained (g),Percent retained (%),Cumulative retained (%),Percent passing (%)
+100,150,2,2,2,98
+140,106,8,8,10,90
+200,75,30,30,40,60
+270,53,40,40,80,20
+Pan,,20,20,100,0
+Total,,100,100,,

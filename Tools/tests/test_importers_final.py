@@ -480,8 +480,12 @@ def test_wingsald_report_without_a_basis_needs_one(tmp_path):
 
 
 def test_wingsald_sheet_without_a_table_is_refused(tmp_path):
-    with pytest.raises(ValueError, match="Diam"):
+    # the sheet given decides the format (T4): an empty sheet is a table with no numbers; read
+    # as a WingSALD report, it is refused naming the sheets with a table
+    with pytest.raises(ValueError, match="no block of numeric rows"):
         I.read(_wingsald_xlsx(tmp_path), sheet="Empty")
+    with pytest.raises(ValueError, match="Diam"):
+        I.read(_wingsald_xlsx(tmp_path), sheet="Empty", format="sald_xlsx")
 
 
 # --- R2. a bell-shaped percent column over 105 % is scaled, a rising one refused -----------------
@@ -642,11 +646,8 @@ def test_wingsald_median_is_compared_on_every_table(tmp_path):
     assert any("agrees" in n for n in sd.notes)
 
 
-@pytest.mark.parametrize("q0", [6.0, 20.0])
-def test_more_than_5_percent_below_the_smallest_size_is_refused(tmp_path, q0):
-    p = write(tmp_path, "c.csv", f"Size (um),Cum. Volume %\n10,{q0}\n20,50\n40,100\n")
-    with pytest.raises(ValueError, match="below the smallest size"):
-        I.read(p)
+# (more than 5 % below the smallest size in a plain table: now a warning, see T3 below; the
+# fourth review named the refusal wrong for percent-finer tables)
 
 
 def test_up_to_5_percent_below_the_smallest_size_is_placed_one_step_below(tmp_path):
@@ -728,7 +729,7 @@ def test_a_row_of_millions_of_empty_cells_is_refused_quickly(tmp_path):
 @pytest.mark.parametrize("head, body", [
     ("Passing", "150,98\n75,60\n45,20\n"),
     ("Finer", "150,98\n75,60\n45,20\n"),
-    ("Cum. retained", "150,2\n75,40\n45,80\n"),
+    ("Cum. retained", "150,2\n75,40\n45,80\nPan,100\n"),    # T8: a bare cumulative is percent only when it ends at 100
 ])
 def test_bare_cumulative_sieve_columns_are_percent_with_a_warning(tmp_path, head, body):
     # on 150 2 %, on 75 38, on 45 40, pan 20 (as in S4)
@@ -829,7 +830,7 @@ def test_a_two_row_header_is_joined(tmp_path):
 def test_a_wingsald_export_with_more_than_5_percent_below_its_range_reads_with_a_warning(tmp_path):
     # a WingSALD export lists the instrument's whole range: 8 % below its smallest size (12.5) is
     # real material, placed one log step below (6.25 to 12.5) with a warning; a plain table with the
-    # same curve is still refused as cut
+    # same curve reads too (T3), its warning saying the size of that material is not known
     from test_importers import sald_set, DAT
     dat = DAT.replace("  12.5:     0:     0\r\n", "  12.5:     8:     8\r\n").replace("    25:    30:    30\r\n",
                                                                                      "    25:    30:    22\r\n")
@@ -840,5 +841,265 @@ def test_a_wingsald_export_with_more_than_5_percent_below_its_range_reads_with_a
     assert sd.share[nz] == pytest.approx([0.08, 0.22, 0.5, 0.2], rel=1e-12)
     assert any(n.startswith("warning: 8 % of the volume lies below the instrument's smallest size") for n in sd.notes)
     p = write(tmp_path, "c.csv", "Size (um),Cum. Volume %\n12.5,8\n25,30\n50,80\n100,100\n")
-    with pytest.raises(ValueError, match="below the smallest size"):
-        I.read(p)
+    assert any(n.startswith("warning: 8 % of the material") and "not known" in n for n in I.read(p).notes)
+
+
+# =============================================================================================
+# Fourth review (T1 to T9)
+
+# --- T1. a blank line inside a list of diameters --------------------------------------------------
+@pytest.mark.parametrize("text, want", [
+    # 15 values in three groups of five: all 15 read
+    ("Diameter (um)\n" + "\n".join("\n".join(str(v) for v in g) for g in
+                                   ([31, 33, 35, 37, 51], [40, 42, 44, 46, 48], [53, 55, 57, 59, 61])) .replace("51\n40", "51\n\n40")
+     .replace("48\n53", "48\n\n53") + "\n", 15),
+    ("30\n40\n50\n\n35\n45\n55\n65\n", 7),                           # no header, values falling at the gap
+    ("n,Diameter (um)\n1,30\n2,40\n3,50\n\n1,35\n2,45\n3,55\n", 6),   # the count restarts
+    ("Image,Diameter (um)\n1,30\n1,40\n\n2,35\n2,45\n\n3,50\n", 5),   # blank lines between images
+    ("Area,Feret (um)\n700,30\n900,40\n1200,50\n\n600,28\n950,41\n", 5),
+])
+def test_a_blank_line_inside_a_diameter_list_is_bridged(tmp_path, text, want):
+    sd = I.read(write(tmp_path, "d.csv", text))
+    assert sd.kind == "diameters" and len(sd.diameters_um) == want
+    assert not any(n.startswith("warning") for n in sd.notes)
+
+
+def test_a_blank_row_inside_an_excel_diameter_list_is_bridged(tmp_path):
+    openpyxl = pytest.importorskip("openpyxl")
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    for r, v in ((1, "Diameter (um)"), (2, 30), (3, 50), (5, 35), (6, 45), (7, 60)):   # row 4 blank
+        ws.cell(row=r, column=1, value=v)
+    p = tmp_path / "d.xlsx"
+    wb.save(p)
+    sd = I.read(str(p))
+    assert sorted(sd.diameters_um.tolist()) == [30, 35, 45, 50, 60]
+
+
+def test_a_diameter_block_left_out_is_a_warning(tmp_path):
+    # a title line between two images: the second image is another block, left out with a warning
+    sd = I.read(write(tmp_path, "d.csv", "n,Diameter (um)\n1,30\n2,40\n3,50\nImage 2\n1,35\n2,45\n"))
+    assert sd.diameters_um.tolist() == [30, 40, 50]
+    assert any(n.startswith("warning") and "lines 6 to 7" in n and "not read" in n for n in sd.notes)
+
+
+# --- T2. which table: at least 3 rows, a percentile table last, then the longest by volume ---------
+MAIN = "Size (um),Volume %\n10,10\n20,20\n40,30\n80,40\n"
+
+
+@pytest.mark.parametrize("above", [
+    "%Tile,Size (um)\n10,12\n50,35\n90,70\n",                       # percentile tables: share left of size
+    "Cumulative (%),Diameter (um)\n10,12\n50,35\n90,70\n",
+    "Volume % below,Size (um)\n10,12\n50,35\n90,70\n",
+    "Dx (10) (um),Dx (50) (um),Dx (90) (um),Volume concentration (%)\n12,35,70,0.01\n",   # one row
+    "Size (um),Volume % passing\n20,30\n80,60\n",                   # two rows
+    "Size (um),Volume (%)\n10,50\n20,50\n30,0\n",                   # a shorter volume table
+])
+def test_the_size_table_is_chosen_over_a_percentile_table_or_summary_above_it(tmp_path, above):
+    sd = I.read(write(tmp_path, "t.csv", above + "\n" + MAIN))
+    assert sd.sizes_um.tolist() == [10, 20, 40, 80] and sd.share == pytest.approx([0.1, 0.2, 0.3, 0.4], rel=TOL)
+    assert any(n.startswith("warning") and "not used" in n for n in sd.notes)
+
+
+def test_a_longer_percentile_table_by_volume_still_ranks_last(tmp_path):
+    # 5 rows of percentiles (share left of size, by volume) above the 4-row size table by volume
+    pct = "Volume % below,Size (um)\n5,8\n10,12\n50,35\n90,70\n99,120\n"
+    sd = I.read(write(tmp_path, "t.csv", pct + "\n" + MAIN))
+    assert sd.sizes_um.tolist() == [10, 20, 40, 80] and sd.share == pytest.approx([0.1, 0.2, 0.3, 0.4], rel=TOL)
+
+
+def test_a_percentile_table_alone_with_a_short_summary_is_still_read(tmp_path):
+    # only percentile-type candidates (share left of size) and a one-row summary: the percentile
+    # table (3 rows) is used; cumulative 10/50/90 % at 12/35/70 um, 10 % below 12 um
+    sd = I.read(write(tmp_path, "t.csv", "D50 (um),Volume %\n35,1\n\nVolume % below,Size (um)\n10,12\n50,35\n90,70\n100,140\n"))
+    assert sd.sizes_um.max() <= 140 and sd.share.sum() == pytest.approx(1.0)
+
+
+# --- T3. more than 5 % below the smallest size: a warning; refused only above 50 % ----------------
+@pytest.mark.parametrize("q0", [6.0, 20.0, 50.0])
+def test_material_below_the_smallest_size_is_placed_one_step_below_with_a_warning(tmp_path, q0):
+    sd = I.read(write(tmp_path, "c.csv", f"Size (um),Cum. Volume %\n10,{q0:g}\n20,{max(q0, 50):g}\n40,100\n"))
+    lo, hi, q = classes(sd)
+    assert lo == [5, 10, 20] and q == pytest.approx([q0 / 100, (max(q0, 50) - q0) / 100, 0.5], rel=TOL)
+    w = [n for n in sd.notes if n.startswith("warning") and "below the smallest size" in n]
+    assert len(w) == 1 and f"{q0:g} %" in w[0] and "not known" in w[0]
+
+
+def test_a_cumulative_starting_above_50_percent_is_refused_as_not_reaching_its_d50(tmp_path):
+    with pytest.raises(ValueError, match="does not reach its d50"):
+        I.read(write(tmp_path, "c.csv", "Size (um),Cum. Volume %\n10,60\n20,80\n40,100\n"))
+
+
+def test_a_hydrometer_table_starting_at_8_percent_reads(tmp_path):
+    sd = I.read(write(tmp_path, "h.csv", "Particle size (um),Volume % finer\n3,8\n10,30\n50,70\n200,100\n"))
+    assert classes(sd)[2] == pytest.approx([0.08, 0.22, 0.40, 0.30], rel=TOL)
+
+
+# --- T4. which sheet ------------------------------------------------------------------------------
+def _book(tmp_path, sheets, name="b.xlsx"):
+    """sheets: [(title, rows)] in order; rows of cell values."""
+    openpyxl = pytest.importorskip("openpyxl")
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for title, rows in sheets:
+        ws = wb.create_sheet(title)
+        for r in rows:
+            ws.append(r)
+    p = tmp_path / name
+    wb.save(p)
+    return str(p)
+
+
+DATA = [["Size (um)", "Volume %"], [10, 40], [20, 60]]
+
+
+def _report_with_data(tmp_path, first):
+    openpyxl = pytest.importorskip("openpyxl")
+    p = _wingsald_xlsx(tmp_path)
+    wb = openpyxl.load_workbook(p)
+    ws = wb.create_sheet("Data", 0 if first else None)
+    for r in DATA:
+        ws.append(r)
+    wb.save(p)
+    return p
+
+
+def test_a_data_sheet_first_is_read_before_a_report_on_another_sheet(tmp_path):
+    p = _report_with_data(tmp_path, first=True)
+    for kw in ({}, {"sheet": "Data"}):
+        sd = I.read(p, **kw)
+        assert sd.format == "table" and sd.share == pytest.approx([0.4, 0.6], rel=TOL)
+    w = [n for n in I.read(p).notes if n.startswith("warning") and "other sheets" in n]
+    assert len(w) == 1 and "'Report'" in w[0] and "'Statistical'" in w[0] and "'Empty'" not in w[0]
+    assert I.read(p, sheet="Report").format == "sald_xlsx"
+
+
+def test_a_wingsald_report_page_first_with_the_table_on_a_later_sheet_is_a_report(tmp_path):
+    # WingSALD writes a report page (its version line, a few numbers, no table) before the sheet
+    # with the Diam/Cum%/Diff% table: the workbook is still read as a WingSALD report
+    openpyxl = pytest.importorskip("openpyxl")
+    p = _wingsald_xlsx(tmp_path)
+    wb = openpyxl.load_workbook(p)
+    ws = wb.create_sheet("Page", 0)
+    ws.append(["Shimadzu SALD-2300(WingSALD II:Version 9.9.9)"])
+    ws.append(["Refractive index", 1.6])
+    wb.save(p)
+    sd = I.read(p)
+    assert sd.format == "sald_xlsx" and classes(sd)[2] == pytest.approx(WANT[2], rel=TOL)
+
+
+def test_sheet_given_is_honoured_by_detection(tmp_path):
+    p = _report_with_data(tmp_path, first=False)
+    assert I.detect_format(p, sheet="Data")[0] == "table"
+    assert I.read(p, sheet="Data").share == pytest.approx([0.4, 0.6], rel=TOL)
+    assert I.read(p).format == "sald_xlsx"
+
+
+@pytest.mark.parametrize("cap, value, big", [
+    ("MAX_ROWS", 20, [[k] for k in range(30)]),
+    ("MAX_COLUMNS", 10, [[None] * 20 + [1]]),
+    ("MAX_CELLS", 50, [[1] * 10 for _ in range(10)]),
+])
+def test_an_oversize_other_sheet_does_not_stop_the_good_one(tmp_path, monkeypatch, cap, value, big):
+    p = _book(tmp_path, [("Data", DATA), ("Big", big)])
+    monkeypatch.setattr(I, cap, value)
+    for kw in ({}, {"sheet": "Data"}):
+        assert I.read(p, **kw).share == pytest.approx([0.4, 0.6], rel=TOL)
+    with pytest.raises(ValueError, match=cap):
+        I.read(p, sheet="Big")
+
+
+def test_an_oversize_other_sheet_part_does_not_stop_the_good_one(tmp_path, monkeypatch):
+    p = _book(tmp_path, [("Data", DATA), ("Big", [[k] * 5 for k in range(200)])])
+    with zipfile.ZipFile(p) as z:
+        sizes = {i.filename: i.file_size for i in z.infolist()}
+    monkeypatch.setattr(I, "MAX_XLSX_SHEET_BYTES", sizes["xl/worksheets/sheet2.xml"] - 1)
+    assert sizes["xl/worksheets/sheet1.xml"] < I.MAX_XLSX_SHEET_BYTES
+    monkeypatch.setattr(I, "MAX_XLSX_UNPACKED_BYTES", 10 ** 9)
+    assert I.read(p).share == pytest.approx([0.4, 0.6], rel=TOL)
+    with pytest.raises(ValueError, match="MAX_XLSX_SHEET_BYTES"):
+        I.read(p, sheet="Big")
+
+
+# --- T5. a units row joins a row above only when that row names the same columns ------------------
+@pytest.mark.parametrize("title", ["Powder passed through 1 mm screen", "Ti64 <63 um", "Powder after the sieve",
+                                   "Max size 0.1 mm"])
+def test_a_title_above_a_units_row_is_not_joined(tmp_path, title):
+    sd = I.read(write(tmp_path, "t.csv", f"{title}\num,vol %\n30,40\n60,60\n"))
+    assert sd.sizes_um.tolist() == [30, 60] and sd.share == pytest.approx([0.4, 0.6], rel=TOL)
+
+
+def test_the_unit_of_a_joined_header_comes_from_the_units_row(tmp_path):
+    sd = I.read(write(tmp_path, "t.csv", "Size (mm),Volume\num,%\n30,40\n60,60\n"))
+    assert sd.sizes_um.tolist() == [30, 60]
+
+
+# --- T6. a statistics sheet's table and the other sheets' Median D: warned about, never refused ----
+def test_a_statistics_sheet_far_from_the_other_sheets_median_is_warned_not_refused(tmp_path):
+    sd = I.read(_wingsald_xlsx(tmp_path, median=6.0), sheet="Statistical")
+    assert classes(sd)[2] == pytest.approx(WANT[2], rel=TOL)
+    assert "Median D (um)" not in sd.meta
+    far = [n for n in sd.notes if "no Median D of its own" in n]
+    assert len(far) == 1 and far[0].startswith("warning:") and "more than one channel away" in far[0]
+
+
+def test_a_statistics_sheet_near_the_other_sheets_median_agrees(tmp_path):
+    first = I.read(_wingsald_xlsx(tmp_path, median=6.0), sheet="Statistical")
+    d50 = float(re.search(r"d50 of the table ([0-9.]+) um", " ".join(first.notes)).group(1))
+    sd = I.read(_wingsald_xlsx(tmp_path, median=d50), sheet="Statistical")
+    near = [n for n in sd.notes if "no Median D of its own" in n]
+    assert len(near) == 1 and not near[0].startswith("warning:") and "agrees" in near[0]
+
+
+# --- T7. a cumulative flat at exactly 50 %: any median on the plateau agrees ----------------------
+# edges 160, 80, 40, 20, 10, 5, cumulative 100, 50, 50, 50, 20, 0: 50 % from 20 to 80 um
+@pytest.mark.parametrize("median", [20.0, 30.0, 80.0])
+def test_a_median_anywhere_on_a_50_percent_plateau_agrees(tmp_path, median):
+    sd = I.read(_wingsald_xlsx(tmp_path, cums=[100, 50, 50, 50, 20, 0], diffs=[50, 0, 0, 30, 20, 0], median=median))
+    assert any("agrees" in n for n in sd.notes)
+
+
+def test_a_median_far_below_a_50_percent_plateau_is_still_an_error(tmp_path):
+    with pytest.raises(ValueError, match="Median D"):
+        I.read(_wingsald_xlsx(tmp_path, cums=[100, 50, 50, 50, 20, 0], diffs=[50, 0, 0, 30, 20, 0], median=3.0))
+
+
+# --- T8. a bare 'Cum. retained' column: percent only when it ends at 100 --------------------------
+# cumulative 1, 5, 20, 40 of 50 g = 2, 10, 40, 80 %: on 150 2 %, on 75 8, on 45 30, on 38 40, pan 20
+@pytest.mark.parametrize("last", ["Pan,50\n", "Total,50\n"])
+def test_bare_cumulative_retained_in_grams_is_divided_by_the_pan_or_total(tmp_path, last):
+    sd = I.read(write(tmp_path, "s.csv", "Sieve (um),Cum. retained\n150,1\n75,5\n45,20\n38,40\n" + last))
+    assert classes(sd)[2] == pytest.approx([0.2, 0.4, 0.3, 0.08, 0.02], rel=1e-9)
+    assert any(n.startswith("warning") and "50" in n and "not 100" in n for n in sd.notes)
+
+
+def test_bare_cumulative_retained_without_pan_or_total_not_ending_at_100_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="pan or total"):
+        I.read(write(tmp_path, "s.csv", "Sieve (um),Cum. retained\n150,1\n75,5\n45,20\n38,40\n"))
+
+
+# --- T9. cells counted in every XML part, wherever the sheet is stored ----------------------------
+@pytest.mark.parametrize("where", ["xl/data/sheet1.xml", "xl/worksheets/a/sheet1.xml"])
+def test_cells_are_counted_in_a_sheet_stored_elsewhere(tmp_path, monkeypatch, where):
+    openpyxl = pytest.importorskip("openpyxl")
+    ok = _book(tmp_path, [("Data", DATA + [[k, 1] for k in range(30, 60)])], name="ok.xlsx")
+    out = tmp_path / "moved.xlsx"
+    rel = where[len("xl/"):]
+    with zipfile.ZipFile(ok) as zi, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zo:
+        for i in zi.infolist():
+            b = zi.read(i)
+            name = i.filename
+            if name == "xl/worksheets/sheet1.xml":
+                name = where
+            elif name in ("xl/_rels/workbook.xml.rels", "[Content_Types].xml"):
+                b = b.replace(b"/xl/worksheets/sheet1.xml", ("/" + where).encode()) \
+                     .replace(b"worksheets/sheet1.xml", rel.encode())
+            zo.writestr(name, b)
+    assert I.read(str(out)).share.sum() == pytest.approx(1.0)        # openpyxl reads the moved sheet
+    monkeypatch.setattr(I, "MAX_CELLS", 20)
+
+    def no(*a, **k):
+        raise AssertionError("openpyxl opened the workbook before the cell count")
+    monkeypatch.setattr(openpyxl, "load_workbook", no)
+    with pytest.raises(I.ImportError_, match=r"cells \(MAX_CELLS\)"):
+        I.read(str(out))
