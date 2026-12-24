@@ -322,7 +322,9 @@ def test_the_corner_pass_keeps_tips_out_of_the_floor(exe, tmp_path):
     r = run(exe, p, str(tmp_path), psd={"Mono": [(1.0, 1.0)]}, timeout=TIMEOUT, seed=5,
             extra_args=["-testOptions", "-launchGrain", "0,-300,0,3"])
     info = ok(r)
-    assert len(r.log_text().split("WALL launched")) - 1 == 20
+    # A grain is launched when its centre first drops below the launch height; one that comes to rest
+    # on the pile above it never is, and how many do differs between the Windows and Linux builds
+    assert len(r.log_text().split("WALL launched")) - 1 >= 15
     assert info["lost_grains"] == 0
     pack = load_pack(r.results_path, quiet=True)
     ex = sh.wall_excursion(pack)
