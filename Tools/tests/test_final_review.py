@@ -1173,3 +1173,221 @@ def test_a_card_run_stopped_with_sigterm_reports_and_leaves_no_program_running(t
                 psutil.Process(k).kill()
             except psutil.Error:
                 pass
+
+
+# --- pre-release review R1, R2, R6: stop signals in `card run` ----------------------------------------
+def _fake_runs(monkeypatch, on_seed1, kill_seconds=0.5, on_kill=None):
+    """runner.run stand-in: seed 1 calls on_seed1() then ends; the others wait to be stopped and take
+    kill_seconds to end (as killing a run with everything it started does). `ended` lists them."""
+    ended = []
+
+    def fake_run(exe, params, wd, *, stop=None, seed=None, **k):
+        os.makedirs(wd, exist_ok=True)
+        if seed == 1:
+            on_seed1()
+            return runner.RunResult(5, False, 0.1, wd, os.path.join(wd, "Output1"), os.path.join(wd, "run.log"))
+        stop.wait(20)
+        time.sleep(kill_seconds / 2)
+        if on_kill:
+            on_kill()                             # a stop while the tool waits for this run to end
+        time.sleep(kill_seconds / 2)
+        ended.append(seed)
+        return runner.RunResult(None, False, 0.2, wd, os.path.join(wd, "Output1"), os.path.join(wd, "run.log"),
+                                interrupted=stop.is_set())
+    monkeypatch.setattr(runner, "run", fake_run)
+    monkeypatch.setattr(runner, "use_session_job", lambda: None)
+    return ended
+
+
+def test_an_ignored_stop_signal_stays_ignored_in_card_run(tmp_path, lib, monkeypatch):
+    # R1: `nohup` (SIGHUP ignored) and any other inherited "ignore" are kept; the others still stop
+    import signal
+    from particula.__main__ import main
+    names = ["SIGHUP"] if hasattr(signal, "SIGHUP") else []
+    ign = getattr(signal, names[0]) if names else signal.SIGTERM        # Windows: SIGTERM stands in
+    seen = {}
+    old = signal.signal(ign, signal.SIG_IGN)
+    try:
+        def seed1():
+            seen["ign"] = signal.getsignal(ign)
+            seen["int"] = signal.getsignal(signal.SIGINT)
+            if names:
+                signal.raise_signal(signal.SIGTERM)
+            else:
+                signal.raise_signal(signal.SIGINT)
+        _fake_runs(monkeypatch, seed1)
+        card = card_file(tmp_path, MONO + "seeds = 2\nparallel = 2\n", "i.toml")
+        code = main(["card", "run", card, "--exe", sys.executable, "--out", str(tmp_path / "run")])
+        assert seen["ign"] is signal.SIG_IGN and signal.getsignal(ign) is signal.SIG_IGN
+        assert seen["int"] is not signal.default_int_handler or not names     # SIGINT is ours during the run
+        assert code == (143 if names else 130)
+    finally:
+        signal.signal(ign, old)
+
+
+def test_a_second_stop_signal_waits_for_the_runs_to_end(tmp_path, lib, monkeypatch):
+    # R2, in-process (both systems): a first SIGTERM from seed 1's thread, a second one while the
+    # tool is printing that it stops the runs (the window a second signal from a job runner hits);
+    # seed 2 takes 0.5 s to be killed. The command returns only after it ended, with code 143.
+    import signal
+    import particula.__main__ as M
+    real_print = print
+
+    def printing(*a, **k):
+        if a and "stopping the runs" in str(a[0]):
+            signal.raise_signal(signal.SIGTERM)
+        real_print(*a, **k)
+    monkeypatch.setattr(M, "print", printing, raising=False)
+    ended = _fake_runs(monkeypatch, lambda: signal.raise_signal(signal.SIGTERM))
+    card = card_file(tmp_path, MONO + "seeds = 2\nparallel = 2\n", "d.toml")
+    out = tmp_path / "run"
+    assert M.main(["card", "run", card, "--exe", sys.executable, "--out", str(out)]) == 143
+    assert ended == [2]
+    assert "stopped with SIGTERM" in (out / "report.txt").read_text(encoding="utf-8")
+
+
+def test_a_second_ctrl_c_in_run_plan_waits_for_the_runs_to_end(tmp_path, lib, monkeypatch):
+    # R2, the library path: a second Ctrl+C while it logs that it stops the runs, and a third
+    # while it waits for them
+    import _thread
+    seen = []
+
+    def log(m):
+        if "stopping the runs" in m:
+            seen.append(m)
+            _thread.interrupt_main()
+            time.sleep(0.05)
+    ended = _fake_runs(monkeypatch, _thread.interrupt_main, on_kill=_thread.interrupt_main)
+    plan = C.plan_card(C.read_card(card_file(tmp_path, MONO + "seeds = 2\nparallel = 2\n", "c.toml")))
+    rep = C.run_plan(plan, str(tmp_path / "run"), "x.exe", log=log)
+    assert seen and rep["interrupted"] and ended == [2]
+    assert os.path.isfile(tmp_path / "run" / "report.txt")
+
+
+def _stand_in(tmp_path):
+    """A stand-in program: a shell script that runs `sleep` (POSIX only)."""
+    p = tmp_path / "standin.sh"
+    p.write_text("#!/bin/sh\nexec sleep 60\n", encoding="utf-8")
+    p.chmod(0o755)
+    return str(p)
+
+
+def _start_card_run(tmp_path, exe, stdout=subprocess.DEVNULL, seeds=2, name="sleep"):
+    psutil = pytest.importorskip("psutil")
+    card = card_file(tmp_path, MONO + f"seeds = {seeds}\nparallel = {seeds}\n", "p.toml")
+    tools = os.path.dirname(os.path.dirname(os.path.abspath(C.__file__)))
+    out = tmp_path / "runp"
+    parent = subprocess.Popen([sys.executable, "-m", "particula", "card", "run", card, "--exe", exe, "--out",
+                               str(out)], cwd=tools, stdout=stdout, stderr=subprocess.DEVNULL)
+    kids = []
+    for _ in range(300):
+        try:
+            kids = [c.pid for c in psutil.Process(parent.pid).children(recursive=True)
+                    if c.name().lower().startswith(name)]
+        except psutil.NoSuchProcess:
+            break
+        if len(kids) == seeds:
+            break
+        time.sleep(0.1)
+    return parent, kids, out
+
+
+def _end(parent, kids):
+    import psutil
+    if parent.poll() is None:
+        parent.kill()
+        parent.wait()
+    for k in kids:
+        try:
+            psutil.Process(k).kill()
+        except psutil.Error:
+            pass
+
+
+POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="POSIX only: on Windows a signal sent to another "
+                                "process is TerminateProcess (an outright kill), not one the tool can handle")
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("signame, gap, code", [("SIGTERM", 0.02, 143), ("SIGTERM", 0.001, 143), ("SIGINT", 0.2, 130)])
+def test_two_stop_signals_leave_no_program_running(tmp_path, lib, signame, gap, code):
+    import signal
+    parent, kids, out = _start_card_run(tmp_path, _stand_in(tmp_path))
+    try:
+        assert len(kids) == 2
+        sig = getattr(signal, signame)
+        parent.send_signal(sig)
+        time.sleep(gap)
+        parent.send_signal(sig)
+        assert parent.wait(timeout=60) == code
+        assert not any(_alive(k) for k in kids)          # dead before the command ended
+        assert (out / "report.txt").is_file()
+    finally:
+        _end(parent, kids)
+
+
+@POSIX_ONLY
+@pytest.mark.skipif(not os.environ.get("PARTICULA_EXE"), reason="needs PARTICULA_EXE")
+def test_two_sigterms_leave_no_real_program_running(tmp_path, lib):
+    import signal
+    parent, kids, out = _start_card_run(tmp_path, os.environ["PARTICULA_EXE"], name="particula")
+    try:
+        assert len(kids) == 2
+        time.sleep(2.0)
+        parent.send_signal(signal.SIGTERM)
+        time.sleep(0.02)
+        parent.send_signal(signal.SIGTERM)
+        assert parent.wait(timeout=60) == 143
+        assert not any(_alive(k) for k in kids)
+        assert (out / "report.txt").is_file()
+    finally:
+        _end(parent, kids)
+
+
+@POSIX_ONLY
+def test_a_closed_terminal_still_gives_the_report_and_exit_129(tmp_path, lib):
+    # R6: stdout a pipe whose reader is gone (as a closed terminal), then SIGHUP
+    import signal
+    parent, kids, out = _start_card_run(tmp_path, _stand_in(tmp_path), stdout=subprocess.PIPE)
+    try:
+        assert len(kids) == 2
+        parent.stdout.close()
+        parent.send_signal(signal.SIGHUP)
+        assert parent.wait(timeout=60) == 129
+        assert not any(_alive(k) for k in kids)
+        assert (out / "report.txt").is_file()
+    finally:
+        _end(parent, kids)
+
+
+def test_a_stop_signal_while_the_report_is_printed_keeps_the_first_exit_code(tmp_path, lib, monkeypatch):
+    # R2: a SIGTERM stops the run; a Ctrl+C while the report is printed is absorbed: still 143
+    import signal
+    import particula.__main__ as M
+    real_print = print
+
+    def printing(*a, **k):
+        if a and "Pour and tap" in str(a[0]) or (a and "stopped with SIGTERM" in str(a[0]) and k.get("end") == ""):
+            signal.raise_signal(signal.SIGINT)
+        real_print(*a, **k)
+    monkeypatch.setattr(M, "print", printing, raising=False)
+    _fake_runs(monkeypatch, lambda: signal.raise_signal(signal.SIGTERM))
+    card = card_file(tmp_path, MONO + "seeds = 2\nparallel = 2\n", "r.toml")
+    assert M.main(["card", "run", card, "--exe", sys.executable, "--out", str(tmp_path / "run")]) == 143
+
+
+def test_a_dead_terminal_does_not_stop_card_run_from_reporting(tmp_path, lib, monkeypatch):
+    # R6, in-process (both systems): every print fails as on a closed terminal; the report is
+    # still written and the exit code is the signal's
+    import signal
+    import particula.__main__ as M
+
+    def dead(*a, **k):
+        raise OSError(5, "Input/output error")
+    monkeypatch.setattr(M, "print", dead, raising=False)
+    monkeypatch.setattr(M, "_silence", lambda stream: None)          # leave the test's own streams alone
+    _fake_runs(monkeypatch, lambda: signal.raise_signal(signal.SIGTERM))
+    card = card_file(tmp_path, MONO + "seeds = 2\nparallel = 2\n", "h.toml")
+    out = tmp_path / "run"
+    assert M.main(["card", "run", card, "--exe", sys.executable, "--out", str(out)]) == 143
+    assert (out / "report.txt").is_file()

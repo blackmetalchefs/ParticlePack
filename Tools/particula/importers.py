@@ -2606,7 +2606,7 @@ def _plain_body(sd: SizeData):
             for k, (a, b, c) in enumerate(zip(lo, hi, q))]
     if contiguous and (below or read_as == "size_um,cum_volume_percent_under"):
         cum = np.minimum(np.cumsum(q), 100.0)       # never above 100, so a plateau stays flat
-        cum[-1] = 100.0
+        cum[int(np.nonzero(q > 0)[0][-1]):] = 100.0  # exactly 100 from the last non-empty channel on
         rows = [] if below else [f"{_plain_number(lo[0])},0.0"]
         return "size_um,cum_volume_percent_under", rows + [f"{_plain_number(e)},{_plain_number(c)}"
                                                            for e, c in zip(hi, cum)]
@@ -2634,12 +2634,44 @@ def _plain_difference(a: SizeData, b: SizeData) -> str:
             return "reading it back gives other channel sizes"
     if not close(a.share[oa], b.share[ob], atol=1e-9):
         return "reading it back gives other channel shares"
+    na, nb = a.share > 0, b.share > 0
+    if int(na.sum()) != int(nb.sum()) or not close(
+            [np.nanmin(np.where(np.isnan(a.lower_um), a.sizes_um, a.lower_um)[na]),
+             np.nanmax(np.where(np.isnan(a.upper_um), a.sizes_um, a.upper_um)[na])],
+            [np.nanmin(np.where(np.isnan(b.lower_um), b.sizes_um, b.lower_um)[nb]),
+             np.nanmax(np.where(np.isnan(b.upper_um), b.sizes_um, b.upper_um)[nb])]):
+        return "reading it back gives other non-empty channels"
     if (a.below_um is None) != (b.below_um is None) or (a.below_um is not None and not close(a.below_um, b.below_um)):
         return "reading it back changes the material placed below the smallest size"
     pa, pb = a.as_read_percentiles(), b.as_read_percentiles()
     if any(pa[k][1] != pb[k][1] or not close(pa[k][0], pb[k][0]) for k in pa):
         return "reading it back gives another d10/d50/d90"
     return ""
+
+
+def _place_new(tmp, path, data):
+    """Put the verified file at `path` without ever replacing a file there: a hard link (which
+    fails if the name exists, on every system), else an exclusive create with the same bytes."""
+    try:
+        os.link(tmp, path)
+        return
+    except FileExistsError:
+        raise ImportError_(f"{path} already exists; not overwritten") from None
+    except OSError:
+        pass                                    # no hard links here (a FAT drive, some shares)
+    try:
+        fh = open(path, "xb")
+    except FileExistsError:
+        raise ImportError_(f"{path} already exists; not overwritten") from None
+    try:
+        with fh:
+            fh.write(data)
+    except BaseException:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
 
 
 def write_plain(sd: SizeData, path) -> str:
@@ -2671,9 +2703,15 @@ def write_plain(sd: SizeData, path) -> str:
     lines += ["# assumed when read: " + " ".join(str(n).split()) for n in sd.notes if "assumed" in str(n)]
     lines += [header] + body
     fd, tmp = tempfile.mkstemp(prefix=".plain-", suffix=".csv", dir=os.path.dirname(os.path.abspath(path)))
+    data = ("\n".join(lines) + "\n").encode("utf-8")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write("\n".join(lines) + "\n")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        # the mode a new file gets (0o666 less the umask), not the temporary file's 0o600; the
+        # umask can only be read by setting it, so it is put back at once
+        mask = os.umask(0o022)
+        os.umask(mask)
+        os.chmod(tmp, 0o666 & ~mask)
         try:
             back = read_plain(tmp)
         except ImportError_ as exc:
@@ -2686,8 +2724,7 @@ def write_plain(sd: SizeData, path) -> str:
             raise ImportError_(f"{path}: cannot be written as a plain size file: {diff}")
         if os.path.exists(path):
             raise ImportError_(f"{path} already exists; not overwritten")
-        os.rename(tmp, path)
-        tmp = None
+        _place_new(tmp, path, data)
     finally:
         if tmp is not None and os.path.exists(tmp):
             os.remove(tmp)
@@ -2813,6 +2850,10 @@ def read(path, format="auto", **options) -> SizeData:
             raise ImportError_(f"{path}: could not be read ({type(exc).__name__})") from None
     if format not in FORMATS:
         raise ImportError_(f"unknown format {format!r}; use one of {', '.join(FORMATS)}")
+    if not auto and format != "plain" and not str(path).lower().endswith((".xlsx", ".xlsm", ".xls")) \
+            and _is_plain(path):
+        raise ImportError_(f"{path}: this is a plain size file (its header is one of the five plain headers), "
+                           f"read only as plain; drop the format option (format {format!r})")
     allowed = {"plain": set(), "sald_dat": {"basis"}, "sald_csv": {"basis"}, "sald_xlsx": {"basis", "sheet"},
                "ls230": {"basis", "sheet"},
                "table": {"basis", "columns", "sizes", "edge_side", "sheet"},

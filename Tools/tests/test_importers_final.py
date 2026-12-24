@@ -1777,3 +1777,109 @@ def test_a_reading_the_plain_file_cannot_hold_is_refused_and_nothing_is_written(
     with pytest.raises(I.ImportError_, match="cannot be written as a plain size file: reading it back gives other"):
         I.write_plain(sd, str(tmp_path / "o.csv"))
     assert _left(tmp_path) == before
+
+
+# --- pre-release review R3, R4, R5, R7 ----------------------------------------------------------------
+def test_a_long_flat_tail_at_100_leaves_no_remnant_channels(tmp_path):
+    # R3: shares whose running sum reaches only 99.99999999999999 at the last non-empty channel
+    # (found with this seeded generator), then 8 empty channels: every row from there on is
+    # exactly 100, and the reading back has the same non-empty channels
+    rng = np.random.default_rng(1)
+    n, k = int(rng.integers(5, 30)), None
+    q = rng.random(n) ** 3
+    k = int(rng.integers(1, n))
+    q[k:] = 0
+    q = q / q.sum() * 100
+    assert np.cumsum(q)[k - 1] < 100                       # the float sum falls short of 100
+    e = 20.0 * 1.25 ** np.arange(n + 1)
+    a = I.from_edges(e[:-1], e[1:], q, "volume", format="plain",
+                     meta={"plain layout": "size_um,cum_volume_percent_under"})
+    out = str(tmp_path / "o.csv")
+    assert I.write_plain(a, out) == "size_um,cum_volume_percent_under"
+    rows = [ln for ln in open(out, encoding="utf-8").read().splitlines() if not ln.startswith("#")][1:]
+    assert all(ln.split(",")[1] == "100.0" for ln in rows[k + 1:])
+    b = I.read(out)
+    nz = b.share > 0
+    assert int(nz.sum()) == int((a.share > 0).sum()) and float(b.upper_um[nz].max()) == pytest.approx(e[k])
+
+
+def test_the_read_back_check_requires_the_same_non_empty_channels():
+    lo, hi = np.array([10.0, 20, 40]), np.array([20.0, 40, 80])
+    a = I.from_edges(lo, hi, [0.5, 0.5, 0.0], "volume")
+    b = I.from_edges(lo, hi, [0.5, 0.5, 1e-21], "volume")
+    assert "non-empty" in I._plain_difference(a, b)
+
+
+def test_the_final_move_never_replaces_a_file_made_meanwhile(tmp_path, monkeypatch):
+    # R4: a file appears at the target after the checks: it is kept, the write is refused, and no
+    # temporary file is left behind
+    sd = I.read(write(tmp_path, "a.csv", CENTRES))
+    target = tmp_path / "o.csv"
+    real, exists = I._plain_difference, os.path.exists
+
+    def racing(a, b):
+        target.write_text("theirs", encoding="utf-8")
+        return real(a, b)
+    monkeypatch.setattr(I, "_plain_difference", racing)
+    # the last look finds nothing (the file appears just after it): only the move itself can refuse
+    monkeypatch.setattr(os.path, "exists", lambda p: False if os.fspath(p) == str(target) else exists(p))
+    with pytest.raises(I.ImportError_, match="already exists"):
+        I.write_plain(sd, str(target))
+    assert target.read_text(encoding="utf-8") == "theirs"
+    assert sorted(os.listdir(tmp_path)) == ["a.csv", "o.csv"]
+
+
+def test_the_final_move_without_hard_links_still_refuses_to_overwrite(tmp_path, monkeypatch):
+    sd = I.read(write(tmp_path, "a.csv", CENTRES))
+
+    def no_links(src, dst):
+        raise OSError("no hard links here")
+    monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(os, "rename", lambda *a: pytest.fail("os.rename can replace a file on Linux"))
+    out = tmp_path / "o.csv"
+    I.write_plain(sd, str(out))
+    assert I.read(str(out)).format == "plain"
+    assert sorted(os.listdir(tmp_path)) == ["a.csv", "o.csv"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_a_plain_file_gets_the_usual_file_mode(tmp_path):
+    # R5: 0o666 less the umask, not the temporary file's 0o600
+    sd = I.read(write(tmp_path, "a.csv", CENTRES))
+    old = os.umask(0o022)
+    try:
+        out = tmp_path / "o.csv"
+        I.write_plain(sd, str(out))
+    finally:
+        os.umask(old)
+    assert (os.stat(out).st_mode & 0o777) == 0o644
+
+
+@pytest.mark.parametrize("fmt", ["sieve", "table", "diameters", "ls230"])
+def test_a_plain_file_is_read_only_as_plain(tmp_path, fmt):
+    # R7: a forced format other than plain or auto is refused for a file meant as plain
+    p = write(tmp_path, "s.csv", "lower_um,upper_um,weight_percent\n0,45,10\n45,106,60\n106,150,30\n")
+    assert I.read(p).format == "plain" and I.read(p, format="plain").format == "plain"
+    with pytest.raises(I.ImportError_, match="plain size file.*format"):
+        I.read(p, format=fmt)
+
+
+def test_without_hard_links_a_file_made_meanwhile_is_still_kept(tmp_path, monkeypatch):
+    # R4, the fallback: an exclusive create, so a file appearing at the target is never replaced
+    sd = I.read(write(tmp_path, "a.csv", CENTRES))
+    target = tmp_path / "o.csv"
+    real, exists = I._plain_difference, os.path.exists
+
+    def racing(a, b):
+        target.write_text("theirs", encoding="utf-8")
+        return real(a, b)
+
+    def no_links(src, dst):
+        raise OSError("no hard links here")
+    monkeypatch.setattr(I, "_plain_difference", racing)
+    monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(os.path, "exists", lambda p: False if os.fspath(p) == str(target) else exists(p))
+    with pytest.raises(I.ImportError_, match="already exists"):
+        I.write_plain(sd, str(target))
+    assert target.read_text(encoding="utf-8") == "theirs"
+    assert sorted(os.listdir(tmp_path)) == ["a.csv", "o.csv"]

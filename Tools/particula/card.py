@@ -146,6 +146,7 @@ import math
 import os
 import re
 import shutil
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -1984,27 +1985,48 @@ def run_plan(plan: Plan, out: str | None, exe: str, *, parallel: int | None = No
     except KeyboardInterrupt as exc:
         interrupted = True
         how[0] = getattr(exc, "how", "Ctrl+C")
+        # From the first stop on, further stops are absorbed until every run this call started
+        # has ended and the report is written; the first stop is the one reported.
         stop.set()
-        for f in futs:
-            f.cancel()
-        log(f"{how[0]}: stopping the runs; seeds not started are not started")
-        while True:                              # a second Ctrl+C must not leave runs going
-            try:
-                pool.shutdown(wait=True)
-                break
-            except KeyboardInterrupt:
-                stop.set()
+        _absorbing(stop, lambda: [f.cancel() for f in futs])
+        _absorbing(stop, lambda: log(f"{how[0]}: stopping the runs; seeds not started are not started"), retry=False)
+        _absorbing(stop, lambda: _wait_all(futs))
     finally:
-        pool.shutdown(wait=True)
-    rep = report.build(out)
-    if interrupted:
-        done = sorted(results)
-        rep["interrupted"] = True
-        rep["stopped_by"] = how[0]
-        rep["warnings"].insert(0, f"stopped with {how[0]}: " + (f"seeds {', '.join(str(x) for x in done)} ran; " if done else "")
-                               + "the others did not run or were stopped, and are left out")
-    report.write(rep, out)
-    return rep
+        if interrupted:
+            _absorbing(stop, lambda: pool.shutdown(wait=True))
+        else:
+            pool.shutdown(wait=True)
+
+    def finish():
+        rep = report.build(out)
+        if interrupted:
+            done = sorted(results)
+            rep["interrupted"] = True
+            rep["stopped_by"] = how[0]
+            rep["warnings"].insert(0, f"stopped with {how[0]}: " + (f"seeds {', '.join(str(x) for x in done)} ran; " if done else "")
+                                   + "the others did not run or were stopped, and are left out")
+        report.write(rep, out)
+        return rep
+    return _absorbing(stop, finish) if interrupted else finish()
+
+
+def _wait_all(futs):
+    """Until every seed's worker has returned (its run killed with everything it started): polled,
+    not pool.shutdown, whose join an interrupt can cut short."""
+    while not all(f.done() for f in futs):
+        time.sleep(0.05)
+
+
+def _absorbing(stop, fn, retry=True):
+    """fn(), again until it ends without a further Ctrl+C or stop signal (each one only sets stop);
+    retry=False: once, a further stop only cutting it short (a log line)."""
+    while True:
+        try:
+            return fn()
+        except KeyboardInterrupt:
+            stop.set()
+            if not retry:
+                return None
 
 
 def run_card(path: str, exe: str, out: str | None = None, *, library: str | None = None,

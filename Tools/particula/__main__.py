@@ -143,19 +143,44 @@ def _card_cmd(a):
             raise ValueError(f"--parallel {a.parallel}: give 1 or more")
         card.check_parallel(a.parallel, "--parallel")
     out = card.check_out(a.out) if a.out else None
-    print(plan.choices_text())
-    print(card.summary_line(plan))
+    _say(plan.choices_text())
+    _say(card.summary_line(plan))
     from . import runner
     runner.use_session_job()         # the tool's own process: its runs end with it, however it ends
     with _stop_signals():            # SIGTERM / SIGHUP stop the card run as Ctrl+C does
         rep = card.run_plan(plan, out, exe, parallel=a.parallel, card_path=a.card,
-                            log=lambda m: print(m, flush=True))
-    print(report.text(rep), end="")
-    if rep.get("interrupted"):
-        how = rep.get("stopped_by", "Ctrl+C")
-        print(f"stopped with {how}: the report covers the seeds that finished", file=sys.stderr)
-        return STOP_EXIT.get(how, 130)
+                            log=lambda m: _say(m, flush=True))
+        _say(report.text(rep), end="")
+        if rep.get("interrupted"):
+            how = rep.get("stopped_by", "Ctrl+C")
+            _say(f"stopped with {how}: the report covers the seeds that finished", file=sys.stderr)
+            return STOP_EXIT.get(how, 130)
     return 0 if all(r["saved"] for r in rep["seeds"]) else 1
+
+
+def _say(*args, file=None, **kw):
+    """print() for `card run`: a closed terminal or pipe (OSError, a closed stream) must not stop
+    the run, the report or the exit code. The dead stream is then pointed at the null device, so
+    that Python's own flush at exit does not fail (exit 120) either."""
+    stream = sys.stdout if file is None else file
+    try:
+        print(*args, file=stream, **kw)
+    except (OSError, ValueError):
+        _silence(stream)
+
+
+def _silence(stream):
+    try:
+        fd = stream.fileno()
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, fd)
+        os.close(null)
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        stream.flush()
+    except (OSError, ValueError):
+        pass
 
 
 STOP_EXIT = {"Ctrl+C": 130, "SIGTERM": 143, "SIGHUP": 129}
@@ -171,17 +196,26 @@ class _Stopped(KeyboardInterrupt):
 
 @contextlib.contextmanager
 def _stop_signals():
-    """For `card run` on the command line only: SIGTERM (and SIGHUP where it exists) raise
-    _Stopped in the main thread, as Ctrl+C raises KeyboardInterrupt; the previous handlers are
-    put back afterwards. Not installed on import nor by card.run_card or runner.run."""
+    """For `card run` on the command line only: Ctrl+C (SIGINT), SIGTERM and SIGHUP (where it
+    exists) raise _Stopped in the main thread, which card.run_plan handles as Ctrl+C. Only the
+    first one does: later ones are absorbed, so that the runs are all killed and the report is
+    written, and the exit code is the first signal's. A signal inherited as ignored (SIG_IGN, as
+    under nohup) is left ignored. The previous handlers are put back afterwards. Not installed on
+    import nor by card.run_card or runner.run."""
     import signal
     import threading
-    names = [n for n in ("SIGTERM", "SIGHUP") if hasattr(signal, n)]
+    names = [n for n in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, n)]
     old = {}
+    fired = []
     if threading.current_thread() is threading.main_thread():
         def handler(signum, frame):
-            raise _Stopped(signal.Signals(signum).name)
+            if fired:
+                return                    # a later stop: the first one is being carried out
+            fired.append(signum)
+            raise _Stopped("Ctrl+C" if signum == signal.SIGINT else signal.Signals(signum).name)
         for n in names:
+            if signal.getsignal(getattr(signal, n)) is signal.SIG_IGN:
+                continue
             old[n] = signal.signal(getattr(signal, n), handler)
     try:
         yield
@@ -274,7 +308,7 @@ def main(argv=None) -> int:
         return report.main([a.folder] + (["--json"] if a.json else []))
     except KeyboardInterrupt as exc:
         how = getattr(exc, "how", "Ctrl+C")
-        print(f"stopped with {how}", file=sys.stderr)
+        _say(f"stopped with {how}", file=sys.stderr)
         return STOP_EXIT.get(how, 130)
     except INPUT_ERRORS as exc:
         if a.traceback:

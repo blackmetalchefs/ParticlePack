@@ -257,9 +257,11 @@ sieve amounts counted as 0).
 Exit codes of `python -m particula`: 0 done; 1 a run failed, a seed has no final pack, or `library
 check` found problems; 2 bad input (the message names the file, key or line); 3 an unexpected
 error in the tool (run again with `--traceback`); 130 stopped with Ctrl+C; 143 `card run` stopped
-with SIGTERM (as `timeout`, a job runner or a CI step sends it) and 129 with SIGHUP. On Ctrl+C,
-SIGTERM or SIGHUP `card run` starts no more seeds, stops the program runs it started (with everything they started) and writes
-the report for the seeds that finished; on Windows the runs of `card run` also stop when its
+with SIGTERM (as `timeout`, a job runner or a CI step sends it) and 129 with SIGHUP (a signal
+inherited as ignored, as under `nohup`, stays ignored). On Ctrl+C, SIGTERM or SIGHUP `card run`
+starts no more seeds, stops the program runs it started (with everything they started) and writes
+the report for the seeds that finished; a second stop while it does so is absorbed (the exit code
+is the first one's), and a closed terminal does not stop it writing the report. On Windows the runs of `card run` also stop when its
 Python process is killed, while `runner.run()` and `card.run_card()` called from your own script
 tie only each run (and what it starts) to its own job, so processes your script starts stay yours.
 
@@ -285,7 +287,7 @@ exactly one of these five headers and only numbers below it, sizes from 1e-4 to 
 have gaps between them and may come in any order (the order does not change the reading). A file whose first line
 that is not blank or a comment is one of the five headers (letter case, spaces and trailing commas
 aside) is a plain file and only the strict reader reads it: it is never handed to the guessing
-readers, so a file that is not UTF-8, or a header with a trailing comma, is an error naming the line.
+readers (a `--format` or card `format` other than `plain` or `auto` is refused for it), so a file that is not UTF-8, or a header with a trailing comma, is an error naming the line.
 Such a file is read with no guessing; any deviation is an error naming the line. `--to-plain` writes
 any volume distribution or list of diameters the tools can read (a plain file in the layout it was
 read in, a sieve table as sieve cuts, a cumulative with material below its smallest size as a
