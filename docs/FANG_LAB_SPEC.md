@@ -487,7 +487,7 @@ gives Results.dat axes. The Python tools read it for the true shapes (`shapes.py
 
 | Module | Holds |
 |---|---|
-| `card.py` | A powder card: one text file naming the powders, their weight shares, the material density and what to run. Builds the PSD and parameter files, runs the seeds, returns the results |
+| `card.py` | A powder card: one text file naming the powders, their weight shares, the material density and what to run. Builds the PSD and parameter files, runs the seeds, returns the results. `python -m particula` exits 130 when stopped with Ctrl+C; `card run` stopped with SIGTERM exits 143 and with SIGHUP (where it exists) 129, after doing what Ctrl+C does: no more seeds started, the runs it started stopped with everything they started, the report written for the seeds that finished. Only the command-line `card run` installs those signal handlers (and puts back the previous ones); `card.run_card()` and `runner.run()` from a script install none. A Linux `card run` killed outright (SIGKILL) leaves its runs going until their time limit |
 | `importers.py` | Read size data as instruments and people produce it: laser-diffraction exports, sieve weights, lists of measured diameters |
 | `library.py` | A folder of powders, each stored once with its size data and density, used by name in cards |
 | `report.py` | The tap-density report of a card: poured and tapped density in g/cm3 and as fractions, Hausner ratio, the tap curve, spread over seeds, and warnings |
@@ -561,7 +561,7 @@ than 5 % below its smallest size is refused as cut. A card refuses shake keys in
 pour and taps; only values that turn the shake off pass), a Tap Rate too fast for the tap height
 (when not given it is min(0.8, 0.98 x the fastest the program allows)), and a powder that the
 program's rounding gives no grains. For each powder `card check`, `choices.txt` and the report give the volume d10/d50/d90 of the size
-data as read and its number of channels or particles (`as_read` in choices.json). Values the card and the report state are read back from the
+data as read and its number of channels or particles (`as_read` in choices.json); the percentiles are interpolated on the cumulative curve in log size, and one that falls in material placed below the smallest size is shown as `d10 < 30 (not known)`. A plain size file (one of five exact headers, README "Plain size files") is read with no guessing (format `plain`); every other reader except WingSALD's adds a standing warning that the layout was worked out, and `python -m particula import <file> --to-plain <out.csv>` writes what was read as a plain file. Values the card and the report state are read back from the
 parameter file, so `[parameters]` overrides show as run, and the report lists them.
 `seeds.csv` and the report's seed table carry `disappeared_grains` from RunInfo.json (grains hidden
 by Disappear At Bottom, 0 when the key is absent, empty without a RunInfo.json); such grains are

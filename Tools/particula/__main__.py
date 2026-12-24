@@ -23,11 +23,14 @@ Files a card names must lie inside the card's folder or the --library folder; --
 Exit codes: 0 done; 1 a run failed, a seed has no pack, or a check found problems; 2 bad input
 (the message names the file, the key or the line); 3 an unexpected error in the tool (a bug: run
 again with --traceback and report it); 130 stopped with Ctrl+C (a card run writes the report for
-the seeds that finished and stops the program runs it started).
+the seeds that finished and stops the program runs it started); a card run stopped with SIGTERM
+exits 143 and with SIGHUP 129, after doing the same. Killed outright (SIGKILL) on Linux, its runs
+go on until their time limit.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import json
 import os
@@ -68,7 +71,18 @@ def _import_options(a):
 
 def _import_cmd(a):
     from . import importers
+    if a.to_plain is not None:
+        if not a.to_plain.strip():
+            raise ValueError("--to-plain needs a file name")
+        if a.pan_lower_um is not None:
+            raise ValueError("--to-plain cannot carry --pan-lower-um: a plain sieve file states the pan's lower "
+                             "edge in its own first row (lower_um above 0 instead of 0, and that row is then read "
+                             "as a class whose sizes are known). Leave out --pan-lower-um and edit that row of "
+                             "the written file instead")
     sd = importers.read(a.file, a.format, **_import_options(a))
+    if a.to_plain is not None:
+        layout = importers.write_plain(sd, a.to_plain)
+        print(f"wrote {a.to_plain} ({layout}); check it against the instrument's own report", file=sys.stderr)
     if a.json:
         print(json.dumps(sd.as_dict(), indent=2))
     else:
@@ -98,7 +112,7 @@ def _library_cmd(a):
                 print(f"{r['name']:<24} PROBLEM: {r['problem']}")
             else:
                 print(f"{r['name']:<24} {r['material']:<22} {r['density_g_cm3']:>6.3g} g/cm3  {r['kind']:<12} "
-                      f"{r['basis']:<6} basis, volume d10/d50/d90 {r['d10_um']:.3g}/{r['d50_um']:.3g}/{r['d90_um']:.3g} um  {r['date']}")
+                      f"{r['basis']:<6} basis, volume {r['percentiles']} as read  {r['date']}")
         return 0
     problems = lib.check()
     for pr in problems:
@@ -133,13 +147,47 @@ def _card_cmd(a):
     print(card.summary_line(plan))
     from . import runner
     runner.use_session_job()         # the tool's own process: its runs end with it, however it ends
-    rep = card.run_plan(plan, out, exe, parallel=a.parallel, card_path=a.card,
-                        log=lambda m: print(m, flush=True))
+    with _stop_signals():            # SIGTERM / SIGHUP stop the card run as Ctrl+C does
+        rep = card.run_plan(plan, out, exe, parallel=a.parallel, card_path=a.card,
+                            log=lambda m: print(m, flush=True))
     print(report.text(rep), end="")
     if rep.get("interrupted"):
-        print("stopped with Ctrl+C: the report covers the seeds that finished", file=sys.stderr)
-        return 130
+        how = rep.get("stopped_by", "Ctrl+C")
+        print(f"stopped with {how}: the report covers the seeds that finished", file=sys.stderr)
+        return STOP_EXIT.get(how, 130)
     return 0 if all(r["saved"] for r in rep["seeds"]) else 1
+
+
+STOP_EXIT = {"Ctrl+C": 130, "SIGTERM": 143, "SIGHUP": 129}
+
+
+class _Stopped(KeyboardInterrupt):
+    """A stop signal, raised in the main thread so that card.run_plan handles it as Ctrl+C."""
+
+    def __init__(self, how):
+        super().__init__(how)
+        self.how = how
+
+
+@contextlib.contextmanager
+def _stop_signals():
+    """For `card run` on the command line only: SIGTERM (and SIGHUP where it exists) raise
+    _Stopped in the main thread, as Ctrl+C raises KeyboardInterrupt; the previous handlers are
+    put back afterwards. Not installed on import nor by card.run_card or runner.run."""
+    import signal
+    import threading
+    names = [n for n in ("SIGTERM", "SIGHUP") if hasattr(signal, n)]
+    old = {}
+    if threading.current_thread() is threading.main_thread():
+        def handler(signum, frame):
+            raise _Stopped(signal.Signals(signum).name)
+        for n in names:
+            old[n] = signal.signal(getattr(signal, n), handler)
+    try:
+        yield
+    finally:
+        for n, h in old.items():
+            signal.signal(getattr(signal, n), h)
 
 
 def main(argv=None) -> int:
@@ -166,6 +214,8 @@ def main(argv=None) -> int:
     i.add_argument("file")
     import_opts(i)
     i.add_argument("--json", action="store_true")
+    i.add_argument("--to-plain", metavar="OUT.csv",
+                   help="also write what was read as a plain size file (README, 'Plain size files'); never overwrites")
 
     lb = sub.add_parser("library", help="powder library")
     ls = lb.add_subparsers(dest="lcmd", required=True)
@@ -222,9 +272,10 @@ def main(argv=None) -> int:
             return _card_cmd(a)
         from . import report
         return report.main([a.folder] + (["--json"] if a.json else []))
-    except KeyboardInterrupt:
-        print("stopped with Ctrl+C", file=sys.stderr)
-        return 130
+    except KeyboardInterrupt as exc:
+        how = getattr(exc, "how", "Ctrl+C")
+        print(f"stopped with {how}", file=sys.stderr)
+        return STOP_EXIT.get(how, 130)
     except INPUT_ERRORS as exc:
         if a.traceback:
             raise

@@ -928,8 +928,9 @@ def test_only_card_run_on_the_command_line_asks_for_the_session_job(tmp_path, li
 def test_a_card_whose_seeds_take_too_long_in_all_is_refused(tmp_path, lib):
     # 20 seeds one at a time x 300 minutes = 6000 > 5760; at 288 minutes = 5760, the limit itself, it runs
     body = MONO + "grains = 300\nseeds = 20\nparallel = 1\n"
-    with pytest.raises(C.CardError, match="20 seeds, 1 at a time, make 20 batches.*5760 minutes for a card"):
+    with pytest.raises(C.CardError, match="20 seeds, 1 at a time, make 20 batches.*5760 minutes for a card") as e:
         C.plan_card(C.read_card(card_file(tmp_path, body + "timeout_minutes = 300\n")))
+    assert "Raise [run] parallel" in str(e.value) and "--parallel" not in str(e.value)   # the card's key at planning
     assert C.plan_card(C.read_card(card_file(tmp_path, body + "timeout_minutes = 288\n", "b.toml"))).timeout_s == 288 * 60
     p = C.plan_card(C.read_card(card_file(tmp_path, MONO + "grains = 300\nseeds = 20\nparallel = 2\ntimeout_minutes = 300\n",
                                           "c.toml")))      # 10 batches x 300 = 3000
@@ -955,7 +956,7 @@ def test_a_parallel_given_at_run_time_is_checked_against_the_card_time_cap(tmp_p
                                              "timeout_minutes = 1000\n")))
     started = []
     monkeypatch.setattr(runner, "run", lambda *a, **k: started.append(1))
-    with pytest.raises(C.CardError, match="8 seeds, 1 at a time, make 8 batches.*--parallel"):
+    with pytest.raises(C.CardError, match="8 seeds, 1 at a time, make 8 batches.*Raise --parallel"):
         C.run_plan(plan, str(tmp_path / "o"), "x.exe", parallel=1, log=lambda *a: None)
     assert not started and not os.path.exists(tmp_path / "o")
     from particula.__main__ import main
@@ -976,15 +977,199 @@ def test_choices_and_report_give_d10_d50_d90_and_the_count_as_read(tmp_path, lib
             '[[powder]]\nlabel = "chan"\nfile = "ch.csv"\ndensity_g_cm3 = 8.0\nweight_percent = 50\n'
             '[run]\nmode = "pour"\ngrains = 2000\n')
     plan = C.plan_card(C.read_card(card_file(tmp_path, body)))
-    from particula.importers import read
-    pc = read(str(tmp_path / "ch.csv")).volume_percentiles()
+    # B2, by hand, linear in log size inside each channel: cumulative 20 % at 20, 70 % at 40,
+    # 100 % at 80 um. d10 halfway through 10-20: sqrt(10 x 20) = 14.14; d50 0.6 of the way
+    # through 20-40: 20 x 2^0.6 = 30.31; d90 2/3 of the way through 40-80: 40 x 2^(2/3) = 63.5
     text = plan.choices_text()
-    assert "as read: volume d10 / d50 / d90 = 40 / 40 / 40 um, 1 particles" in text
-    assert (f"as read: volume d10 / d50 / d90 = {pc[10]:.4g} / {pc[50]:.4g} / {pc[90]:.4g} um, 3 channels") in text
+    assert "as read: volume d10 = 40, d50 = 40, d90 = 40 um, 1 particles" in text
+    assert "as read: volume d10 = 14.14, d50 = 30.31, d90 = 63.5 um, 3 channels" in text
     out = tmp_path / "run"
     C.write_plan(plan, str(out))
-    assert "as read: volume d10 / d50 / d90" in open(out / "choices.txt", encoding="utf-8").read()
+    choices = open(out / "choices.txt", encoding="utf-8").read()
+    assert "as read: volume d10 = 14.14, d50 = 30.31, d90 = 63.5 um" in choices
     groups = json.load(open(out / "choices.json", encoding="utf-8"))["groups"]
     assert [g["as_read"].get("channels", g["as_read"].get("particles")) for g in groups] == [1, 3]
     rep = R.build(str(out))
-    assert R.text(rep).count("size data as read: volume d10 / d50 / d90") == 2
+    assert R.text(rep).count("size data as read: volume d10 = ") == 2
+
+
+def test_a_percentile_in_material_below_the_smallest_size_is_shown_as_not_known(tmp_path, lib):
+    # plain cumulative file: 20 % under 30 um, 100 % under 60 um. d10 lies in the 20 % whose size
+    # is not known: "d10 < 30 (not known)"; d50 is 3/8 of the way through 30-60 in log:
+    # 30 x 2^(3/8) = 38.91; d90 7/8 of the way: 30 x 2^(7/8) = 55.02
+    (tmp_path / "cum.csv").write_text("size_um,cum_volume_percent_under\n30,20\n60,100\n", encoding="utf-8")
+    body = ('library = "lib"\n[[powder]]\nlabel = "cum"\nfile = "cum.csv"\ndensity_g_cm3 = 8.0\n'
+            'weight_percent = 100\n[run]\nmode = "pour"\ngrains = 2000\n')
+    plan = C.plan_card(C.read_card(card_file(tmp_path, body)))
+    assert "as read: volume d10 < 30 (not known), d50 = 38.91, d90 = 55.02 um" in plan.choices_text()
+
+
+def test_a_guessed_layout_carries_the_standing_warning_to_check_choices_and_report(tmp_path, lib, capsys):
+    # B1: a layout worked out from headers and numbers is warned in card check, choices.txt and
+    # the report; the same data as a plain file is not
+    from particula import report as R
+    from particula.__main__ import main
+    std = "the layout of this file was worked out from its headers and numbers"
+    (tmp_path / "g.csv").write_text("Lower (um),Upper (um),Volume %\n10,20,20\n20,40,50\n40,80,30\n", encoding="utf-8")
+    (tmp_path / "p.csv").write_text("lower_um,upper_um,volume_percent\n10,20,20\n20,40,50\n40,80,30\n", encoding="utf-8")
+    for f, warned in (("g.csv", True), ("p.csv", False)):
+        body = (f'library = "lib"\n[[powder]]\nlabel = "x"\nfile = "{f}"\ndensity_g_cm3 = 8.0\n'
+                'weight_percent = 100\n[run]\nmode = "pour"\ngrains = 2000\n')
+        card = card_file(tmp_path, body, f + ".toml")
+        capsys.readouterr()
+        assert main(["card", "check", card]) == 0
+        assert (std in capsys.readouterr().out) is warned
+        plan = C.plan_card(C.read_card(card))
+        out = tmp_path / ("run-" + f)
+        C.write_plan(plan, str(out))
+        assert (std in open(out / "choices.txt", encoding="utf-8").read()) is warned
+        assert (std in R.text(R.build(str(out)))) is warned
+
+
+def test_import_to_plain_writes_a_plain_file_that_reads_back_to_the_same_channels(tmp_path, capsys):
+    # A3: a guessed layout (a bare two-column distribution) written with --to-plain reads back,
+    # with format "plain", to the same channel edges and shares; an existing file is never overwritten.
+    import numpy as np
+    from particula import importers
+    from particula.__main__ import main
+    src = tmp_path / "dist.csv"
+    src.write_text("Lower (um),Upper (um),Volume (%)\n10,20,25\n20,40,50\n40,80,25\n", encoding="utf-8")
+    out = tmp_path / "plain.csv"
+    assert main(["import", str(src), "--to-plain", str(out)]) == 0
+    assert "wrote" in capsys.readouterr().err
+    assert out.read_text(encoding="utf-8").splitlines()[2].lower() == "lower_um,upper_um,volume_percent"
+    a, b = importers.read(str(src)), importers.read(str(out))
+    assert b.format == "plain"
+    assert np.allclose(a.lower_um, b.lower_um) and np.allclose(a.upper_um, b.upper_um)
+    assert np.allclose(b.share, [0.25, 0.5, 0.25])
+    assert main(["import", str(src), "--to-plain", str(out)]) != 0
+
+
+def test_import_of_a_plain_centres_table_writes_center_um_and_shows_the_as_read_percentiles(tmp_path, capsys):
+    # P1/P2 through the command: the commonest simple table (sizes as centres) is written as
+    # center_um,volume_percent, and `import` prints the same as-read percentiles as the card:
+    # edges 10.61 | 21.21 | 42.43 | 84.85 um; d50 0.4 of the way through 21.21-42.43: 27.99
+    from particula.__main__ import main
+    src = tmp_path / "guess.csv"
+    src.write_text("size (um),volume %\n15,30\n30,50\n60,20\n", encoding="utf-8")
+    out = tmp_path / "o.csv"
+    assert main(["import", str(src), "--to-plain", str(out)]) == 0
+    shown = capsys.readouterr().out
+    assert "volume d10 / d50 / d90 as read: d10 = 13.36, d50 = 27.99, d90 = 60 um" in shown
+    assert out.read_text(encoding="utf-8").splitlines()[2] == "center_um,volume_percent"
+    assert main(["import", str(out)]) == 0
+    assert "d10 = 13.36, d50 = 27.99, d90 = 60 um" in capsys.readouterr().out
+
+
+def test_library_list_and_the_powder_file_give_the_as_read_percentiles(tmp_path, capsys):
+    # P2: the library shows the same percentiles as `import` and the card (channels 10-20 / 20-40 /
+    # 40-80 um at 30 / 50 / 20 %: d10 = 10 x 2^(1/3) = 12.6, d50 = 20 x 2^0.4 = 26.39,
+    # d90 = 40 x 2^0.5 = 56.57), not the channel midpoints (14.14 / 28.28 / 56.57)
+    from particula.library import Library
+    from particula.__main__ import main
+    src = tmp_path / "c.csv"
+    src.write_text("lower_um,upper_um,volume_percent\n10,20,30\n20,40,50\n40,80,20\n", encoding="utf-8")
+    d = str(tmp_path / "lib")
+    Library(d).add("p1", str(src), material="made up", density_g_cm3=4.5, density_source="made up",
+                   date="2026-01-02")
+    want = "d10 = 12.6, d50 = 26.39, d90 = 56.57 um"
+    assert want in open(os.path.join(d, "p1.toml"), encoding="utf-8").read()
+    capsys.readouterr()
+    assert main(["library", "list", "--library", d]) == 0
+    assert want in capsys.readouterr().out
+    row = Library(d).list()[0]
+    assert [round(row[k], 2) for k in ("d10_um", "d50_um", "d90_um")] == [12.6, 26.39, 56.57]
+
+
+def test_to_plain_with_pan_lower_um_or_an_empty_name_is_refused(tmp_path, capsys):
+    # Q4: a plain sieve file holds the pan as lower_um 0; --pan-lower-um cannot go into it.
+    # Q6: an empty output name is refused, not ignored.
+    from particula.__main__ import main
+    src = tmp_path / "s.csv"
+    src.write_text("Sieve (um),Retained (g)\n106,10\n75,30\n53,40\nPan,20\n", encoding="utf-8")
+    out = tmp_path / "o.csv"
+    capsys.readouterr()
+    assert main(["import", str(src), "--pan-lower-um", "20", "--to-plain", str(out)]) == 2
+    err = capsys.readouterr().err
+    assert "--pan-lower-um" in err and "lower_um" in err and "edit" in err
+    assert not out.exists()
+    assert main(["import", str(src), "--to-plain", ""]) == 2
+    assert "--to-plain" in capsys.readouterr().err
+
+
+# --- Q9: SIGTERM (and SIGHUP) stop `card run` as Ctrl+C does ------------------------------------------
+def test_sigterm_in_card_run_stops_the_seeds_writes_the_report_and_exits_143(tmp_path, lib, monkeypatch):
+    # in-process (both systems): the signal is raised from the thread running seed 1, as a job
+    # runner's SIGTERM arrives while a seed runs; seed 3 is never started, seed 2 is stopped
+    import signal
+    from particula.__main__ import main
+    monkeypatch.setattr(runner, "use_session_job", lambda: None)     # not this test process
+    card = card_file(tmp_path, MONO + "seeds = 3\nparallel = 1\n", "t.toml")
+    calls = []
+
+    def fake_run(exe, params, wd, *, stop=None, seed=None, **k):
+        calls.append(seed)
+        os.makedirs(wd, exist_ok=True)
+        if seed == 1:
+            signal.raise_signal(signal.SIGTERM)
+            return runner.RunResult(5, False, 0.1, wd, os.path.join(wd, "Output1"), os.path.join(wd, "run.log"))
+        stop.wait(10)
+        return runner.RunResult(None, False, 0.2, wd, os.path.join(wd, "Output1"), os.path.join(wd, "run.log"),
+                                interrupted=stop.is_set())
+    monkeypatch.setattr(runner, "run", fake_run)
+    before = signal.getsignal(signal.SIGTERM)
+    out = tmp_path / "run"
+    assert main(["card", "run", card, "--exe", sys.executable, "--out", str(out)]) == 143
+    assert 3 not in calls
+    assert signal.getsignal(signal.SIGTERM) is before                 # the old handler is back
+    text = (out / "report.txt").read_text(encoding="utf-8")
+    assert "stopped with SIGTERM" in text
+    # outside card run nothing is installed: run_card from a script keeps the default handler
+    assert signal.getsignal(signal.SIGTERM) in (signal.SIG_DFL, before)
+
+
+@pytest.mark.skipif(not os.environ.get("PARTICULA_EXE"), reason="needs PARTICULA_EXE")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX only: on Windows a SIGTERM sent to another process is "
+                    "TerminateProcess (an outright kill, covered by the killed-outright test), not a signal "
+                    "the tool can handle")
+def test_a_card_run_stopped_with_sigterm_reports_and_leaves_no_program_running(tmp_path, lib):
+    import signal
+    psutil = pytest.importorskip("psutil")
+    exe = os.environ["PARTICULA_EXE"]
+    body = MONO + "seeds = 3\nparallel = 3\ngrains = 3000\ntaps = 100\nmax_grains = 3000\n"
+    card = card_file(tmp_path, body, "s.toml")
+    tools = os.path.dirname(os.path.dirname(os.path.abspath(C.__file__)))
+    out = tmp_path / "run3"
+    parent = subprocess.Popen([sys.executable, "-m", "particula", "card", "run", card, "--exe", exe, "--out",
+                               str(out)], cwd=tools, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    kids = []
+    try:
+        for _ in range(300):
+            try:
+                kids = [c.pid for c in psutil.Process(parent.pid).children(recursive=True)
+                        if c.name().lower().startswith("particula")]
+            except psutil.NoSuchProcess:
+                break
+            if len(kids) == 3:
+                break
+            time.sleep(0.1)
+        assert len(kids) == 3
+        time.sleep(2.0)
+        parent.send_signal(signal.SIGTERM)
+        assert parent.wait(timeout=60) == 143
+        for _ in range(100):
+            if not any(_alive(k) for k in kids):
+                break
+            time.sleep(0.1)
+        assert not any(_alive(k) for k in kids)
+        text = (out / "report.txt").read_text(encoding="utf-8")
+        assert "stopped with SIGTERM" in text
+    finally:                              # never leave one behind, even when the test fails
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait()
+        for k in kids:
+            try:
+                psutil.Process(k).kill()
+            except psutil.Error:
+                pass

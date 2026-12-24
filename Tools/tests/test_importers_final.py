@@ -1,6 +1,7 @@
 """Tests for the final-review rules of particula.importers. All files are made up. Expected values
 are worked out by hand in the comments."""
 import math
+import os
 import re
 import zipfile
 
@@ -861,7 +862,7 @@ def test_a_wingsald_export_with_more_than_5_percent_below_its_range_reads_with_a
 def test_a_blank_line_inside_a_diameter_list_is_bridged(tmp_path, text, want):
     sd = I.read(write(tmp_path, "d.csv", text))
     assert sd.kind == "diameters" and len(sd.diameters_um) == want
-    assert not any(n.startswith("warning") for n in sd.notes)
+    assert not any(n.startswith("warning") and "worked out from its headers" not in n for n in sd.notes)
 
 
 def test_a_blank_row_inside_an_excel_diameter_list_is_bridged(tmp_path):
@@ -1103,3 +1104,676 @@ def test_cells_are_counted_in_a_sheet_stored_elsewhere(tmp_path, monkeypatch, wh
     monkeypatch.setattr(openpyxl, "load_workbook", no)
     with pytest.raises(I.ImportError_, match=r"cells \(MAX_CELLS\)"):
         I.read(str(out))
+
+
+# === Round 6: plain size files, the standing warning, as-read percentiles, specific layouts ======
+def STANDING(fmt):
+    return ("warning: the layout of this file was worked out from its headers and numbers (format "
+            f"{fmt}); compare the d10/d50/d90 above with the instrument's own report, or rewrite the file "
+            "as a plain size file (README, 'Plain size files')")
+
+
+def warnings_of(sd):
+    return [n for n in sd.notes if n.startswith("warning")]
+
+
+# --- A1/A2. plain size files: four exact headers, a strict reader -------------------------------
+def test_plain_channels_are_read_without_guessing(tmp_path):
+    p = write(tmp_path, "p.csv", "# made up\n# edges in um\nLower_um, Upper_um ,VOLUME_PERCENT\n"
+                                 "20,32,15\n32,45,50\n45,63,35\n", encoding="utf-8-sig")
+    assert I.detect_format(p)[0] == "plain"
+    sd = I.read(p)
+    assert sd.format == "plain" and sd.basis == "volume" and sd.kind == "distribution"
+    lo, hi, q = classes(sd)
+    assert lo == [20, 32, 45] and hi == [32, 45, 63] and q == pytest.approx([0.15, 0.50, 0.35], rel=TOL)
+    assert warnings_of(sd) == []
+
+
+def test_plain_cumulative_is_read_and_the_first_value_is_below_the_smallest_size(tmp_path):
+    p = write(tmp_path, "c.csv", "size_um,cum_volume_percent_under\n20,0\n32,15\n45,65\n63,100\n")
+    sd = I.read(p)
+    lo, hi, q = classes(sd)
+    assert sd.format == "plain" and lo == [20, 32, 45] and hi == [32, 45, 63]
+    assert q == pytest.approx([0.15, 0.50, 0.35], rel=TOL) and warnings_of(sd) == []
+    # 10 % below 20 um: a channel [20^2/32, 20] = [12.5, 20] and the T3 warning (more than 5 %)
+    sd = I.read(write(tmp_path, "c2.csv", "size_um,cum_volume_percent_under\n20,10\n32,15\n45,65\n63,100\n"))
+    lo, hi, q = classes(sd)
+    assert lo == [12.5, 20, 32, 45] and q == pytest.approx([0.10, 0.05, 0.50, 0.35], rel=TOL)
+    assert len(warnings_of(sd)) == 1 and "below the smallest size" in warnings_of(sd)[0]
+    with pytest.raises(I.ImportError_, match="d50"):
+        I.read(write(tmp_path, "c3.csv", "size_um,cum_volume_percent_under\n20,60\n32,80\n45,100\n"))
+
+
+def test_plain_diameters_and_sieve_cuts(tmp_path):
+    sd = I.read(write(tmp_path, "d.csv", "diameter_um\n31.5\n40.2\n44.8\n"))
+    assert sd.format == "plain" and sd.kind == "diameters" and sd.diameters_um.tolist() == [31.5, 40.2, 44.8]
+    sd = I.read(write(tmp_path, "s.csv", "lower_um,upper_um,weight_percent\n0,45,5\n45,63,40\n63,106,55\n"))
+    lo, hi, q = classes(sd)
+    # the pan's lower edge: half its upper edge, as the sieve reader takes it
+    assert sd.format == "plain" and sd.basis == "volume" and lo == [22.5, 45, 63] and hi == [45, 63, 106]
+    assert q == pytest.approx([0.05, 0.40, 0.55], rel=TOL) and warnings_of(sd) == []
+
+
+def test_plain_blank_line_and_empty_field_are_named(tmp_path):
+    with pytest.raises(I.ImportError_, match=r"line 3: a blank line"):
+        I.read(write(tmp_path, "b.csv", "lower_um,upper_um,volume_percent\n20,32,15\n\n32,45,85\n"))
+    with pytest.raises(I.ImportError_, match=r"line 2: field 2 is not a number"):
+        I.read(write(tmp_path, "e.csv", "lower_um,upper_um,volume_percent\n20,,15\n32,45,85\n"))
+
+
+@pytest.mark.parametrize("text, line", [
+    ("lower_um,upper_um,volume_percent\n20,32,15\n\n32,45,85\n", 3),           # blank line after the header
+    ("lower_um,upper_um,volume_percent\n20,32,15\nTotal,85\n", 3),            # text line
+    ("lower_um,upper_um,volume_percent\n20,32,15,1\n32,45,85\n", 2),          # an extra column
+    ("lower_um,upper_um,volume_percent\n20;32;15\n32;45;85\n", 2),            # another separator
+    ('lower_um,upper_um,volume_percent\n20,32,"15,5"\n32,45,84.5\n', 2),      # a decimal comma
+    ("lower_um,upper_um,volume_percent\n20,32,15\n32,32,85\n", 3),            # lower not below upper
+    ("lower_um,upper_um,volume_percent\n0,32,15\n32,45,85\n", 2),             # 0 lower edge (only for a pan)
+    ("size_um,cum_volume_percent_under\n20,0\n32,40\n45,30\n63,100\n", 4),    # cumulative falls
+    ("size_um,cum_volume_percent_under\n20,0\n45,40\n32,60\n63,100\n", 4),    # sizes do not rise
+    ("diameter_um\n31.5\n0\n44.8\n", 3),                                      # not positive
+    ("lower_um,upper_um,weight_percent\n0,45,5\n0,63,40\n63,106,55\n", 3),     # two pans
+])
+def test_plain_deviations_are_errors_naming_the_line(tmp_path, text, line):
+    with pytest.raises(I.ImportError_, match=rf"line {line}\b"):
+        I.read(write(tmp_path, "x.csv", text), format="plain")
+
+
+@pytest.mark.parametrize("text, what", [
+    ("lower_um,upper_um,volume_percent\n20,32,15\n32,45,80\n", "sum"),         # 95, not 100 within 0.5
+    ("lower_um,upper_um,volume_percent\n20,35,15\n32,45,85\n", "overlap"),
+    ("size_um,cum_volume_percent_under\n20,0\n32,40\n45,98\n", "100"),
+    ("lower_um,upper_um,weight_percent\n0,45,5\n63,106,55\n45,70,40\n", "overlap"),
+])
+def test_plain_whole_file_checks(tmp_path, text, what):
+    with pytest.raises(I.ImportError_, match=what):
+        I.read(write(tmp_path, "x.csv", text))
+
+
+def test_plain_needs_the_exact_header(tmp_path):
+    # an extra named column: not one of the five headers, read by the guessing reader; a blank
+    # line above the header is allowed like a comment (Q5), so that file is plain
+    p = write(tmp_path, "x.csv", "lower_um,upper_um,volume_percent,note\n20,32,15,\n32,45,85,\n")
+    assert I.detect_format(p)[0] != "plain"
+    with pytest.raises(I.ImportError_, match=r"line 1\b"):
+        I.read(p, format="plain")
+    p = write(tmp_path, "y.csv", "\nlower_um,upper_um,volume_percent\n20,32,15\n32,45,85\n")
+    assert I.detect_format(p)[0] == "plain"
+    with pytest.raises(I.ImportError_, match="options"):
+        I.read(write(tmp_path, "z.csv", "diameter_um\n30\n"), format="plain", basis="volume")
+
+
+# --- A3. write_plain: a reading written back as a plain file reads the same --------------------
+def _same_channels(a, b):
+    la, ha, qa = classes(a)
+    lb, hb, qb = classes(b)
+    assert la == pytest.approx(lb, rel=1e-12) and ha == pytest.approx(hb, rel=1e-12)
+    assert qa == pytest.approx(qb, rel=1e-9, abs=1e-15)
+
+
+@pytest.mark.parametrize("name, text", [
+    ("t.csv", "Lower (um),Upper (um),Volume %\n20,30,10\n30,45,40\n45,60,50\n"),
+    ("c.csv", "Size (um),Cum. volume %\n30,20\n45,60\n60,100\n"),               # 20 % below 30 um
+    ("s.csv", "Sieve (um),Retained (%)\n150,5\n106,20\n75,30\n53,25\nPan,20\n"),
+])
+def test_write_plain_round_trip(tmp_path, name, text):
+    a = I.read(write(tmp_path, name, text))
+    out = str(tmp_path / ("plain_" + name))
+    I.write_plain(a, out)
+    body = open(out, encoding="utf-8").read()
+    assert "np." not in body and "float64" not in body
+    b = I.read(out)
+    assert b.format == "plain" and STANDING("plain") not in b.notes
+    _same_channels(a, b)
+    assert [k for _, k in b.as_read_percentiles().values()] == [k for _, k in a.as_read_percentiles().values()]
+    for (va, _), (vb, _) in zip(a.as_read_percentiles().values(), b.as_read_percentiles().values()):
+        assert vb == pytest.approx(va, rel=1e-9)
+
+
+def test_write_plain_diameters_and_refusals(tmp_path):
+    a = I.read(write(tmp_path, "d.csv", "Diameter (um)\n31.5\n40.2\n44.8\n"))
+    out = str(tmp_path / "pd.csv")
+    I.write_plain(a, out)
+    assert I.read(out).diameters_um.tolist() == [31.5, 40.2, 44.8]
+    centres = I.read(write(tmp_path, "m.csv", "Size (um),Volume %\n30,10\n45,25\n60,65\n"))
+    assert I.write_plain(centres, str(tmp_path / "x.csv")) == "center_um,volume_percent"   # P1
+    number = I.read(write(tmp_path, "n.csv", "Lower (um),Upper (um),Number %\n20,30,10\n30,45,90\n"))
+    with pytest.raises(I.ImportError_, match="number"):
+        I.write_plain(number, str(tmp_path / "y.csv"))
+
+
+# --- B1. the standing warning on every layout worked out from headers and numbers ----------------
+def test_the_standing_warning_on_every_guessed_layout(tmp_path):
+    cases = [("t.csv", "Size (um),Volume %\n30,10\n45,25\n60,65\n", "table"),
+             ("s.csv", "Sieve (um),Retained (g)\n150,5\n106,20\nPan,5\n", "sieve"),
+             ("d.csv", "Diameter (um)\n31.5\n40.2\n", "diameters")]
+    for name, text, fmt in cases:
+        sd = I.read(write(tmp_path, name, text))
+        assert sd.format == fmt and sd.notes.count(STANDING(fmt)) == 1
+        sd = I.read(write(tmp_path, name, text), format=fmt)
+        assert sd.notes.count(STANDING(fmt)) == 1
+    ls = I.read(write(tmp_path, "ls.txt", "LS 230\n" + LS))
+    assert ls.format == "ls230" and ls.notes.count(STANDING("ls230, not yet checked against a real export")) == 1
+    dat = I.read(write(tmp_path, "w.dat", DAT), basis="volume")
+    assert dat.format == "sald_dat" and not any("worked out from its headers" in n for n in dat.notes)
+    xl = I.read(_wingsald_xlsx(tmp_path))
+    assert not any("worked out from its headers" in n for n in xl.notes)
+
+
+# --- B2. as-read percentiles on the cumulative curve in log size ---------------------------------
+def test_as_read_percentiles_interpolate_in_log_size(tmp_path):
+    # the supplier's own d10/d50/d90 table: 10 % at 22, 50 % at 33, 90 % at 48 um
+    sd = I.read(write(tmp_path, "s.csv", "Size (um),Cumulative volume %\n22,10\n33,50\n48,90\n60,99\n"))
+    got = sd.as_read_percentiles()
+    assert list(got) == [10, 50, 90] and all(k for _, k in got.values())
+    assert [v for v, _ in got.values()] == pytest.approx([22, 33, 48], rel=1e-12)
+    # two channels [10, 20] and [20, 40] of 50 % each: d50 = 20; d10 = 10 x 2^(10/50); d90 = 20 x 2^(40/50)
+    sd = I.read(write(tmp_path, "e.csv", "Lower (um),Upper (um),Volume %\n10,20,50\n20,40,50\n"))
+    v = [x for x, _ in sd.as_read_percentiles().values()]
+    assert v == pytest.approx([10 * 2 ** 0.2, 20, 20 * 2 ** 0.8], rel=1e-12)
+    # number basis: volume shares n s^3 with s = sqrt(lo hi): 1 : (800/200)^1.5 = 1 : 8, so 1/9 and 8/9;
+    # d50 in the second channel at (1/2 - 1/9) / (8/9) = 7/16 of its log width
+    sd = I.read(write(tmp_path, "n.csv", "Lower (um),Upper (um),Number %\n10,20,50\n20,40,50\n"))
+    assert sd.as_read_percentiles()[50][0] == pytest.approx(20 * 2 ** (7 / 16), rel=1e-12)
+    # centres 10, 20, 40 (a third each): edges halfway in log, the outer ones half a step out;
+    # d10 at 0.3 of the first channel's log width: 10 / sqrt 2 x 2^0.3
+    sd = I.read(write(tmp_path, "m.csv", "Size (um),Volume %\n10,1\n20,1\n40,1\n"))
+    v = [x for x, _ in sd.as_read_percentiles().values()]
+    assert v == pytest.approx([10 / R2 * 2 ** 0.3, 20, 40 / R2 * 2 ** 0.7], rel=1e-12)
+    # measured diameters 10 and 20 um: volumes 1 : 8, the curve 1/9 at 10 and 1 at 20; below 1/9 the
+    # smallest particle
+    sd = I.read(write(tmp_path, "d.csv", "Diameter (um)\n10\n20\n"))
+    v = [x for x, _ in sd.as_read_percentiles().values()]
+    assert v == pytest.approx([10, 10 * 2 ** (7 / 16), 10 * 2 ** ((0.9 - 1 / 9) / (8 / 9))], rel=1e-12)
+
+
+def test_as_read_percentile_in_material_below_the_smallest_size_is_not_known(tmp_path):
+    # 20 % below 20 um: d10 lies there, size not known; d50 = 20 x 2^((50-20)/40), d90 = 40 x 2^(30/40)
+    sd = I.read(write(tmp_path, "c.csv", "Size (um),Cum. volume %\n20,20\n40,60\n80,100\n"))
+    got = sd.as_read_percentiles()
+    assert got[10] == (20.0, False)
+    assert got[50][1] and got[50][0] == pytest.approx(20 * 2 ** 0.75, rel=1e-12)
+    assert got[90][1] and got[90][0] == pytest.approx(40 * 2 ** 0.75, rel=1e-12)
+    # a sieve pan of 20 %: d10 is below the finest sieve, 53 um
+    sd = I.read(write(tmp_path, "s.csv", "Sieve (um),Retained (%)\n150,5\n106,20\n75,30\n53,25\nPan,20\n"))
+    assert sd.as_read_percentiles()[10] == (53.0, False)
+    # exactly at the smallest size: known
+    sd = I.read(write(tmp_path, "k.csv", "Size (um),Cum. volume %\n20,10\n40,60\n80,100\n"))
+    assert sd.as_read_percentiles()[10] == (20.0, True)
+
+
+# --- C1. a share-like second column is never a diameter list -------------------------------------
+def test_a_q3_column_beside_diameters_is_a_table(tmp_path):
+    p = write(tmp_path, "q.csv", "Diameter (um),q3 (%)\n30,20\n60,50\n120,30\n")
+    assert I.detect_format(p)[0] == "table"
+    sd = I.read(p)
+    assert sd.format == "table" and sd.basis == "volume" and len(sd.share) == 3
+    assert I.read(p, basis="volume").format == "table"
+    with pytest.raises(I.ImportError_, match="per log"):
+        I.read(write(tmp_path, "l.csv", "Diameter (um),dV/dlogD\n30,20\n60,50\n120,30\n"))
+
+
+# --- C2. a units row under names, one column without a unit ---------------------------------------
+@pytest.mark.parametrize("text, want", [
+    ("Channel Number\tChannel Diameter (Lower)\tDiff. Volume\n\tum\t%\n1\t20\t10\n2\t30\t40\n3\t45\t50\n",
+     ([20, 30, 45], [30, 45, 67.5])),
+    ("Bin,Lower,Upper,Volume\n,um,um,%\n1,20,30,10\n2,30,45,40\n3,45,60,50\n", ([20, 30, 45], [30, 45, 60])),
+])
+def test_units_row_joined_when_a_column_has_no_unit(tmp_path, text, want):
+    sd = I.read(write(tmp_path, "u.txt", text))
+    lo, hi, q = classes(sd)
+    assert sd.basis == "volume" and (lo, hi) == want and q == pytest.approx([0.1, 0.4, 0.5], rel=TOL)
+    assert any("two header rows" in n for n in sd.notes)
+
+
+@pytest.mark.parametrize("text", ["No.,Size,Volume\n,um,%\n1,20,10\n2,30,40\n3,45,50\n",
+                                  "Size,Volume,Remark\num,%,\n20,10,\n30,40,\n45,50,\n"])
+def test_units_row_joined_with_an_index_or_remark_column(tmp_path, text):
+    sd = I.read(write(tmp_path, "u.csv", text))
+    assert sd.basis == "volume" and sd.sizes_um.tolist() == [20, 30, 45]
+    assert sd.share.tolist() == pytest.approx([0.1, 0.4, 0.5], rel=TOL)
+
+
+def test_a_title_above_a_units_row_is_not_joined(tmp_path):
+    # one cell: a title; two cells that name units themselves ('under 63 um'): a title with a comma
+    with pytest.raises(I.ImportError_, match="volume or by number"):
+        I.read(write(tmp_path, "a.csv", "Powder A\num,%\n20,10\n30,40\n45,50\n"))
+    sd = I.read(write(tmp_path, "b.csv", "Ti64, under 63 um\num,vol %\n30,10\n45,25\n60,65\n"))
+    assert sd.channel_sizes == "centres" and sd.sizes_um.tolist() == [30, 45, 60]
+    assert sd.share.tolist() == pytest.approx([0.10, 0.25, 0.65], rel=TOL)
+    assert not any("two header rows" in n for n in sd.notes)
+
+
+# --- C3. the sieve pan is never dropped -------------------------------------------------------------
+SV3 = "Sieve (um),Retained (%)\n150,5\n106,20\n75,30\n53,25\n"
+SV3_WANT = ([26.5, 53, 75, 106, 150], [53, 75, 106, 150, 150 * R2], [0.20, 0.25, 0.30, 0.20, 0.05])
+
+
+@pytest.mark.parametrize("tail", ["<53,20\n", "Bottom pan,20\nTotal,100\n", "Tray,20\n", "Pan (<53),20\n",
+                                  "\nPan,20\n", "Receiver,20\n"])
+def test_sieve_pan_labels(tmp_path, tail):
+    sd = I.read(write(tmp_path, "s.csv", SV3 + tail))
+    lo, hi, q = classes(sd)
+    assert lo == pytest.approx(SV3_WANT[0]) and hi == pytest.approx(SV3_WANT[1])
+    assert q == pytest.approx(SV3_WANT[2], rel=TOL)
+
+
+def test_sieve_amounts_that_miss_part_of_the_sample_are_errors(tmp_path):
+    with pytest.raises(I.ImportError_, match=r"line 6\b"):                      # a label not understood
+        I.read(write(tmp_path, "a.csv", SV3 + "Something,20\n"))
+    with pytest.raises(I.ImportError_, match=r"20 % .*missing|missing.* 20 %"):  # percent summing to 80
+        I.read(write(tmp_path, "b.csv", SV3))
+    with pytest.raises(I.ImportError_, match=r"missing"):                       # 80 g of a 100 g total
+        I.read(write(tmp_path, "c.csv", "Sieve (um),Retained (g)\n150,5\n106,20\n75,30\n53,25\nTotal,100\n"))
+    # masses with a passing column that ends at 20 %: the 20 % through the finest sieve is not there
+    with pytest.raises(I.ImportError_, match=r"20 %"):
+        I.read(write(tmp_path, "d.csv", "Opening (mm),Sieve No.,Mass retained (g),Percent passing (%)\n"
+                                        "0.150,100,2,98\n0.106,140,8,90\n0.075,200,30,60\n0.053,270,40,20\n"))
+    sd = I.read(write(tmp_path, "e.csv", "Sieve (um),Retained (g)\n150,5\n106,20\n75,30\n53,25\nPan,20\n"
+                                         "Total,100\n"))
+    assert len(sd.share) == 5
+
+
+# --- C4. a 'retained' column that is cumulative -----------------------------------------------------
+@pytest.mark.parametrize("head", ["Size (um),Volume % retained above", "Particle size (um),Volume retained (%)"])
+def test_a_steady_retained_column_summing_over_105_is_cumulative(tmp_path, head):
+    # cumulative oversize 0, 10, 60, 100 from 80 um down: on 40: 10, on 20: 50, on 10: 40
+    sd = I.read(write(tmp_path, "r.csv", head + "\n10,100\n20,60\n40,10\n80,0\n"))
+    lo, hi, q = classes(sd)
+    assert lo == [10, 20, 40] and hi == [20, 40, 80] and q == pytest.approx([0.4, 0.5, 0.1], rel=TOL)
+    assert any(n.startswith("warning") and "cumulative" in n for n in sd.notes if n != STANDING("sieve"))
+
+
+def test_an_unsteady_retained_column_summing_over_105_is_refused(tmp_path):
+    with pytest.raises(I.ImportError_, match="sums to 140"):
+        I.read(write(tmp_path, "r.csv", "Size (um),Volume retained (%)\n10,60\n20,30\n40,50\n80,0\n"))
+
+
+# --- C5. a short table does not win over a longer block ------------------------------------------
+def test_a_two_row_limits_table_does_not_beat_a_longer_table(tmp_path):
+    sd = I.read(write(tmp_path, "l.csv", "Size limit (um),Volume % below\n45,23\n150,99\n\n"
+                                         "x (mm),p3 (%)\n0.02,10\n0.04,40\n0.08,40\n0.16,10\n"), basis="volume")
+    assert sd.sizes_um.tolist() == pytest.approx([20, 40, 80, 160])
+    assert sd.share.tolist() == pytest.approx([0.1, 0.4, 0.4, 0.1], rel=TOL)
+
+
+def test_a_longer_block_not_used_is_refused_naming_its_lines(tmp_path):
+    with pytest.raises(I.ImportError_, match=r"lines 7 to 11"):
+        I.read(write(tmp_path, "b.csv", "Size (um),Volume %\n30,10\n45,25\n60,65\n\nResults\n"
+                                        "1,0\n2,0\n3,5\n4,10\n5,20\n"))
+
+
+# --- C6. a block not used is a warning; a header repeated inside a table is skipped -------------
+def test_a_second_sample_under_the_same_header_is_a_warning(tmp_path):
+    sd = I.read(write(tmp_path, "d.csv", "Diameter (um)\n30\n40\n50\n\nDiameter (um)\n35\n45\n55\n"))
+    assert sd.diameters_um.tolist() == [30, 40, 50]
+    assert any(n.startswith("warning") and "samples" in n for n in sd.notes)
+    sd = I.read(write(tmp_path, "t.csv", "Size (um),Volume %\n10,10\n20,30\n40,60\n\nSize (um),Volume %\n"
+                                         "10,60\n20,30\n40,10\n"))
+    assert sd.share.tolist() == pytest.approx([0.1, 0.3, 0.6], rel=TOL)
+    assert any(n.startswith("warning") and "samples" in n for n in sd.notes)
+
+
+def test_a_header_repeated_inside_a_table_is_skipped(tmp_path):
+    sd = I.read(write(tmp_path, "r.csv", "Size (um),Volume %\n30,10\n45,25\nSize (um),Volume %\n60,45\n80,20\n"))
+    assert sd.sizes_um.tolist() == [30, 45, 60, 80]
+    assert sd.share.tolist() == pytest.approx([0.10, 0.25, 0.45, 0.20], rel=TOL)
+    assert any("line 4" in n and "repeated" in n for n in sd.notes)
+
+
+# --- C7. a workbook whose first sheet holds no table -----------------------------------------------
+def test_a_cover_sheet_is_passed_over_for_the_first_sheet_with_a_table(tmp_path):
+    p = _book(tmp_path, [("Info", [["Lot", 4711], ["Operator", "X"]]), ("Data", [["Size (um)", "Volume %"],
+                                                                                  [30, 10], [45, 25], [60, 65]])])
+    sd = I.read(p)
+    assert sd.share.tolist() == pytest.approx([0.10, 0.25, 0.65], rel=TOL)
+    assert any("'Data'" in n and "'Info'" in n for n in sd.notes)
+
+
+def test_a_wingsald_report_with_a_summary_sheet_first(tmp_path):
+    openpyxl = pytest.importorskip("openpyxl")
+    p = _wingsald_xlsx(tmp_path)
+    wb = openpyxl.load_workbook(p)
+    ws = wb.create_sheet("Summary", 0)
+    ws.append(["Sample", "Median D (um)"])
+    ws.append(["A", 40])
+    wb.save(p)
+    sd = I.read(p)
+    assert sd.format == "sald_xlsx"
+    lo, hi, q = classes(sd)
+    assert lo == WANT[0] and q == pytest.approx(WANT[2], rel=TOL)
+    assert any("'Report'" in n and "'Summary'" in n for n in sd.notes)
+    assert not any("worked out from its headers" in n for n in sd.notes)
+
+
+def test_no_sheet_with_a_table_names_every_sheet(tmp_path):
+    p = _book(tmp_path, [("Info", [["Lot", 4711]]), ("More", [["Operator", "X"], ["Run", 3]])])
+    with pytest.raises(I.ImportError_, match=r"'Info'.*'More'|'More'.*'Info'"):
+        I.read(p)
+
+
+# --- C8. a bare cumulative retained column listed finest first ------------------------------------
+def test_bare_cumulative_retained_finest_first(tmp_path):
+    sd = I.read(write(tmp_path, "c.csv", "Sieve (um),Cumulative retained\n45,100\n75,60\n106,20\n150,2\n"))
+    lo, hi, q = classes(sd)
+    # on 150: 2, on 106: 18, on 75: 40, on 45: 40, nothing in the pan
+    assert lo == [45, 75, 106, 150] and q == pytest.approx([0.40, 0.40, 0.18, 0.02], rel=TOL)
+
+
+# --- C9. layouts that froze a wrong reading are refused -----------------------------------------------
+@pytest.mark.parametrize("text, what", [
+    ("Mesh (openings per cm),wt%\n40,2\n60,8\n80,30\nPan,60\n", "per cm"),
+    ("x (um),q3 (1/um)\n20,0\n30,0.01\n45,0.02\n60,0.03\n", "density"),
+    ("Size (um),Volume In %,Size (um),Volume In %\n10,0,28.284,21\n11.892,1,33.636,15\n14.142,3,40,9\n",
+     "side by side"),
+])
+def test_layouts_read_wrongly_before_are_refused(tmp_path, text, what):
+    with pytest.raises(I.ImportError_, match=what):
+        I.read(write(tmp_path, "x.csv", text))
+
+
+# --- C10. a volume column is used over a particle count -------------------------------------------
+def test_a_volume_column_is_used_over_a_count(tmp_path):
+    sd = I.read(write(tmp_path, "c.csv", "Bin,Particle count,Volume %\n30,10,10\n31,20,25\n32,30,65\n"))
+    assert sd.basis == "volume" and sd.share.tolist() == pytest.approx([0.10, 0.25, 0.65], rel=TOL)
+
+
+# --- C11. plain files refused before -------------------------------------------------------------------
+def test_a_size_0_row_with_share_0_is_dropped(tmp_path):
+    sd = I.read(write(tmp_path, "z.csv", "Size (um),Volume %\n0,0\n30,10\n45,25\n60,65\n"))
+    assert sd.sizes_um.tolist() == [30, 45, 60] and any("size 0" in n for n in sd.notes)
+    sd = I.read(write(tmp_path, "c.csv", "Size (um),Cum. volume %\n0,0\n30,10\n45,35\n60,100\n"))
+    lo, hi, q = classes(sd)
+    assert lo == [20, 30, 45] and q == pytest.approx([0.10, 0.25, 0.65], rel=TOL)
+    with pytest.raises(I.ImportError_):
+        I.read(write(tmp_path, "y.csv", "Size (um),Volume %\n0,5\n30,10\n45,25\n60,60\n"))
+
+
+def test_a_unit_written_in_every_size_cell(tmp_path):
+    sd = I.read(write(tmp_path, "u.csv", "Sieve,wt%\n150 um,0\n106 um,5\n75 um,40\npan,55\n"))
+    lo, hi, q = classes(sd)
+    assert lo == [37.5, 75, 106] and hi == [75, 106, 150] and q == pytest.approx([0.55, 0.40, 0.05], rel=TOL)
+    with pytest.raises(I.ImportError_):
+        I.read(write(tmp_path, "v.csv", "Sieve,wt%\n150 um,0\n0.106 mm,5\n75 um,40\npan,55\n"))
+
+
+def test_hash_labels_are_mesh_numbers(tmp_path):
+    sd = I.read(write(tmp_path, "h.csv", "Sieve No.,Wt. retained (g)\n#100,2\n#140,8\n#200,30\n#270,40\nPan,8\n"))
+    lo, hi, q = classes(sd)
+    assert lo == [26.5, 53, 75, 106, 150] and q == pytest.approx([8 / 88, 40 / 88, 30 / 88, 8 / 88, 2 / 88], rel=TOL)
+
+
+# --- C12. %Pass, the basis row of the sheet read ------------------------------------------------------
+def test_percent_pass_is_cumulative(tmp_path):
+    sd = I.read(write(tmp_path, "m.csv", "Size (um),%Pass\n20,0\n30,10\n45,35\n60,100\n"), basis="volume")
+    lo, hi, q = classes(sd)
+    assert lo == [20, 30, 45] and q == pytest.approx([0.10, 0.25, 0.65], rel=TOL)
+
+
+def test_wingsald_basis_row_from_the_sheet_read_else_another_with_a_note(tmp_path):
+    openpyxl = pytest.importorskip("openpyxl")
+    p = _wingsald_xlsx(tmp_path, dim=False)
+    wb = openpyxl.load_workbook(p)
+    wb["Statistical"].cell(row=40, column=2, value=" Dim of Particle Amount")
+    wb["Statistical"].cell(row=40, column=9, value=" Volume")
+    wb.save(p)
+    sd = I.read(p)
+    assert sd.basis == "volume" and any("'Statistical'" in n and "Dim of Particle Amount" in n for n in sd.notes)
+    wb = openpyxl.load_workbook(p)
+    wb["Report"].cell(row=30, column=2, value=" Dim of Particle Amount")
+    wb["Report"].cell(row=30, column=9, value=" Number")
+    wb.save(p)
+    with pytest.raises(I.ImportError_, match="volume"):
+        I.read(p)
+
+
+# --- P1. A fifth plain layout: channel centres --------------------------------------------------------
+CENTRES = "center_um,volume_percent\n15,30\n30,50\n60,20\n"
+
+
+def test_plain_centres_are_read_as_channel_centres_with_no_guessing(tmp_path):
+    sd = I.read(write(tmp_path, "c.csv", CENTRES))
+    assert sd.format == "plain" and sd.channel_sizes == "centres" and sd.basis == "volume"
+    assert sd.sizes_um.tolist() == [15, 30, 60] and sd.share == pytest.approx([0.3, 0.5, 0.2])
+    assert not any(n.startswith("warning") for n in sd.notes)
+    # edges halfway between centres in log size, the outer ones half a step out: 10.61 | 21.21 |
+    # 42.43 | 84.85. d10 a third of the way through the first (13.36), d50 0.4 of the way through
+    # the second: 21.21 x 2^0.4 = 27.99; d90 halfway through the third: 42.43 x 2^0.5 = 60
+    pc = sd.as_read_percentiles()
+    assert [round(pc[k][0], 2) for k in (10, 50, 90)] == [13.36, 27.99, 60.0]
+    lo, hi = I.centre_edges(np.array([15.0, 30, 60]))
+    assert lo == pytest.approx([10.607, 21.213, 42.426], rel=1e-4) and hi == pytest.approx([21.213, 42.426, 84.853], rel=1e-4)
+
+
+@pytest.mark.parametrize("text, match", [
+    ("center_um,volume_percent\n15,30\n15,70\n", "line 3"),          # not rising
+    ("center_um,volume_percent\n15,100\n", "two"),                    # one line
+    ("center_um,volume_percent\n15,30\n30,65\n", "sum"),              # 95 %
+    ("center_um,volume_percent\n0,30\n30,70\n", "line 2"),            # size 0
+])
+def test_plain_centres_deviations_are_errors(tmp_path, text, match):
+    with pytest.raises(I.ImportError_, match=match):
+        I.read(write(tmp_path, "c.csv", text))
+
+
+def test_a_guessed_centres_table_is_written_as_plain_centres(tmp_path):
+    a = I.read(write(tmp_path, "g.csv", "size (um),volume %\n15,30\n30,50\n60,20\n"))
+    out = str(tmp_path / "o.csv")
+    assert I.write_plain(a, out) == "center_um,volume_percent"
+    b = I.read(out)
+    assert b.format == "plain" and b.channel_sizes == "centres"
+    assert b.sizes_um.tolist() == a.sizes_um.tolist() and b.share == pytest.approx(a.share)
+
+
+def test_a_number_basis_distribution_is_refused_in_plain_words(tmp_path):
+    sd = I.read(write(tmp_path, "n.csv", "Lower (um),Upper (um),Number %\n10,20,50\n20,40,50\n"))
+    assert sd.basis == "number"
+    with pytest.raises(I.ImportError_) as e:
+        I.write_plain(sd, str(tmp_path / "o.csv"))
+    msg = str(e.value)
+    assert "number" in msg and "volume" in msg and "=" not in msg and "basis=" not in msg
+
+
+# --- P3. The sieve layout only for a sieve reading; round trip of all five layouts -------------------
+def test_a_cumulative_with_material_below_is_written_as_a_cumulative_not_as_sieve_cuts(tmp_path):
+    a = I.read(write(tmp_path, "b.csv", "size_um,cum_volume_percent_under\n10,8\n20,30\n40,80\n80,100\n"))
+    out = str(tmp_path / "o.csv")
+    assert I.write_plain(a, out) == "size_um,cum_volume_percent_under"
+    b = I.read(out)
+    assert b.lower_um == pytest.approx(a.lower_um) and b.share == pytest.approx(a.share) and b.below_um == 10
+
+
+def test_a_guessed_sieve_table_is_written_as_sieve_cuts(tmp_path):
+    a = I.read(write(tmp_path, "s.csv", "Sieve (um),Retained (g)\n106,10\n75,30\n53,40\nPan,20\n"))
+    assert a.format == "sieve"
+    assert I.write_plain(a, str(tmp_path / "o.csv")) == "lower_um,upper_um,weight_percent"
+
+
+@pytest.mark.parametrize("text", [
+    "lower_um,upper_um,volume_percent\n10,20,30\n20,40,50\n40,80,20\n",
+    "size_um,cum_volume_percent_under\n10,8\n20,30\n40,80\n80,100\n",
+    "size_um,cum_volume_percent_under\n20,0\n40,60\n80,100\n",
+    "diameter_um\n31.5\n40.2\n44.8\n",
+    "lower_um,upper_um,weight_percent\n0,53,20\n53,75,40\n75,106,40\n",
+    "lower_um,upper_um,weight_percent\n20,53,20\n53,75,40\n75,106,40\n",
+    CENTRES,
+])
+def test_every_plain_layout_round_trips_to_the_same_header_and_channels(tmp_path, text):
+    a = I.read(write(tmp_path, "a.csv", text))
+    out = str(tmp_path / "o.csv")
+    header = I.write_plain(a, out)
+    assert header == text.splitlines()[0]
+    b = I.read(out)
+    assert b.format == "plain" and b.kind == a.kind and b.below_um == a.below_um
+    if a.kind == "diameters":
+        assert b.diameters_um.tolist() == a.diameters_um.tolist()
+    else:
+        assert b.sizes_um == pytest.approx(a.sizes_um) and b.share == pytest.approx(a.share)
+        assert np.array_equal(np.isnan(b.lower_um), np.isnan(a.lower_um))
+        assert b.lower_um[np.isfinite(a.lower_um)] == pytest.approx(a.lower_um[np.isfinite(a.lower_um)])
+        assert b.upper_um[np.isfinite(a.upper_um)] == pytest.approx(a.upper_um[np.isfinite(a.upper_um)])
+
+
+# --- P2. One set of percentiles wherever a person sees them -------------------------------------------
+def test_the_import_summary_gives_the_as_read_percentiles(tmp_path):
+    # cumulative 30 % at 20, 80 % at 40, 100 % at 80 um, linear in log size inside each channel:
+    # d10 = 10 x 2^(1/3) = 12.6; d50 = 20 x 2^0.4 = 26.39; d90 = 40 x 2^0.5 = 56.57
+    sd = I.read(write(tmp_path, "c.csv", "lower_um,upper_um,volume_percent\n10,20,30\n20,40,50\n40,80,20\n"))
+    assert "volume d10 / d50 / d90 as read: d10 = 12.6, d50 = 26.39, d90 = 56.57 um" in sd.summary()
+    sd = I.read(write(tmp_path, "b.csv", "size_um,cum_volume_percent_under\n30,20\n60,100\n"))
+    assert "d10 < 30 (not known), d50 = 38.91, d90 = 55.02 um" in sd.summary()
+
+
+# --- Q1. A finest class with no lower edge is material below its upper edge, like a pan ---------------
+MESH_CUT = "Mesh,Weight (g)\n+140,5\n-140/+230,40\n-230/+325,30\n-325,25\n"
+
+
+@pytest.mark.parametrize("text", [MESH_CUT, "Mesh,Weight (g)\n+140,5\n-140/+230,40\n-230/+325,30\npan,25\n",
+                                  "Opening (um),Weight (g)\n+106,5\n-106/+63,40\n-63/+45,30\n-45,25\n"])
+def test_a_finest_cut_with_no_lower_edge_reads_and_writes_like_a_pan(tmp_path, text):
+    # 325 mesh = 45 um: 25 % lies below 45 um, size not known, so d10 < 45 (not known)
+    sd = I.read(write(tmp_path, "s.csv", text))
+    assert sd.below_um == 45
+    pc = sd.as_read_percentiles()
+    assert pc[10] == (45.0, False)
+    out = str(tmp_path / "o.csv")
+    assert I.write_plain(sd, out) == "lower_um,upper_um,weight_percent"
+    rows = [ln for ln in open(out, encoding="utf-8").read().splitlines() if not ln.startswith("#")]
+    assert rows[1] == "0.0,45.0,25.0"
+    assert I.read(out).as_read_percentiles()[10] == (45.0, False)
+
+
+def test_a_coarsest_class_with_no_upper_edge_is_written_with_its_assumption_stated(tmp_path):
+    # +140 (106 um, nothing above): upper edge sqrt(2) x 106 = 149.9 um, assumed; the plain file
+    # says so in a comment above the header, not only as a bare number
+    sd = I.read(write(tmp_path, "s.csv", MESH_CUT))
+    assert any("upper edge taken as sqrt(2) x 106" in n and "(assumed)" in n for n in sd.notes)
+    out = str(tmp_path / "o.csv")
+    I.write_plain(sd, out)
+    head = [ln for ln in open(out, encoding="utf-8").read().splitlines() if ln.startswith("#")]
+    assert any("upper edge taken as sqrt(2) x 106" in ln and "assumed" in ln for ln in head)
+
+
+# --- Q2/Q3. write_plain proves what it wrote ----------------------------------------------------------
+def test_a_cumulative_with_a_plateau_at_100_round_trips(tmp_path):
+    text = "size_um,cum_volume_percent_under\n20,4.3\n32,9.3\n45,63.6\n63,84.2\n75,100\n90,100\n106,100\n"
+    a = I.read(write(tmp_path, "a.csv", text))
+    out = str(tmp_path / "o.csv")
+    assert I.write_plain(a, out) == "size_um,cum_volume_percent_under"
+    b = I.read(out)
+    assert b.lower_um == pytest.approx(a.lower_um) and b.share == pytest.approx(a.share)
+
+
+def _left(tmp_path):
+    return sorted(os.listdir(tmp_path))
+
+
+def test_overlapping_channels_are_warned_and_cannot_be_written_plain(tmp_path):
+    src = write(tmp_path, "a.csv", "Lower (um),Upper (um),Volume %\n20,40,30\n30,45,40\n45,63,30\n")
+    sd = I.read(src)
+    assert any(n.startswith("warning") and "overlap" in n for n in sd.notes)
+    before = _left(tmp_path)
+    with pytest.raises(I.ImportError_, match="cannot be written as a plain size file.*overlap"):
+        I.write_plain(sd, str(tmp_path / "o.csv"))
+    assert _left(tmp_path) == before                       # nothing left behind, not even a temporary file
+
+
+def test_a_repeated_centre_cannot_be_written_plain(tmp_path):
+    sd = I.read(write(tmp_path, "a.csv", "Size (um),Volume %\n15,30\n30,20\n30,30\n60,20\n"))
+    before = _left(tmp_path)
+    with pytest.raises(I.ImportError_, match="cannot be written as a plain size file.*does not rise"):
+        I.write_plain(sd, str(tmp_path / "o.csv"))
+    assert _left(tmp_path) == before
+
+
+def test_a_diameter_list_at_the_row_cap_round_trips(tmp_path):
+    n = I.MAX_ROWS - 1                                      # 199,999 diameters under a header
+    d = [10.0 + (k % 977) * 0.25 for k in range(n)]
+    src = tmp_path / "d.csv"
+    src.write_text("Diameter (um)\n" + "\n".join(repr(x) for x in d) + "\n", encoding="utf-8")
+    a = I.read(str(src))
+    out = str(tmp_path / "o.csv")
+    assert I.write_plain(a, out) == "diameter_um"
+    assert I.read(out).diameters_um.tolist() == d
+
+
+@pytest.mark.parametrize("name", ["o.xlsx", "o.XLSM", "o.xls"])
+def test_a_plain_file_is_not_written_under_an_excel_name(tmp_path, name):
+    sd = I.read(write(tmp_path, "a.csv", CENTRES))
+    with pytest.raises(I.ImportError_, match="text"):
+        I.write_plain(sd, str(tmp_path / name))
+    assert not os.path.exists(tmp_path / name)
+
+
+def test_write_plain_never_overwrites(tmp_path):
+    sd = I.read(write(tmp_path, "a.csv", CENTRES))
+    out = tmp_path / "o.csv"
+    out.write_text("keep", encoding="utf-8")
+    with pytest.raises(I.ImportError_, match="exists"):
+        I.write_plain(sd, str(out))
+    assert out.read_text(encoding="utf-8") == "keep"
+
+
+# --- Q5. A file meant as plain never falls through to the guessing reader -----------------------------
+def test_a_plain_header_under_a_cp1252_comment_is_refused_as_not_utf8(tmp_path):
+    p = tmp_path / "a.csv"
+    p.write_bytes("# 45 \u00b5m sieve\nlower_um,upper_um,volume_percent\n20,32,15\n32,45,50\n45,63,30\n".encode("cp1252"))
+    with pytest.raises(I.ImportError_, match=r"line 1.*UTF-8"):
+        I.read(str(p))
+
+
+def test_a_utf16_plain_file_is_refused_as_not_utf8(tmp_path):
+    p = tmp_path / "a.csv"
+    p.write_bytes("lower_um,upper_um,volume_percent\n20,32,15\n32,45,85\n".encode("utf-16"))
+    with pytest.raises(I.ImportError_, match="UTF-8; this one is UTF-16"):
+        I.read(str(p))
+
+
+def test_a_trailing_comma_on_a_plain_header_is_an_error_naming_line_and_columns(tmp_path):
+    with pytest.raises(I.ImportError_, match=r"line 2.*4 columns"):
+        I.read(write(tmp_path, "a.csv", "# x\nlower_um,upper_um,volume_percent,\n20,32,15\n32,45,85\n"))
+
+
+def test_blank_lines_above_a_plain_header_are_allowed(tmp_path):
+    sd = I.read(write(tmp_path, "a.csv", "\n# x\n\n  Lower_UM , upper_um,volume_percent\n20,32,15\n32,45,85\n"))
+    assert sd.format == "plain"
+
+
+# --- Q7. Sizes within 1e-4 to 1e6 um in every plain layout; no inf or nan percentile -------------------
+@pytest.mark.parametrize("text, line", [
+    ("center_um,volume_percent\n1e300,50\n1e308,50\n", "line 2"),
+    ("center_um,volume_percent\n10,50\n2e6,50\n", "line 3"),
+    ("lower_um,upper_um,volume_percent\n1e-5,10,50\n10,20,50\n", "line 2"),
+    ("size_um,cum_volume_percent_under\n10,0\n1.5e6,100\n", "line 3"),
+    ("diameter_um\n10\n5e-5\n", "line 3"),
+    ("lower_um,upper_um,weight_percent\n0,45,50\n45,2e6,50\n", "line 3"),
+])
+def test_plain_sizes_out_of_range_are_refused_naming_the_line(tmp_path, text, line):
+    with pytest.raises(I.ImportError_, match=line):
+        I.read(write(tmp_path, "a.csv", text))
+
+
+def test_no_percentile_is_inf_or_nan(tmp_path):
+    sd = I.SizeData("distribution", "volume", "x", "table", sizes_um=[1e300, 1e308], share=[0.5, 0.5],
+                    channel_sizes="centres")
+    with pytest.raises(I.ImportError_, match="d10/d50/d90"):
+        sd.as_read_percentiles()
+    assert "inf" not in sd.summary() and "nan" not in sd.summary()
+
+
+# --- Q8. The module says what the reader takes ---------------------------------------------------------
+def test_the_module_docstring_names_every_plain_header():
+    assert "five headers" in I.__doc__
+    for h in I.PLAIN_HEADERS:
+        assert ",".join(h) in I.__doc__
+
+
+def test_a_reading_the_plain_file_cannot_hold_is_refused_and_nothing_is_written(tmp_path):
+    # Q3: the pan's lower edge given as 20 um cannot be written (a plain pan row has lower 0 and
+    # is read with half its upper edge, 26.5 um): reading it back gives other channels
+    sd = I.read(write(tmp_path, "s.csv", "Sieve (um),Retained (g)\n106,10\n75,30\n53,40\nPan,20\n"),
+                pan_lower_um=20)
+    before = _left(tmp_path)
+    with pytest.raises(I.ImportError_, match="cannot be written as a plain size file: reading it back gives other"):
+        I.write_plain(sd, str(tmp_path / "o.csv"))
+    assert _left(tmp_path) == before

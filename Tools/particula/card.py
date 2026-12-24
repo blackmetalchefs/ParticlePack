@@ -1887,9 +1887,15 @@ def write_plan(plan: Plan, out: str) -> str:
 
 def size_as_read(sd) -> dict:
     """The check against the instrument's own report: volume d10/d50/d90 of the size data as read
-    (before any fines cut) and the number of channels or measured particles."""
-    pc = sd.volume_percentiles()
-    out = {"d10_um": float(pc[10]), "d50_um": float(pc[50]), "d90_um": float(pc[90]), "format": sd.format}
+    (before any fines cut), interpolated on the cumulative curve in log size
+    (SizeData.as_read_percentiles), and the number of channels or measured particles. dNN_known is
+    False when that percentile lies in material placed below the smallest size (then dNN_um is that
+    size and the percentile is only known to lie below it)."""
+    pc = sd.as_read_percentiles()
+    out = {"format": sd.format}
+    for k in (10, 50, 90):
+        out[f"d{k}_um"] = float(pc[k][0])
+        out[f"d{k}_known"] = bool(pc[k][1])
     if sd.kind == "diameters":
         out["particles"] = int(len(sd.diameters_um))
     else:
@@ -1899,11 +1905,12 @@ def size_as_read(sd) -> dict:
 
 def as_read_text(a: dict) -> str:
     n = f"{a['particles']} particles" if "particles" in a else f"{a['channels']} channels"
-    return (f"as read: volume d10 / d50 / d90 = {a['d10_um']:.4g} / {a['d50_um']:.4g} / {a['d90_um']:.4g} um, "
-            f"{n} ({a['format']}); compare with the instrument's own report")
+    from .importers import percentiles_text
+    pc = {k: (a[f"d{k}_um"], a.get(f"d{k}_known", True)) for k in (10, 50, 90)}
+    return f"as read: volume {percentiles_text(pc)}, {n} ({a['format']}); compare with the instrument's own report"
 
 
-def check_card_time(plan, parallel_used: int):
+def check_card_time(plan, parallel_used: int, at_run: bool = False):
     """CardError when the seeds, `parallel_used` at a time, can take more than CARD_TIME_MAX_MINUTES
     in all (batches x the time limit per run); planning checks the card's parallel, run_plan the one
     used (a --parallel on the command line)."""
@@ -1914,8 +1921,9 @@ def check_card_time(plan, parallel_used: int):
         raise CardError(f"{plan.card.path}: {n_seeds} seeds, {par} at a time, make {batches} batches of "
                         f"up to {duration(timeout, 3)} each ([run] timeout_minutes or the tool's limit), "
                         f"{duration(batches * timeout, 3)} in all, more than the limit of {CARD_TIME_MAX_MINUTES} "
-                        "minutes for a card (CARD_TIME_MAX_MINUTES). Raise [run] parallel (or --parallel), give "
-                        "fewer seeds, or lower the time limit per run (fewer grains or taps, or [run] timeout_minutes)")
+                        "minutes for a card (CARD_TIME_MAX_MINUTES). "
+                        + ("Raise --parallel (or leave it out for the card's parallel), give " if at_run else "Raise [run] parallel, give ")
+                        + "fewer seeds, or lower the time limit per run (fewer grains or taps, or [run] timeout_minutes)")
 
 
 def run_plan(plan: Plan, out: str | None, exe: str, *, parallel: int | None = None, log=print,
@@ -1927,7 +1935,7 @@ def run_plan(plan: Plan, out: str | None, exe: str, *, parallel: int | None = No
     import threading
     from . import report, runner
     par = max(1, min(parallel or plan.parallel, len(plan.seeds)))
-    check_card_time(plan, par)              # again with the parallel actually used (--parallel)
+    check_card_time(plan, par, at_run=True)  # again with the parallel actually used (--parallel)
     out = make_default_out(card_path or plan.card.path) if out is None else check_out(out)
     out = write_plan(plan, out)
     log(f"running {len(plan.seeds)} seeds into {out}")
@@ -1943,7 +1951,7 @@ def run_plan(plan: Plan, out: str | None, exe: str, *, parallel: int | None = No
             r = runner.run(exe, plan.params, wd, psd=psd_files, timeout=plan.timeout_s, seed=seed, stop=stop)
             if r.interrupted:
                 res = {"exit_code": None, "timed_out": False, "seconds": r.seconds, "interrupted": True,
-                       "error": "stopped with Ctrl+C"}
+                       "error": f"stopped with {how[0]}"}
             else:
                 res = {"exit_code": r.exit_code, "timed_out": r.timed_out, "seconds": r.seconds}
         except (OSError, ValueError) as exc:          # one seed failing must not lose the others
@@ -1955,6 +1963,7 @@ def run_plan(plan: Plan, out: str | None, exe: str, *, parallel: int | None = No
 
     results = {}
     interrupted = False
+    how = ["Ctrl+C"]                         # or the signal's name (a KeyboardInterrupt with .how)
     pool = cf.ThreadPoolExecutor(max_workers=par)
     futs = [pool.submit(one, s) for s in plan.seeds]
     try:
@@ -1972,12 +1981,13 @@ def run_plan(plan: Plan, out: str | None, exe: str, *, parallel: int | None = No
                 else:
                     log(f"seed {seed}: exit {r['exit_code']}{' (killed at the time limit)' if r['timed_out'] else ''}, "
                         f"{r['seconds']:.0f} s")
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
         interrupted = True
+        how[0] = getattr(exc, "how", "Ctrl+C")
         stop.set()
         for f in futs:
             f.cancel()
-        log("Ctrl+C: stopping the runs; seeds not started are not started")
+        log(f"{how[0]}: stopping the runs; seeds not started are not started")
         while True:                              # a second Ctrl+C must not leave runs going
             try:
                 pool.shutdown(wait=True)
@@ -1990,7 +2000,8 @@ def run_plan(plan: Plan, out: str | None, exe: str, *, parallel: int | None = No
     if interrupted:
         done = sorted(results)
         rep["interrupted"] = True
-        rep["warnings"].insert(0, "stopped with Ctrl+C: " + (f"seeds {', '.join(str(x) for x in done)} ran; " if done else "")
+        rep["stopped_by"] = how[0]
+        rep["warnings"].insert(0, f"stopped with {how[0]}: " + (f"seeds {', '.join(str(x) for x in done)} ran; " if done else "")
                                + "the others did not run or were stopped, and are left out")
     report.write(rep, out)
     return rep

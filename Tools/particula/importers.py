@@ -13,6 +13,21 @@ understand raises `ImportError_` (a ValueError) saying what it expected.
 
 Formats
 -------
+`plain`      A plain size file (README, 'Plain size files'; `read_plain`, `write_plain`): UTF-8,
+             blank and '#' comment lines, then exactly one of five headers
+             (lower_um,upper_um,volume_percent; size_um,cum_volume_percent_under; diameter_um;
+             lower_um,upper_um,weight_percent; center_um,volume_percent) and only numbers (decimal
+             point, scientific notation allowed; sizes 1e-4 to 1e6 um; channels may have gaps and
+             come in any order). Nothing is guessed; any deviation is an error naming the line.
+             Format auto takes a file as plain when its first line that is not blank or a comment
+             is one of the five headers (letter case, spaces and trailing commas aside): such a
+             file is only ever read by the strict reader.
+Every other reader but the WingSALD ones (GUESSED: ls230, table, sieve, diameters) works the
+layout out from headers and numbers, and every such reading carries one standing warning
+(`standing_warning`) saying to compare the d10/d50/d90 with the instrument's report or to rewrite
+the file as a plain size file. `SizeData.as_read_percentiles` gives those d10/d50/d90:
+interpolated on the cumulative volume curve in log size, and marked not known when they lie in
+material placed below the smallest listed size or finest sieve (`below_um`).
 `sald_dat`   Shimadzu SALD-2300 / WingSALD II `.dat` (the distribution WingSALD stored). After the
              `PSD1 ::<n>:3:U:...` line come n rows `diameter : cumulative % undersize : differential %`,
              diameters falling from 2500 um to 0.017 um, then a `0 : 0 : 0` row. The diameters are
@@ -158,7 +173,8 @@ class ImportError_(ValueError):
     """The file could not be read as size data (the message says why and what was expected)."""
 
 
-FORMATS = ("sald_dat", "sald_csv", "sald_xlsx", "ls230", "table", "sieve", "diameters")
+FORMATS = ("plain", "sald_dat", "sald_csv", "sald_xlsx", "ls230", "table", "sieve", "diameters")
+GUESSED = ("ls230", "table", "sieve", "diameters")   # layouts worked out from headers and numbers
 MAX_FILE_BYTES = 20_000_000      # largest size file read
 MAX_ROWS = 200_000               # most rows (lines) in a table
 MAX_COLUMNS = 500                # most columns in a row
@@ -199,6 +215,8 @@ class SizeData:
     diameters_um: np.ndarray | None = None
     notes: list = field(default_factory=list)
     meta: dict = field(default_factory=dict)
+    below_um: float | None = None                # material placed below this size (smallest listed
+                                                 # size or finest sieve): its size is not known
 
     def __post_init__(self):
         if self.kind not in ("distribution", "diameters"):
@@ -252,6 +270,60 @@ class SizeData:
         info = describe(p, 1.0)
         return {k: info[f"d{k}_volume"] for k in (10, 50, 90)}
 
+    def as_read_percentiles(self) -> dict:
+        """Volume d10/d50/d90 as read: {10: (um, known), 50: ..., 90: ...}, interpolated on the
+        cumulative volume curve in log size (linear in log size inside each channel; channels
+        given as centres get edges halfway between neighbouring centres in log, the outer ones
+        half a step out; measured diameters: the curve rises at each particle, by its volume).
+        known is False when the percentile lies in material placed below the smallest listed
+        size or finest sieve (`below_um`): the value is then that size, and the percentile is
+        only known to lie below it ("d10 < 30 (not known)")."""
+        if self.kind == "diameters":
+            d = np.sort(self.diameters_um)
+            v = d ** 3
+            x, c = np.log(d), np.cumsum(v) / v.sum()
+            out = {}
+            for p in (10, 50, 90):
+                f = p / 100.0
+                k = int(np.searchsorted(c, f - 1e-12))
+                if k == 0:
+                    out[p] = (float(d[0]), True)
+                else:
+                    t = (f - c[k - 1]) / (c[k] - c[k - 1])
+                    out[p] = (float(np.exp(x[k - 1] + t * (x[k] - x[k - 1]))), True)
+            return _finite_percentiles(self, out)
+        s = self.sizes_um
+        lo, hi = self.lower_um.copy(), self.upper_um.copy()
+        if np.any(~np.isfinite(lo)) or np.any(~np.isfinite(hi)):
+            lo, hi = centre_edges(s)
+        v = self.share if self.basis == "volume" else self.share * s ** 3
+        v = v / v.sum()
+        o = np.lexsort((hi, lo))
+        lo, hi, v = lo[o], hi[o], v[o]
+        c_hi = np.cumsum(v)
+        c_lo = c_hi - v
+        out = {}
+        for p in (10, 50, 90):
+            f = p / 100.0
+            k = int(np.searchsorted(c_hi, f - 1e-12))
+            k = min(k, len(v) - 1)
+            while k < len(v) - 1 and v[k] <= 0:
+                k += 1
+            if v[k] <= 0 or hi[k] <= lo[k]:
+                val = float(hi[k])
+            else:
+                t = (f - c_lo[k]) / v[k]
+                val = float(lo[k] if t <= 0 else hi[k] if t >= 1 else
+                            np.exp(np.log(lo[k]) + t * (np.log(hi[k]) - np.log(lo[k]))))
+            below = (self.below_um is not None and k == 0 and hi[0] <= self.below_um * (1 + 1e-12)
+                     and f < c_hi[0] - 1e-12)
+            out[p] = (float(self.below_um), False) if below else (val, True)
+        return _finite_percentiles(self, out)
+
+    def percentiles_text(self) -> str:
+        """The as-read d10/d50/d90 (as_read_percentiles) as every output shows them."""
+        return percentiles_text(self.as_read_percentiles())
+
     def summary(self) -> str:
         lines = [f"source: {self.source}", f"format: {self.format}"]
         if self.kind == "diameters":
@@ -267,11 +339,9 @@ class SizeData:
             lines.append(f"non-empty channels span {np.nanmin(np.where(np.isnan(lo), self.sizes_um[nz], lo)):.4g}"
                          f" to {np.nanmax(np.where(np.isnan(hi), self.sizes_um[nz], hi)):.4g} um")
         try:
-            pc = self.volume_percentiles()
-            lines.append("volume-weighted d10 / d50 / d90: "
-                         + " / ".join(f"{pc[k]:.4g}" for k in (10, 50, 90)) + " um")
-        except ValueError:
-            pass
+            lines.append("volume d10 / d50 / d90 as read: " + self.percentiles_text())
+        except ValueError as exc:
+            lines.append(f"volume d10 / d50 / d90 as read: not worked out ({exc})")
         for k, v in self.meta.items():
             lines.append(f"{_show(k)}: {_shown_value(v)}")
         lines += [f"note: {n}" for n in self.notes]
@@ -290,6 +360,38 @@ class SizeData:
         return out
 
 
+def _finite_percentiles(sd, out):
+    if not all(math.isfinite(v) and v > 0 for v, _ in out.values()):
+        raise ImportError_(f"{sd.source}: the d10/d50/d90 cannot be worked out (the sizes are too large or too "
+                           "small to place channel edges)")
+    return out
+
+
+def centre_edges(sizes_um):
+    """Channel edges (lower, upper) for channels given by their centres: halfway between
+    neighbouring centres in log size, the outer edges half a step out (one centre alone: no
+    width). Used wherever edges are needed for centres (the as-read percentiles)."""
+    s = np.asarray(sizes_um, float)
+    lo, hi = np.empty(len(s)), np.empty(len(s))
+    o = np.argsort(s)
+    if len(s) == 1:
+        lo[:], hi[:] = s, s
+        return lo, hi
+    ls = np.log(s[o])
+    mid = (ls[1:] + ls[:-1]) / 2
+    e = np.concatenate([[ls[0] - (mid[0] - ls[0])], mid, [ls[-1] + (ls[-1] - mid[-1])]])
+    with np.errstate(over="ignore", under="ignore"):
+        lo[o], hi[o] = np.exp(e[:-1]), np.exp(e[1:])
+    return lo, hi
+
+
+def percentiles_text(pc) -> str:
+    """{10: (um, known), ...} as shown: 'd10 = 12.6, d50 = 26.39, d90 = 56.57 um', a percentile
+    in material below the smallest size as 'd10 < 30 (not known)'."""
+    return ", ".join(f"d{k} = {pc[k][0]:.4g}" if pc[k][1] else f"d{k} < {pc[k][0]:.4g} (not known)"
+                     for k in (10, 50, 90)) + " um"
+
+
 def from_edges(lower_um, upper_um, share, basis, *, source="", format="", notes=None,
                meta=None) -> SizeData:
     """A distribution from channel edges (lower < upper) and the share of each channel; the
@@ -299,9 +401,16 @@ def from_edges(lower_um, upper_um, share, basis, *, source="", format="", notes=
         raise ImportError_(f"{source}: edges and shares must be lists of the same length")
     if np.any(~np.isfinite(lo)) or np.any(~np.isfinite(hi)) or np.any(lo <= 0) or np.any(hi <= lo):
         raise ImportError_(f"{source}: every channel needs 0 < lower edge < upper edge")
+    notes = list(notes or [])
+    o = np.lexsort((hi, lo))
+    bad = np.nonzero(lo[o][1:] < hi[o][:-1] * (1 - 1e-9))[0]
+    if len(bad):
+        k = bad[0]
+        notes.append(f"warning: channels overlap ({lo[o][k]:.4g}-{hi[o][k]:.4g} um and {lo[o][k + 1]:.4g}-"
+                     f"{hi[o][k + 1]:.4g} um{f', and {len(bad) - 1} more' if len(bad) > 1 else ''}); the shares are "
+                     "used as given: check the file")
     return SizeData("distribution", basis, source, format, sizes_um=np.sqrt(lo * hi), share=q,
-                    lower_um=lo, upper_um=hi, channel_sizes="edges",
-                    notes=list(notes or []), meta=dict(meta or {}))
+                    lower_um=lo, upper_um=hi, channel_sizes="edges", notes=notes, meta=dict(meta or {}))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -368,6 +477,14 @@ def channels_from_cumulative(edges_um, cum_percent, *, source="", oversize=False
         notes.append(f"{100 - Q[-1]:.4g} % lies above the largest size {e[-1]:.4g} um; placed in a channel "
                      f"{e[-1]:.4g} to {hi[-1]:.4g} um (one log step above)")
     return np.array(lo), np.array(hi), np.array(share)
+
+
+def _mark_below(sd, edges):
+    """Mark material that channels_from_cumulative placed below the smallest listed size."""
+    e0 = float(np.min(edges))
+    if len(sd.lower_um) and float(np.min(sd.lower_um)) < e0 * (1 - 1e-12):
+        sd.below_um = e0
+    return sd
 
 
 # ---------------------------------------------------------------------------------------------
@@ -792,7 +909,10 @@ def _numeric_block(rows, delim, path="", diameters=False):
         cells = [c for c in rows[k] if c is not None and str(c).strip()]
         return not parsed[k][0] and 0 < len(cells) < width + 1 and _cell_number(cells[0], delim)[0] is None
 
-    runs, bridged = [], []
+    def norm(r):
+        return tuple(("" if c is None else str(c).strip().lower()) for c in r)
+
+    runs, bridged, repeated = [], [], []
     i = 0
     while i < len(parsed):
         if parsed[i][0]:
@@ -801,6 +921,14 @@ def _numeric_block(rows, delim, path="", diameters=False):
                 if parsed[j][0]:
                     j += 1
                     continue
+                # the table's header repeated inside it, with the sizes going on below (a page
+                # break): skipped
+                if j + 1 < len(parsed) and parsed[j + 1][0]:
+                    _, head = _header_text(rows, i)
+                    if head is not None and any(head) and norm(rows[j]) == head and _continues(parsed, i, j, j + 1):
+                        repeated.append(j)
+                        j += 1
+                        continue
                 n = j
                 while n < len(parsed) and (_blank(rows[n]) or short(n, i, j)):
                     n += 1
@@ -833,6 +961,8 @@ def _numeric_block(rows, delim, path="", diameters=False):
              for li, c in side if any(a <= li < b for a, b in runs)]
     notes += [f"line {k + 1}: a line of text with fewer cells than the table has columns, inside the table; "
               "skipped (the rows after it go on with the same columns and sizes)" for k in bridged]
+    notes += [f"line {k + 1}: the table's header repeated inside it; skipped (the rows after it go on with the "
+              "same columns and sizes)" for k in repeated]
     s, e = runs[0]
     tail_from = e
     if len(runs) > 1:
@@ -840,7 +970,7 @@ def _numeric_block(rows, delim, path="", diameters=False):
         same = [_header_text(rows, a)[1] == head0 and _header_text(rows, a)[0] >= e for a, _ in runs[1:]]
         if head0 is not None and any(x for x in head0) and all(same):
             starts = [_header_text(rows, a)[0] + 1 for a, _ in runs]
-            notes.append(f"the file holds {len(runs)} samples one below the other (their headers on lines "
+            notes.append(f"warning: the file holds {len(runs)} samples one below the other (their headers on lines "
                          + ", ".join(str(k) for k in starts) + f"); used the first, lines {s + 1} to {e}")
             tail_from = runs[-1][1]
         else:
@@ -852,8 +982,9 @@ def _numeric_block(rows, delim, path="", diameters=False):
             tables = [(ab, *_share_table(rows, ab[0])) for ab in runs]
             headed = [ab for ab, t, _, _ in tables if t]
             # tables of fewer than 3 rows (a summary) are candidates only when no table is longer
+            # (and when no block of numbers, headed or not, is longer)
             cand = [(ab, v, pct) for ab, t, v, pct in tables if t and n_rows(ab) >= 3] or \
-                [(ab, v, pct) for ab, t, v, pct in tables if t]
+                ([(ab, v, pct) for ab, t, v, pct in tables if t] if not any(n_rows(ab) >= 3 for ab in runs) else [])
             pool = [c for c in cand if not c[2]] or cand
             vol = [ab for ab, v, _ in pool if v]
             if pool:
@@ -863,6 +994,17 @@ def _numeric_block(rows, delim, path="", diameters=False):
             else:
                 s, e = longest(runs)
                 why = "the longest" if len({b - a for a, b in runs}) > 1 else "the first"
+                if headed and (s, e) not in headed:
+                    a, b = headed[0]
+                    raise ImportError_(f"{path}: a table headed with size and share columns has only "
+                                       f"{n_rows((a, b))} row(s) (lines {a + 1} to {b}), and a longer block of numbers "
+                                       f"(lines {s + 1} to {e}) has no header that names them; keep only the size "
+                                       "table, with a header naming the size and share columns")
+            big = longest(runs)
+            if n_rows(big) > n_rows((s, e)) and big not in headed:
+                raise ImportError_(f"{path}: the longest block of numbers, lines {big[0] + 1} to {big[1]}, is not the "
+                                   f"table chosen (lines {s + 1} to {e}, {why}): its header is not recognised; keep "
+                                   "only the size table, with a header naming the size and share columns")
             others = [(a, b) for a, b in runs if (a, b) != (s, e)]
             for a, b in others:
                 if (a, b) in headed:
@@ -961,7 +1103,7 @@ def _has(h, *words):
 
 # ---------------------------------------------------------------------------------------------
 # Generic tables
-_CUM_UNDER = re.compile(r"cum|<|\b(passing|undersize|under|below|less than|smaller|finer)\b")
+_CUM_UNDER = re.compile(r"cum|<|\b(passing|pass|undersize|under|below|less than|smaller|finer)\b")
 _CUM_OVER = re.compile(r">|\b(oversize|coarser|greater|above)\b"
                        r"|\bover\b(?!\s+(the\s+)?(whole\s+|full\s+|size\s+|measured\s+)?range)")
 _EDGE_WORD = re.compile(r"\b(over|above|greater|coarser|from|below|under|less than|smaller|finer|to)\b")
@@ -1001,7 +1143,8 @@ def _classify(header):
             "count", "amount", "in class", "weight", "mass", "wt"):
         if not _has(h, "diam", "size"):
             return "diff"
-    if _has(h, "size", "diam", "particle", "channel", "bin", "µm", "um", "micron", "ecd", "feret") or h in ("x", "d"):
+    if _has(h, "size", "diam", "particle", "channel", "bin", "µm", "um", "micron", "ecd", "feret") or h in ("x", "d") \
+            or _LENGTH_UNIT.sub("", h).strip() in ("x", "d"):
         return "size"
     return None
 
@@ -1015,6 +1158,8 @@ def _basis_from(header):
     return None
 
 
+_PER_LENGTH = re.compile(r"(\b1|%)\s*/\s*(µm|um|μm|mm|nm|microns?)\b|\bper\s+(µm|um|μm|micron|mm)\b")
+_TITLE_SIZE = re.compile(r"\d\s*(µm|um|μm|mm|nm|microns?)\b", re.I)
 _LENGTH_UNIT = re.compile(r"[(\[]\s*(µm|um|μm|mm|nm|microns?)\s*\.?\s*[)\]]|\b(µm|μm|um|mm|nm|microns?)\b", re.I)
 _UNIT_ONLY = re.compile(r"^[(\[]?\s*(µm|um|μm|mm|nm|microns?|%|vol\.?\s*%|num\.?\s*%)\s*\.?\s*[)\]]?$", re.I)
 
@@ -1032,11 +1177,14 @@ def _header_row(rows, start, notes=None):
         return None, None
     if k > 0 and all(_UNIT_ONLY.match(c) for c in cells if c) and not _blank(rows[k - 1]):
         above = ["" if c is None else str(c).strip() for c in rows[k - 1]]
-        n_above, n_low = sum(1 for c in above if c), sum(1 for c in cells if c)
-        # a title above the units row is not a row of column names: join only a row with at least
-        # two cells, as many as the units row has
-        if n_above >= 2 and n_above == n_low and \
-                not any(_cell_number(c, ";")[0] is not None for c in above if c):
+        n_above = sum(1 for c in above if c)
+        # a title above the units row is not a row of column names: join only a row of at least
+        # two cells with a name above every unit (a column without a unit may have none below
+        # it), and none holding a measured size ('under 63 um', '5 mm lens': a title)
+        named = all(j < len(above) and above[j] for j, c in enumerate(cells) if c)
+        if n_above >= 2 and named and \
+                not any(_cell_number(c, ";")[0] is not None for c in above if c) and \
+                not any(_TITLE_SIZE.search(c) for c in above if c):
             n = max(len(above), len(cells))
             above, low = above + [""] * (n - len(above)), cells + [""] * (n - len(cells))
             # the unit comes from the units row: a unit in the name above is dropped
@@ -1110,7 +1258,7 @@ def read_table(path, *, sheet=None, basis=None, columns=None, sizes=None, edge_s
             roles[role] = idx
         notes.append("columns as given: " + ", ".join(f"{k} = {_show(header[v]) or v}" for k, v in roles.items()))
     else:
-        extra_amount = []
+        extra_amount, density = [], []
         # a channel or row number column (consecutive whole numbers) is never the size when another
         # column is headed as one
         idx_cols = {i for i, h in enumerate(header[:ncol])
@@ -1119,6 +1267,14 @@ def read_table(path, *, sheet=None, basis=None, columns=None, sizes=None, edge_s
             idx_cols = set()
         for i, h in enumerate(header[:ncol]):
             r = "index" if i in idx_cols else _classify(h)
+            if r in ("diff", "cum", "cum_over", "q_ambiguous") and _PER_LENGTH.search(h.lower()):
+                density.append(i)
+                notes.append(f"column {_show(h)!r} is a density per unit of size, not a share per channel; not used")
+                continue
+            if r in ("size", "lower", "upper") and r in roles and h.strip().lower() == header[roles[r]].strip().lower():
+                raise ImportError_(f"{path}: column {i + 1} repeats the size column {_show(h)!r}: groups of columns "
+                                   "side by side (several samples, or one table in parts) are not read; export one "
+                                   "size column with its share column")
             if r == "dlog":
                 raise ImportError_(f"{path}: column {i + 1} is a differential per log size (q/log x); "
                                    "export the differential percent per channel instead")
@@ -1142,8 +1298,15 @@ def read_table(path, *, sheet=None, basis=None, columns=None, sizes=None, edge_s
                 roles[r] = i
             elif r in ("diff", "cum", "cum_over"):
                 extra_amount.append((i, r))
+        if density and not any(k in roles for k in ("diff", "cum", "cum_over")):
+            raise ImportError_(f"{path}: column {density[0] + 1} is a density per unit of size "
+                               f"({_show(header[density[0]])!r}), not a share per channel; export the percent in each "
+                               "channel")
         for i, r in extra_amount:
             used = roles[r]
+            if basis is None and _basis_from(header[i]) == "volume" and _basis_from(header[used]) != "volume":
+                # a volume column is used over a number or count column (laser and sieve data are by volume)
+                roles[r], i, used = i, used, i
             notes.append(f"column {_show(header[i])!r} is another share column (another sample?); not used: "
                          f"used {_show(header[used])!r} (choose with columns=)")
         if hrow is None:
@@ -1186,6 +1349,12 @@ def read_table(path, *, sheet=None, basis=None, columns=None, sizes=None, edge_s
         raise ImportError_(f"{path}: no percentage column (differential or cumulative) found in the header"
                            + (f" on line {hrow + 1}" if hrow is not None else "")
                            + "; name it with columns={'diff': ...} or {'cum': ...}")
+    # a first row of size 0 with share 0 (some exports start so): dropped
+    share_cols = [roles[k] for k in ("cum", "cum_over", "diff") if k in roles]
+    zero = (data[:, size_col] == 0) & np.all(data[:, share_cols] == 0, axis=1)
+    if zero.any():
+        notes.append(f"{int(zero.sum())} row(s) of size 0 with share 0 dropped")
+        data = data[~zero]
     # units, column by column
     units = {k: _size_unit(header[roles[k]], path, f"{k} column") for k in ("size", "lower", "upper") if k in roles}
     known = {u for u in units.values() if u is not None}
@@ -1256,7 +1425,7 @@ def read_table(path, *, sheet=None, basis=None, columns=None, sizes=None, edge_s
         keep = q > 0
         if not keep.any():
             raise ImportError_(f"{path}: the cumulative curve never rises; no material in any channel")
-        return from_edges(lo, hi, q, basis, source=path, format=format_name, notes=notes, meta=meta)
+        return _mark_below(from_edges(lo, hi, q, basis, source=path, format=format_name, notes=notes, meta=meta), sz_)
     # differential only
     q = col("diff")
     ok = np.isfinite(sz) & np.isfinite(q)
@@ -1413,7 +1582,7 @@ def read_sald_dat(path, *, basis=None) -> SizeData:
     _check_diff_alignment(d, Q, diff, notes)
     meta = {"measured": _show(head.get("DATE", "")), "sample id": _show(head.get("S ID", "")),
             "refractive index": _show(head.get("OP1", "")), "software": _show(head.get("PROG", "")), **bmeta}
-    return from_edges(lo, hi, q, b, source=path, format="sald_dat", notes=notes, meta=meta)
+    return _mark_below(from_edges(lo, hi, q, b, source=path, format="sald_dat", notes=notes, meta=meta), d)
 
 
 def read_sald_csv(path, *, basis=None) -> SizeData:
@@ -1449,7 +1618,7 @@ def read_sald_csv(path, *, basis=None) -> SizeData:
     lo, hi, q = channels_from_cumulative(a[pos, 0], a[pos, 1], source=path, notes=notes, instrument_range=True)
     _check_diff_alignment(a[pos, 0], a[pos, 1], a[pos, 2], notes)
     meta.update(bmeta)
-    return from_edges(lo, hi, q, b, source=path, format="sald_csv", notes=notes, meta=meta)
+    return _mark_below(from_edges(lo, hi, q, b, source=path, format="sald_csv", notes=notes, meta=meta), a[pos, 0])
 
 
 def _cell_text(c):
@@ -1506,15 +1675,17 @@ def _sald_xlsx_value(rows, label):
     return None
 
 
-def _sald_xlsx_dim(sheets):
-    """'Volume', 'Number', ... from a 'Dim of Particle Amount' row on any sheet, or None."""
-    for _, rows, _ in sheets:
+def _sald_xlsx_dim(sheets, title=None):
+    """('Volume', 'Number', ..., sheet) from a 'Dim of Particle Amount' row: of the sheet read
+    (title), else of the first other sheet that has one; (None, None) when none has."""
+    order = [x for x in sheets if x[0] == title] + [x for x in sheets if x[0] != title]
+    for t_, rows, _ in order:
         for r in rows or []:
             t = [_cell_text(c) for c in r]
             if "Dim of Particle Amount" in t:
                 j = t.index("Dim of Particle Amount")
-                return next((x for x in t[j + 1:] if x), None)
-    return None
+                return next((x for x in t[j + 1:] if x), None), t_
+    return None, None
 
 
 def read_sald_xlsx(path, *, basis=None, sheet=None) -> SizeData:
@@ -1561,11 +1732,14 @@ def read_sald_xlsx(path, *, basis=None, sheet=None) -> SizeData:
         notes.append(f"basis {basis}, as given")
         b = basis
     else:
-        dim = _sald_xlsx_dim(sheets)
+        dim, dim_sheet = _sald_xlsx_dim(sheets, title)
         if dim == "Volume" or (dim is None and "Q3(%)" in sub):
             b = "volume"
             notes.append("basis volume (" + ("'Dim of Particle Amount' Volume in the report" if dim else
                                               "the Q3 column header") + ")")
+            if dim and dim_sheet != title:
+                notes.append(f"the 'Dim of Particle Amount' row is on sheet {_show(dim_sheet)!r}; the sheet read, "
+                             f"{_show(title)!r}, has none")
         else:
             raise ImportError_(f"{path}: the report does not say the amounts are by volume (no 'Dim of Particle "
                                "Amount' Volume row); give basis='volume' or basis='number'")
@@ -1626,7 +1800,7 @@ def read_sald_xlsx(path, *, basis=None, sheet=None) -> SizeData:
         notes.append(f"d50 of the table {d50:.4g} um; {where} Median D {med:.4g} um agrees (within one channel"
                      + (f"; the cumulative is flat at 50 % from {e[flat[0]]:.4g} to {e[flat[-1]]:.4g} um" if len(flat) > 1 else "")
                      + ")")
-    return from_edges(lo, hi, q, b, source=path, format="sald_xlsx", notes=notes, meta=meta)
+    return _mark_below(from_edges(lo, hi, q, b, source=path, format="sald_xlsx", notes=notes, meta=meta), d)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1662,6 +1836,14 @@ def mesh_to_um(mesh) -> float:
 
 _CUT = re.compile(r"^\s*(?:(-)\s*(\d+(?:\.\d+)?)\s*)?(?:/?\s*(\+)\s*(\d+(?:\.\d+)?)\s*)?$")
 _PAN = ("pan", "fines", "bottom", "receiver")
+_PAN_LABEL = re.compile(r"^((bottom\s*)?pan|tray|receiver|fines|bottom)\s*(\(.*\))?$|^<\s*\d+(\.\d+)?\s*(µm|um|μm|mm)?$")
+_MESH_LABEL = re.compile(r"^#\s*(\d+)$")
+_UNIT_CELL = re.compile(r"^(\d+(?:\.\d+)?)\s*(µm|um|μm|mm|microns?)$", re.I)
+
+
+def _is_pan(label) -> bool:
+    """A pan row's label: pan, bottom pan, tray, receiver, fines, 'pan (...)' or '<x'."""
+    return bool(_PAN_LABEL.match(str(label).strip().lower()))
 
 
 def _parse_cut_label(label, to_um):
@@ -1682,6 +1864,9 @@ def _sieve_units(header, mesh, src, notes):
     """(function number -> um, description) for the sieve column, from `mesh` or its header. A
     length unit in the header wins over the word 'mesh' ("Mesh size (um)" is openings in um)."""
     h = (header or "").lower()
+    if re.search(r"mesh", h) and re.search(r"(per|/)\s*(cm|centimet)", h):
+        raise ImportError_(f"{src}: the sieve column gives mesh per cm; only ASTM E11 mesh numbers (per inch) "
+                           "or openings (um, mm) are read: give the openings in um")
     if mesh is True:
         notes.append("sieve column read as ASTM E11 mesh numbers (mesh=True)")
         return mesh_to_um, "mesh"
@@ -1758,20 +1943,37 @@ def read_sieve(path=None, *, rows=None, mesh=None, pan_lower_um=None, sheet=None
                 header = cells
                 break
         body_rows, body_lines, total_cells = [], [], None
+        cell_units = {}
         start = (hdr_i + 1) if hdr_i is not None else 0
         for li, r in enumerate(raw[start:], start + 1):
             if _blank(r):
                 if body_rows:
+                    # a blank line before the pan or total row: those rows still belong to the table
+                    nxt = next((x for x in raw[li:] if not _blank(x)), None)
+                    lab = "" if nxt is None or nxt[0] is None else str(nxt[0]).strip()
+                    if nxt is not None and (_is_pan(lab) or lab.lower() in _TOTAL):
+                        notes.append(f"line {li}: a blank line before the {'pan' if _is_pan(lab) else 'total'} row; "
+                                     "skipped")
+                        continue
                     break
                 continue
             first = r[0]
             fs = "" if first is None else str(first).strip()
             rest = list(r[1:])
-            first_ok = (_cell_number(fs, delim)[0] is not None or fs.lower() in _PAN
-                        or bool(re.match(r"^[+-]\s*\d", fs)))
+            mu = _UNIT_CELL.match(fs)
+            if mu:
+                cell_units.setdefault(mu.group(2).lower().replace("μ", "µ").replace("µm", "um")
+                                      .replace("microns", "um").replace("micron", "um"), []).append(li)
+                fs = mu.group(1)
+            first_ok = (_cell_number(fs, delim)[0] is not None or _is_pan(fs)
+                        or bool(re.match(r"^[+-]\s*\d", fs)) or bool(_MESH_LABEL.match(fs)))
             if not first_ok:
                 if body_rows and fs.lower() in _TOTAL:
                     total_cells = rest
+                elif body_rows and any(_cell_number(c, delim)[0] is not None for c in rest):
+                    raise ImportError_(f"{path}, line {li}: an amount on a row whose label is not a sieve, a cut "
+                                       "('-a/+b'), a pan ('pan', 'bottom pan', 'tray', 'receiver', '<x') or a total; "
+                                       "it would be left out: give the sieve or name the row")
                 if body_rows:
                     break
                 continue
@@ -1781,6 +1983,18 @@ def read_sieve(path=None, *, rows=None, mesh=None, pan_lower_um=None, sheet=None
             body_lines.append(li)
         if not body_rows:
             raise ImportError_(f"{path}: no rows of 'sieve, amount retained' found")
+        if cell_units:
+            n_sieve = sum(1 for r in body_rows if not _is_pan(r[0]))
+            u = next(iter(cell_units))
+            if len(cell_units) > 1 or len(cell_units[u]) != n_sieve:
+                raise ImportError_(f"{path}: a unit is written in some sieve cells but not the same in every row; "
+                                   "write the unit once, in the header")
+            if hdr_i is not None and header and header[0]:
+                hu = _unit_factor(header[0])
+                if hu is not None and hu != _unit_factor(u):
+                    raise ImportError_(f"{path}: the sieve cells say {u} but the header another unit")
+                header[0] = f"{header[0]} ({u})" if hu is None else header[0]
+            notes.append(f"the unit {u} is written in every sieve cell: read as the column's unit")
         if hdr_i is None:
             if max(len(r) for r in body_rows) != 2:
                 raise ImportError_(f"{path}: no header naming the sieve and amount columns, and more than two "
@@ -1829,7 +2043,7 @@ def read_sieve(path=None, *, rows=None, mesh=None, pan_lower_um=None, sheet=None
             # passing, recomputed below, so the row is skipped
             keep_rows = []
             for r, li in zip(body_rows, body_lines):
-                if str(r[0]).strip().lower() in _PAN and all(amount_of(r, j, li) is None for j in cols):
+                if _is_pan(r[0]) and all(amount_of(r, j, li) is None for j in cols):
                     notes.append(f"line {li}: the pan row is blank; skipped (in a "
                                  + ("passing" if kind == "passing" else "cumulative")
                                  + " column the pan is worked out from the finest sieve)")
@@ -1875,8 +2089,9 @@ def read_sieve(path=None, *, rows=None, mesh=None, pan_lower_um=None, sheet=None
             elif kind == "cum_retained":
                 # a bare cumulative column: percent only when it ends at 100 (the pan, else the total,
                 # else the last row); a pan or total row of another value is the sample's mass
-                pan = [w for lab, w in zip(labels, amount) if str(lab).strip().lower() in _PAN]
-                end = pan[-1] if pan else (total if total is not None else float(amount[-1]))
+                pan = [w for lab, w in zip(labels, amount) if _is_pan(lab)]
+                # the finest sieve's value (the largest): the table may list the finest sieve first
+                end = pan[-1] if pan else (total if total is not None else float(np.nanmax(amount)))
                 if float(np.nanmin(amount)) >= 0 and abs(end - 100.0) <= 0.5:
                     notes.append(f"warning: amount column {_show(amount_header)!r} taken as percent: the header names "
                                  "no unit (it ends at 100; if the values are grams, name the unit)")
@@ -1905,12 +2120,20 @@ def read_sieve(path=None, *, rows=None, mesh=None, pan_lower_um=None, sheet=None
                         "cum_retained_mass": "cumulative mass retained",
                         "passing": "percent passing"}[kind])
         sieve_header = header[0]
+        # a percent passing column beside the amounts retained: what passed the finest sieve
+        pass_last = None
+        if kind == "retained" and "passing" in roles and _PERCENT.search(header[roles["passing"][0]].lower()):
+            pv = [_cell_number(r[roles["passing"][0]], delim)[0] if roles["passing"][0] < len(r) else None
+                  for r in body_rows if not _is_pan(r[0])]
+            pv = [v for v in pv if v is not None]
+            pass_last = (min(pv), header[roles["passing"][0]]) if pv else None
     else:
         labels = [str(r[0]).strip() if not isinstance(r[0], (int, float)) else r[0] for r in rows]
         lines = list(range(1, len(rows) + 1))
         amount = np.array([float(r[1]) for r in rows], float)
         kind = "retained"
         sieve_header = ""
+        amount_header, pass_last = "", None
         if mesh is None:
             mesh = False
     to_um, _ = _sieve_units(sieve_header, mesh, src, notes)
@@ -1920,12 +2143,14 @@ def read_sieve(path=None, *, rows=None, mesh=None, pan_lower_um=None, sheet=None
         if not math.isfinite(w) or w < 0:
             raise ImportError_(f"{src}, line {li}: the amount must be a non-negative number")
         s_ = str(lab).strip().lower()
-        if s_ in _PAN:
+        if _is_pan(s_):
             pans.append(w)
             continue
         v = float(lab) if isinstance(lab, (int, float)) else _cell_number(s_, ";")[0]
         try:
-            if v is not None and not s_.startswith(("+", "-")):
+            if _MESH_LABEL.match(s_):
+                plain.append((mesh_to_um(float(_MESH_LABEL.match(s_).group(1))), w, str(lab)))
+            elif v is not None and not s_.startswith(("+", "-")):
                 if v == 0:
                     pans.append(w)
                 else:
@@ -1941,6 +2166,35 @@ def read_sieve(path=None, *, rows=None, mesh=None, pan_lower_um=None, sheet=None
         raise ImportError_(f"{src}: more than one pan row")
     if kind != "retained" and not plain:
         raise ImportError_(f"{src}: cumulative or passing amounts need one sieve size per row, not cut labels")
+    pct = bool(_PERCENT.search(amount_header.lower()))
+    if kind == "retained" and pct and plain and not cuts:
+        t = sum(w for _, w, _ in plain) + sum(pans)
+        if t > 100 + DIFF_SUM_TOL:
+            # a percent retained column summing far above 100: cumulative, when it rises steadily
+            # from the top sieve down (oversize), else neither
+            c = np.array([w for _, w, _ in sorted(plain, key=lambda x: -x[0])], float)
+            if np.all(np.diff(c) >= -1e-9) and c[-1] <= 100.5:
+                kind = "cum_retained"
+                notes.append(f"warning: amount column {_show(amount_header)!r} sums to {t:.4g} % and rises steadily "
+                             "from the top sieve down: read as cumulative percent retained (oversize); if it is the "
+                             "amount on each sieve, the file is wrong")
+                pans = []
+            else:
+                raise ImportError_(f"{src}: the percent retained column {_show(amount_header)!r} sums to {t:.4g} %, "
+                                   f"more than 100 + {DIFF_SUM_TOL:g}, and does not rise steadily from the top sieve "
+                                   "down: it is neither the amount on each sieve nor a cumulative; check the column")
+    if kind == "retained":
+        # the amounts must account for the whole sample: nothing left out (a pan not given)
+        t = sum(w for _, w, _ in plain) + sum(c[2] for c in cuts) + sum(pans)
+        if total is not None and t < total * (1 - 0.005) - 1e-9:
+            raise ImportError_(f"{src}: the amounts retained sum to {t:g}, {total - t:g} short of the total row's "
+                               f"{total:g}: {total - t:g} is missing (a pan or a sieve not given); add the row it is on")
+        if total is None and pct and t < 100 - 0.5:
+            raise ImportError_(f"{src}: the percents retained sum to {t:g} %: {100 - t:g} % is missing (a pan or a "
+                               "sieve not given); add the row it is on")
+        if pass_last is not None and not pans and pass_last[0] > 0.5:
+            raise ImportError_(f"{src}: {pass_last[0]:g} % passed the finest sieve (column {_show(pass_last[1])!r}) "
+                               f"but no pan row holds it: {pass_last[0]:g} % of the sample is missing; add a pan row")
     if kind == "cum_retained_mass":
         ops = sorted(plain, key=lambda t: -t[0])
         c = np.array([t[1] for t in ops], float)
@@ -2003,6 +2257,7 @@ def read_sieve(path=None, *, rows=None, mesh=None, pan_lower_um=None, sheet=None
         raise ImportError_(f"{src}: no amount retained on any sieve")
     if np.sum(np.isnan(lo)) > 1:
         raise ImportError_(f"{src}: more than one class without a lower sieve (pan)")
+    no_lower = np.isnan(lo) & (w > 0)       # a pan, or a cut such as '-325' with no lower sieve
     for i, c in enumerate(classes):
         if np.isnan(hi[i]):
             hi[i] = lo[i] * math.sqrt(2)
@@ -2021,6 +2276,8 @@ def read_sieve(path=None, *, rows=None, mesh=None, pan_lower_um=None, sheet=None
                  "geometric mean of its edges")
     keep = w > 0
     sd = from_edges(lo[keep], hi[keep], w[keep], "volume", source=src, format="sieve", notes=notes)
+    if np.any(no_lower):                    # its material lies below that sieve, size not known
+        sd.below_um = float(hi[no_lower][0])
     sd.meta["classes"] = ", ".join(f"{_show(c[3])} {c[2]:g}" for c in classes)
     return sd
 
@@ -2090,6 +2347,354 @@ def read_diameters(path, *, column=None, sheet=None, unit_um=None) -> SizeData:
 
 
 # ---------------------------------------------------------------------------------------------
+# Plain size files: one exact header, numbers only, no guessing
+PLAIN_HEADERS = {
+    ("lower_um", "upper_um", "volume_percent"): "channels",
+    ("size_um", "cum_volume_percent_under"): "cumulative",
+    ("diameter_um",): "diameters",
+    ("lower_um", "upper_um", "weight_percent"): "sieve",
+    ("center_um", "volume_percent"): "centres",
+}
+PLAIN_SUM_TOL = 0.5      # percent: shares sum to 100, and a cumulative ends at 100, within this
+
+
+PLAIN_SIZE_MIN_UM, PLAIN_SIZE_MAX_UM = 1e-4, 1e6   # sizes a plain file may give (0.1 nm to 1 m)
+_UTF16_BOMS = (b"\xff\xfe", b"\xfe\xff")
+
+
+def _plain_raw(path) -> bytes:
+    _check_size(path)
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except OSError as exc:
+        raise ImportError_(f"{path}: cannot open ({exc.strerror or exc})") from None
+
+
+def _plain_lines(path):
+    """The file's lines as UTF-8 text (a byte-order mark is allowed), or an error naming the line."""
+    raw = _plain_raw(path)
+    if raw.startswith(_UTF16_BOMS):
+        raise ImportError_(f"{path}: plain size files are UTF-8; this one is UTF-16 (save it as UTF-8)")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        line = raw[:exc.start].count(b"\n") + 1
+        raise ImportError_(f"{path}, line {line}: not UTF-8 text; plain size files are UTF-8 (save it as UTF-8)") from None
+    return text.splitlines()
+
+
+def _plain_key(ln, drop_trailing_commas=False):
+    t = ln.strip().lower()
+    if drop_trailing_commas:
+        t = t.rstrip(", \t")
+    return tuple(c.strip() for c in t.split(","))
+
+
+def _first_header_line(lines):
+    for i, ln in enumerate(lines):
+        if ln.strip() and not ln.lstrip().startswith("#"):
+            return i
+    return None
+
+
+def _plain_header(lines, path=""):
+    """(line index, layout) of the header: the first line that is not blank or a '#' comment,
+    when it is exactly one of PLAIN_HEADERS (letter case and spaces around the names aside); a
+    header that is one only once trailing commas are dropped is an error; else (i, None)."""
+    i = _first_header_line(lines)
+    if i is None:
+        return None, None
+    layout = PLAIN_HEADERS.get(_plain_key(lines[i]))
+    if layout is None:
+        names = _plain_key(lines[i], True)
+        if names in PLAIN_HEADERS:
+            raise ImportError_(f"{path}, line {i + 1}: the header has {len(lines[i].split(','))} columns (a trailing "
+                               f"comma); the plain header {','.join(names)} has exactly {len(names)}")
+    return i, layout
+
+
+def _is_plain(path):
+    """Whether the file is meant as a plain size file: decoded leniently just to look (UTF-8
+    with replacement, or UTF-16 by its byte-order mark), its first line that is not blank or a
+    comment is one of the five headers once trimmed, lower-cased and stripped of trailing
+    commas. Such a file is read only by read_plain."""
+    try:
+        raw = _plain_raw(path)
+    except ImportError_:
+        return False
+    text = raw.decode("utf-16", errors="replace") if raw.startswith(_UTF16_BOMS) else \
+        raw.decode("utf-8-sig", errors="replace")
+    lines = text.splitlines()
+    i = _first_header_line(lines)
+    return i is not None and _plain_key(lines[i], True) in PLAIN_HEADERS
+
+
+def _plain_size(path, li, x, what="a size"):
+    if not PLAIN_SIZE_MIN_UM <= x <= PLAIN_SIZE_MAX_UM:
+        raise ImportError_(f"{path}, line {li}: {what} of {x:g} um is outside {PLAIN_SIZE_MIN_UM:g} to "
+                           f"{PLAIN_SIZE_MAX_UM:g} um")
+
+
+def read_plain(path) -> SizeData:
+    """A plain size file (README, 'Plain size files'): UTF-8, '#' comment lines allowed above
+    one of the PLAIN_HEADERS, then only lines of as many numbers (decimal point, comma
+    separated); blank lines only at the end. Nothing is guessed: any deviation is an error
+    naming the line.
+      lower_um,upper_um,volume_percent    channels (0 < lower < upper), no overlap, sum 100
+      size_um,cum_volume_percent_under    sizes rising, the cumulative not falling, ending at 100;
+                                          the first value lies below the smallest size
+      diameter_um                         one measured particle per line (number basis)
+      lower_um,upper_um,weight_percent    sieve cuts, lower 0 for the pan (its lower edge taken as
+                                          half its upper, as for a sieve analysis), sum 100
+      center_um,volume_percent            channel centres, rising, at least two, sum 100; read as
+                                          a table's centres are (where edges are needed they come
+                                          from centre_edges: halfway between centres in log size,
+                                          the outer ones half a step out)
+    The layout read is kept in meta["plain layout"], so write_plain writes the same one.
+    """
+    lines = _plain_lines(path)
+    h, layout = _plain_header(lines, path)
+    if h is None:
+        raise ImportError_(f"{path}: no header line; a plain size file needs one of "
+                           + ", ".join(",".join(k) for k in PLAIN_HEADERS))
+    if layout is None:
+        raise ImportError_(f"{path}, line {h + 1}: not a plain size file header; expected exactly one of "
+                           + ", ".join(",".join(k) for k in PLAIN_HEADERS))
+    names = next(k for k, v in PLAIN_HEADERS.items() if v == layout)
+    n = len(names)
+    end = len(lines)
+    while end > h + 1 and not lines[end - 1].strip():
+        end -= 1
+    _check_shape(path, n_rows=end - h - 1)        # the cap counts lines of numbers, not comments
+    rows = []
+    for li in range(h + 1, end):
+        cells = lines[li].split(",")
+        if not lines[li].strip():
+            raise ImportError_(f"{path}, line {li + 1}: a blank line inside the numbers (only the end of the "
+                               "file may be blank)")
+        if len(cells) != n:
+            raise ImportError_(f"{path}, line {li + 1}: {len(cells)} fields; the header {','.join(names)} "
+                               f"needs {n} numbers separated by commas")
+        vals = []
+        for j, c in enumerate(cells):
+            c = c.strip()
+            if not _NUM.match(c):
+                raise ImportError_(f"{path}, line {li + 1}: field {j + 1} is not a number with a decimal point")
+            vals.append(float(c))
+        if not all(math.isfinite(v) for v in vals):
+            raise ImportError_(f"{path}, line {li + 1}: a number is not finite")
+        rows.append((li + 1, vals))
+    if not rows or (layout in ("cumulative", "centres") and len(rows) < 2):
+        raise ImportError_(f"{path}: no numbers below the header" if not rows else
+                           f"{path}: a {'cumulative' if layout == 'cumulative' else 'list of channel centres'} "
+                           "needs at least two sizes")
+    notes = [f"plain size file: {','.join(names)}, {len(rows)} lines of numbers; nothing guessed"]
+    meta = {"plain layout": ",".join(names)}
+    if layout == "centres":
+        prev = None
+        for li, (sz, q) in rows:
+            if sz <= 0:
+                raise ImportError_(f"{path}, line {li}: a size must be above 0")
+            _plain_size(path, li, sz)
+            if q < 0:
+                raise ImportError_(f"{path}, line {li}: a percent must not be negative")
+            if prev is not None and sz <= prev:
+                raise ImportError_(f"{path}, line {li}: the size does not rise from the line above")
+            prev = sz
+        total = sum(r[1][1] for r in rows)
+        if abs(total - 100) > PLAIN_SUM_TOL:
+            raise ImportError_(f"{path}: the percents sum to {total:g}, not 100 (within {PLAIN_SUM_TOL:g})")
+        if total <= 0:
+            raise ImportError_(f"{path}: the percents are all 0")
+        notes.append("sizes are channel centres, as given")
+        return SizeData("distribution", "volume", path, "plain", sizes_um=[r[1][0] for r in rows],
+                        share=[r[1][1] for r in rows], channel_sizes="centres", notes=notes, meta=meta)
+    if layout == "diameters":
+        for li, (d,) in rows:
+            if d <= 0:
+                raise ImportError_(f"{path}, line {li}: a diameter must be above 0")
+            _plain_size(path, li, d, "a diameter")
+        notes.append("number basis, one line per particle")
+        return SizeData("diameters", "number", path, "plain", diameters_um=[d for _, (d,) in rows], notes=notes,
+                        meta=meta)
+    if layout == "cumulative":
+        prev = None
+        for li, (sz, q) in rows:
+            if sz <= 0:
+                raise ImportError_(f"{path}, line {li}: a size must be above 0")
+            _plain_size(path, li, sz)
+            if not 0 <= q <= 100 + PLAIN_SUM_TOL:
+                raise ImportError_(f"{path}, line {li}: a cumulative percent must lie within 0 to 100")
+            if prev is not None and sz <= prev[0]:
+                raise ImportError_(f"{path}, line {li}: the size does not rise from the line above")
+            if prev is not None and q < prev[1]:
+                raise ImportError_(f"{path}, line {li}: the cumulative falls from the line above")
+            prev = (sz, q)
+        if abs(rows[-1][1][1] - 100) > PLAIN_SUM_TOL:
+            raise ImportError_(f"{path}, line {rows[-1][0]}: the cumulative ends at {rows[-1][1][1]:g} %, not 100 "
+                               f"(within {PLAIN_SUM_TOL:g})")
+        e = np.array([r[1][0] for r in rows])
+        lo, hi, q = channels_from_cumulative(e, np.array([r[1][1] for r in rows]), source=path, notes=notes)
+        return _mark_below(from_edges(lo, hi, q, "volume", source=path, format="plain", notes=notes, meta=meta), e)
+    pan = None
+    for li, (a, b, q) in rows:
+        if a == 0 and layout == "sieve":
+            if pan is not None:
+                raise ImportError_(f"{path}, line {li}: a second pan (lower 0); a sieve analysis has one")
+            pan = li
+        elif a <= 0:
+            raise ImportError_(f"{path}, line {li}: the lower edge must be above 0"
+                               + (" (lower 0 marks the pan of a weight_percent file)" if layout == "channels" else ""))
+        if a != 0 or layout != "sieve":
+            _plain_size(path, li, a, "a lower edge")
+        _plain_size(path, li, b, "an upper edge")
+        if not b > a:
+            raise ImportError_(f"{path}, line {li}: the upper edge must be above the lower edge")
+        if q < 0:
+            raise ImportError_(f"{path}, line {li}: a percent must not be negative")
+    order = sorted(rows, key=lambda r: r[1][0])
+    for (l1, (a1, b1, _)), (l2, (a2, b2, _)) in zip(order, order[1:]):
+        if a2 < b1 * (1 - 1e-12):
+            raise ImportError_(f"{path}: the channels on lines {l1} and {l2} overlap")
+    total = sum(r[1][2] for r in rows)
+    if abs(total - 100) > PLAIN_SUM_TOL:
+        raise ImportError_(f"{path}: the percents sum to {total:g}, not 100 (within {PLAIN_SUM_TOL:g})")
+    lo = np.array([r[1][0] for r in rows])
+    hi = np.array([r[1][1] for r in rows])
+    q = np.array([r[1][2] for r in rows])
+    if pan is not None:
+        k = [r[0] for r in rows].index(pan)
+        lo[k] = hi[k] / 2
+        notes.append(f"line {pan}: the pan (below {hi[k]:g} um); lower edge {lo[k]:.4g} um, half its upper edge "
+                     "(assumed); the size of the pan's material is not known")
+    if layout == "sieve":
+        notes.append("weight percent taken as volume (one material)")
+    sd = from_edges(lo, hi, q, "volume", source=path, format="plain", notes=notes, meta=meta)
+    if pan is not None and q[[r[0] for r in rows].index(pan)] > 0:
+        sd.below_um = float(hi[[r[0] for r in rows].index(pan)])
+    return sd
+
+
+def _plain_number(x) -> str:
+    return repr(float(x))
+
+
+def _plain_body(sd: SizeData):
+    """(header, lines of numbers) for `sd` in the plain layout write_plain chooses."""
+    read_as = sd.meta.get("plain layout") if sd.format == "plain" else None
+    if sd.kind == "diameters":
+        return "diameter_um", [_plain_number(d) for d in sd.diameters_um]
+    if sd.basis != "volume":
+        raise ImportError_(f"{sd.source}: this is a number-basis distribution (a share of the particle count in "
+                           "each channel); plain size files hold volume percent or measured diameters, so it "
+                           "cannot be written as one. Export the instrument's volume distribution instead")
+    if np.all(~np.isfinite(sd.lower_um)) and np.all(~np.isfinite(sd.upper_um)):
+        o = np.argsort(sd.sizes_um, kind="stable")
+        return "center_um,volume_percent", [f"{_plain_number(c)},{_plain_number(q * 100.0)}"
+                                            for c, q in zip(sd.sizes_um[o], sd.share[o])]
+    if np.any(~np.isfinite(sd.lower_um)) or np.any(~np.isfinite(sd.upper_um)):
+        raise ImportError_(f"{sd.source}: some channels have edges and some only a centre; a plain size file "
+                           "holds one or the other. Write the file by hand (README, 'Plain size files')")
+    o = np.lexsort((sd.upper_um, sd.lower_um))
+    lo, hi, q = sd.lower_um[o], sd.upper_um[o], sd.share[o] * 100.0
+    contiguous = bool(np.all(np.abs(hi[:-1] - lo[1:]) <= 1e-9 * hi[:-1]))
+    below = sd.below_um is not None and abs(hi[0] - sd.below_um) <= 1e-9 * hi[0]
+    if sd.format == "sieve" or read_as == "lower_um,upper_um,weight_percent":
+        return "lower_um,upper_um,weight_percent", [
+            ",".join(_plain_number(x) for x in (0.0 if (below and k == 0) else a, b, c))
+            for k, (a, b, c) in enumerate(zip(lo, hi, q))]
+    if contiguous and (below or read_as == "size_um,cum_volume_percent_under"):
+        cum = np.minimum(np.cumsum(q), 100.0)       # never above 100, so a plateau stays flat
+        cum[-1] = 100.0
+        rows = [] if below else [f"{_plain_number(lo[0])},0.0"]
+        return "size_um,cum_volume_percent_under", rows + [f"{_plain_number(e)},{_plain_number(c)}"
+                                                           for e, c in zip(hi, cum)]
+    return "lower_um,upper_um,volume_percent", [",".join(_plain_number(x) for x in (a, b, c))
+                                                for a, b, c in zip(lo, hi, q)]
+
+
+def _plain_difference(a: SizeData, b: SizeData) -> str:
+    """'' when reading back the plain file gave the same reading, else what differs."""
+    def close(x, y, atol=0.0):
+        x, y = np.asarray(x, float), np.asarray(y, float)
+        return x.shape == y.shape and bool(np.all((np.isnan(x) & np.isnan(y)) |
+                                                  (np.abs(x - y) <= 1e-9 * np.abs(x) + atol)))
+    if a.kind != b.kind:
+        return "reading it back gives another kind of size data"
+    if a.kind == "diameters":
+        return "" if close(a.diameters_um, b.diameters_um) else "reading it back gives other diameters"
+    def order(sd):
+        return np.lexsort((sd.upper_um, sd.lower_um, sd.sizes_um))
+    oa, ob = order(a), order(b)
+    if len(oa) != len(ob):
+        return f"reading it back gives {len(ob)} channels, not {len(oa)}"
+    for name in ("sizes_um", "lower_um", "upper_um"):
+        if not close(getattr(a, name)[oa], getattr(b, name)[ob]):
+            return "reading it back gives other channel sizes"
+    if not close(a.share[oa], b.share[ob], atol=1e-9):
+        return "reading it back gives other channel shares"
+    if (a.below_um is None) != (b.below_um is None) or (a.below_um is not None and not close(a.below_um, b.below_um)):
+        return "reading it back changes the material placed below the smallest size"
+    pa, pb = a.as_read_percentiles(), b.as_read_percentiles()
+    if any(pa[k][1] != pb[k][1] or not close(pa[k][0], pb[k][0]) for k in pa):
+        return "reading it back gives another d10/d50/d90"
+    return ""
+
+
+def write_plain(sd: SizeData, path) -> str:
+    """Write `sd` as a plain size file (see read_plain) and return the header written, after
+    proving it: the file is written to a temporary file in the target's folder, read back with
+    read_plain and compared with `sd` (channels, shares, material below the smallest size and
+    the d10/d50/d90); only then is it moved into place. Any refusal or difference is an
+    ImportError_ saying the file cannot be written as a plain size file and why, and nothing is
+    left behind. An existing file is never overwritten; a name ending in .xlsx/.xlsm/.xls is
+    refused (a plain file is text).
+    Layouts: a plain reading in the layout it was read in (meta["plain layout"]); a sieve table
+    as lower_um,upper_um,weight_percent (the pan, or a finest cut with no lower sieve, with lower
+    0); channels given only as centres as center_um,volume_percent; a distribution with material
+    below its smallest size (below_um) as size_um,cum_volume_percent_under; other distributions
+    as lower_um,upper_um,volume_percent; measured diameters as diameter_um. Notes of the reading
+    that say '(assumed)' (an upper edge above the coarsest sieve, ...) become comment lines.
+    Refused: number-basis distributions (no plain layout holds them)."""
+    import tempfile
+    path = os.fspath(path)
+    if not path.strip():
+        raise ImportError_("no file name given for the plain size file")
+    if os.path.splitext(path)[1].lower() in (".xlsx", ".xlsm", ".xls"):
+        raise ImportError_(f"{path}: a plain size file is text, not an Excel workbook; give a name ending in .csv")
+    if os.path.exists(path):
+        raise ImportError_(f"{path} already exists; not overwritten")
+    header, body = _plain_body(sd)
+    lines = ["# plain size file written by particula from a " + (sd.format or "size") + " reading;",
+             "# check it against the instrument's own report before use"]
+    lines += ["# assumed when read: " + " ".join(str(n).split()) for n in sd.notes if "assumed" in str(n)]
+    lines += [header] + body
+    fd, tmp = tempfile.mkstemp(prefix=".plain-", suffix=".csv", dir=os.path.dirname(os.path.abspath(path)))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(lines) + "\n")
+        try:
+            back = read_plain(tmp)
+        except ImportError_ as exc:
+            why = str(exc)
+            why = why[len(tmp):].lstrip(",: ") if why.startswith(tmp) else why
+            raise ImportError_(f"{path}: cannot be written as a plain size file: the plain reader refuses what "
+                               f"would be written ({why})") from None
+        diff = _plain_difference(sd, back)
+        if diff:
+            raise ImportError_(f"{path}: cannot be written as a plain size file: {diff}")
+        if os.path.exists(path):
+            raise ImportError_(f"{path} already exists; not overwritten")
+        os.rename(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None and os.path.exists(tmp):
+            os.remove(tmp)
+    return header
+
+
+# ---------------------------------------------------------------------------------------------
 # Detection and the one entry point
 def _header_cells(rows):
     """The header row: the row with the most cells that name a column (size, sieve, percent...),
@@ -2130,6 +2735,8 @@ def detect_format(path, sheet=None) -> tuple[str, str]:
     """(format, why). Instrument files by their own markers; tables by their header row. For a
     workbook: the sheet given, else the first sheet that holds numbers (as the readers do)."""
     ext = os.path.splitext(path)[1].lower()
+    if ext not in (".xlsx", ".xlsm", ".xls") and _is_plain(path):
+        return "plain", "a plain size file: its header line is one of the plain layouts"
     if ext in (".xlsx", ".xlsm"):
         sheets = _excel_sheets(path, sheet)
         _, rows, _ = _choose_sheet(path, sheets, sheet)
@@ -2154,7 +2761,9 @@ def detect_format(path, sheet=None) -> tuple[str, str]:
         if re.search(r"mesh|sieve|aperture|opening|screen", first) or \
                 any(re.search(r"retained", h.lower()) for h in header):
             return "sieve", "the header row names a sieve or retained column"
-        if not any(_classify(h) in ("diff", "cum", "cum_over") for h in header if h) \
+        # a file with any share-like column (q3, a differential per log size too) is never a
+        # list of diameters
+        if not any(_classify(h) in ("diff", "cum", "cum_over", "q_ambiguous", "dlog") for h in header if h) \
                 and any(_has(h.lower(), "diam", "ecd", "feret") for h in header):
             return "diameters", "a diameter column and no percentage column"
     blk = _numeric_block(rows, delim, path, diameters=True)
@@ -2164,6 +2773,14 @@ def detect_format(path, sheet=None) -> tuple[str, str]:
 
 
 SUBMICRON_WARN = 0.05
+
+
+def standing_warning(fmt) -> str:
+    """The note every reading of a layout worked out from headers and numbers carries (GUESSED)."""
+    shown = "ls230, not yet checked against a real export" if fmt == "ls230" else fmt
+    return (f"warning: the layout of this file was worked out from its headers and numbers (format {shown}); "
+            "compare the d10/d50/d90 above with the instrument's own report, or rewrite the file as a plain "
+            "size file (README, 'Plain size files')")
 
 
 def _submicron_check(sd: SizeData):
@@ -2188,6 +2805,7 @@ def read(path, format="auto", **options) -> SizeData:
     if not os.path.isfile(path):
         raise ImportError_(f"{path}: no such file")
     why = "as given"
+    auto = format == "auto"
     if format == "auto":
         try:
             format, why = detect_format(path, options.get("sheet"))
@@ -2195,7 +2813,7 @@ def read(path, format="auto", **options) -> SizeData:
             raise ImportError_(f"{path}: could not be read ({type(exc).__name__})") from None
     if format not in FORMATS:
         raise ImportError_(f"unknown format {format!r}; use one of {', '.join(FORMATS)}")
-    allowed = {"sald_dat": {"basis"}, "sald_csv": {"basis"}, "sald_xlsx": {"basis", "sheet"},
+    allowed = {"plain": set(), "sald_dat": {"basis"}, "sald_csv": {"basis"}, "sald_xlsx": {"basis", "sheet"},
                "ls230": {"basis", "sheet"},
                "table": {"basis", "columns", "sizes", "edge_side", "sheet"},
                "sieve": {"mesh", "pan_lower_um", "sheet", "weight_column"}, "diameters": {"column", "sheet", "unit_um"}}[format]
@@ -2203,14 +2821,61 @@ def read(path, format="auto", **options) -> SizeData:
     bad = set(opts) - allowed
     if bad:
         raise ImportError_(f"options {sorted(bad)} do not apply to format {format!r} (it takes {sorted(allowed)})")
-    reader = {"sald_dat": read_sald_dat, "sald_csv": read_sald_csv, "sald_xlsx": read_sald_xlsx,
+    reader = {"plain": read_plain, "sald_dat": read_sald_dat, "sald_csv": read_sald_csv, "sald_xlsx": read_sald_xlsx,
               "ls230": read_ls230,
               "table": read_table, "sieve": read_sieve, "diameters": read_diameters}[format]
     try:
         sd = reader(path, **opts)
     except (csv.Error, UnicodeError, zipfile.BadZipFile, EOFError, OSError) as exc:
         raise ImportError_(f"{path}: could not be read as {format} ({type(exc).__name__})") from None
+    except ImportError_ as exc:
+        # a workbook read with no sheet given: the first sheet that holds a table (C7)
+        if not (auto and options.get("sheet") is None and _no_table(exc)
+                and os.path.splitext(path)[1].lower() in (".xlsx", ".xlsm")):
+            raise
+        return _read_other_sheets(path, options, exc)
     sd.notes.insert(0, f"format {format} ({why})")
-    if format in ("sald_dat", "sald_csv", "sald_xlsx", "ls230", "table"):
+    if sd.format in ("sald_dat", "sald_csv", "sald_xlsx", "ls230", "table", "plain"):
         _submicron_check(sd)
+    if sd.format in GUESSED:
+        sd.notes.append(standing_warning(sd.format))
     return sd
+
+
+_NO_TABLE = ("no block of numeric rows", "only one numeric row", "no numbers found", "no rows of 'sieve",
+             "no size column found", "no percentage column")
+
+
+def _no_table(exc) -> bool:
+    return any(m in str(exc) for m in _NO_TABLE)
+
+
+def _read_other_sheets(path, options, first_exc):
+    """A workbook read with no sheet given whose first sheet with numbers holds no table: the
+    next sheet that does, read in format auto, with a note naming the sheet read and those passed
+    over. A sheet whose table is refused for another reason gives that error; with no table on
+    any sheet, an error naming every sheet."""
+    sheets = _excel_sheets(path)
+    names = [t for t, _, _ in sheets]
+    _, rows0, _ = _choose_sheet(path, sheets)
+    tried = next((t for t, r, _ in sheets if r is rows0), names[0])
+    why = {tried: str(first_exc).replace(path, "").lstrip(":, ")}
+    for t in names[names.index(tried) + 1:]:
+        if next(r for n, r, _ in sheets if n == t) is None:
+            continue                      # over a cap: skipped, as for the sheet choice
+        try:
+            sd = read(path, sheet=t, **{k: v for k, v in options.items() if k != "sheet"})
+        except ImportError_ as exc:
+            if not _no_table(exc):
+                raise ImportError_(f"{path}: sheet {_show(t)!r} (sheets passed over: "
+                                   + ", ".join(repr(_show(k)) for k in why) + "): "
+                                   + str(exc).replace(path, "").lstrip(":, ")) from None
+            why[t] = str(exc).replace(path, "").lstrip(":, ")
+            continue
+        sd.notes = [n for n in sd.notes if n not in (f"read sheet {_show(t)!r}", f"read sheet {_show(t)!r}, as given")]
+        sd.notes.insert(1, f"read sheet {_show(t)!r}, the first of the workbook's {len(names)} sheets that holds a "
+                           "table; passed over: " + "; ".join(f"{_show(k)!r} ({_show(v)})" for k, v in why.items()))
+        return sd
+    raise ImportError_(f"{path}: no sheet holds a table that can be read: " + "; ".join(
+        f"{_show(k)!r}: {v}" for k, v in why.items())
+        + (f"; not read: {[_show(n) for n in names if n not in why]}" if any(n not in why for n in names) else ""))

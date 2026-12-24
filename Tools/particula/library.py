@@ -284,10 +284,11 @@ class Library:
         for n in self.names():
             try:
                 p = self.get(n)
-                pc = p.size.volume_percentiles()
+                pc = p.size.as_read_percentiles()
                 out.append({"name": p.name, "material": p.material, "density_g_cm3": p.density_g_cm3,
-                            "kind": p.size.kind, "basis": p.size.basis, "d10_um": pc[10],
-                            "d50_um": pc[50], "d90_um": pc[90], "size_source": p.size_source,
+                            "kind": p.size.kind, "basis": p.size.basis, "d10_um": pc[10][0],
+                            "d50_um": pc[50][0], "d90_um": pc[90][0], "percentiles": p.size.percentiles_text(),
+                            "size_source": p.size_source,
                             "date": p.date, "problem": None})
             except (ValueError, OSError, TypeError, KeyError, AttributeError, RecursionError) as exc:
                 # one broken entry must not stop the check of the others
@@ -353,10 +354,8 @@ class Library:
             for (s_, _), (t, _) in zip(companions, moves[1:-1]):
                 shutil.copyfile(s_, t)
             entry["sha256"] = sha256(moves[0][0])
-            pc = sd.volume_percentiles()
             head = [f"# Powder {name}, added from {one_line(os.path.basename(size_file))}",
-                    f"# read as {fmt}: {sd.kind}, {sd.basis} basis; volume d10/d50/d90 "
-                    f"{pc[10]:.4g} / {pc[50]:.4g} / {pc[90]:.4g} um"]
+                    f"# read as {fmt}: {sd.kind}, {sd.basis} basis; volume {sd.percentiles_text()} as read"]
             head += [f"# {one_line(n)}" for n in sd.notes]
             with open(moves[-1][0], "x", encoding="utf-8", newline="\n") as fh:
                 fh.write("\n".join(head) + "\n")

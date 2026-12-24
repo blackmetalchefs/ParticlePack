@@ -256,8 +256,9 @@ sieve amounts counted as 0).
 
 Exit codes of `python -m particula`: 0 done; 1 a run failed, a seed has no final pack, or `library
 check` found problems; 2 bad input (the message names the file, key or line); 3 an unexpected
-error in the tool (run again with `--traceback`); 130 stopped with Ctrl+C. On Ctrl+C `card run`
-starts no more seeds, stops the program runs it started (with everything they started) and writes
+error in the tool (run again with `--traceback`); 130 stopped with Ctrl+C; 143 `card run` stopped
+with SIGTERM (as `timeout`, a job runner or a CI step sends it) and 129 with SIGHUP. On Ctrl+C,
+SIGTERM or SIGHUP `card run` starts no more seeds, stops the program runs it started (with everything they started) and writes
 the report for the seeds that finished; on Windows the runs of `card run` also stop when its
 Python process is killed, while `runner.run()` and `card.run_card()` called from your own script
 tie only each run (and what it starts) to its own job, so processes your script starts stay yours.
@@ -275,21 +276,99 @@ Excel table is checked against the Median D of its own sheet and refused when th
 channel apart; a statistics sheet (a mean of several measurements) has none, so its d50 is compared
 with the other sheets' Median D values and a d50 outside their range is a warning.
 
-Known limits of the size readers (each is a row of the corpus test, so a change shows):
-- side-by-side column groups of several samples (as Malvern exports them) are refused without
-  saying why; export one sample per file;
+**Plain size files.** Every reader other than the WingSALD ones works out the layout of a file from
+its headers and numbers, and says so in a warning. When a file from another instrument is not read
+correctly, write it (or let `python -m particula import <file> --to-plain <out.csv>` write it, then
+check and fix it by hand) as a plain size file: UTF-8, comma separated, decimal point (scientific
+notation such as `4.5e1` is accepted), blank and `#` comment lines allowed above the header, then
+exactly one of these five headers and only numbers below it, sizes from 1e-4 to 1e6 um. Channels may
+have gaps between them and may come in any order (the order does not change the reading). A file whose first line
+that is not blank or a comment is one of the five headers (letter case, spaces and trailing commas
+aside) is a plain file and only the strict reader reads it: it is never handed to the guessing
+readers, so a file that is not UTF-8, or a header with a trailing comma, is an error naming the line.
+Such a file is read with no guessing; any deviation is an error naming the line. `--to-plain` writes
+any volume distribution or list of diameters the tools can read (a plain file in the layout it was
+read in, a sieve table as sieve cuts, a cumulative with material below its smallest size as a
+cumulative, channels given only by their centres as centres) and proves it before keeping it: it
+reads the written file back and keeps it only when that gives the same channels and d10/d50/d90;
+otherwise nothing is written and the message says why. It never overwrites a file, and it refuses a
+number-basis distribution (no plain layout holds one) and `--pan-lower-um` (in a plain sieve file
+the pan is the row with lower_um 0; edit that row of the written file instead, knowing that a row
+with lower_um above 0 is read as a class whose sizes are known).
+
+```
+# channel edges and volume percent (no overlaps; sum 100 within 0.5)
+lower_um,upper_um,volume_percent
+20,32,15
+32,45,50
+45,63,35
+```
+```
+# percent by volume below each size (non-decreasing, ends at 100 within 0.5)
+size_um,cum_volume_percent_under
+20,0
+32,15
+45,65
+63,100
+```
+```
+# one measured particle per line (number basis)
+diameter_um
+31.5
+40.2
+44.8
+```
+```
+# sieve cuts by weight (lower 0 for the pan; sum 100 within 0.5)
+lower_um,upper_um,weight_percent
+0,45,5
+45,63,40
+63,106,55
+```
+```
+# channel centres and volume percent (rising, at least two, sum 100 within 0.5)
+center_um,volume_percent
+15,30
+30,50
+60,20
+```
+Centres are used as the channel sizes, as for a table whose sizes are centres; where the d10/d50/d90
+need channel edges, they are taken halfway between neighbouring centres in log size, the outer ones
+half a step out.
+
+Known limits of the size readers (each is a row of the corpus test, so a change shows). Refused
+(nothing read; make a plain size file):
+- side-by-side column groups of several samples (as Malvern exports them, or two tables with an
+  empty column between) are refused, saying a size column repeats; export one sample per file;
+- a longer block of numbers with no recognised header beside the size table (a detector table, a
+  "Percentile" table) makes the file refused, naming that block's lines;
 - a cumulative column whose last cell is blank is used ahead of a differential column beside it,
   and the file is refused as ending below 100 %;
 - differential headers such as "Volume % in class below" or "(above background)" are read as
   cumulative and refused; rename the column (for example "Volume %");
-- a list of diameters with text columns beside it (an image label or name) finds no numbers, and a
-  "Total" row above such a list makes it refused; keep only the diameter column;
-- a WingSALD Excel table whose header repeats part way down is refused or read only to the repeat;
-- a table split by a blank line is read only to the blank (with a warning) when its sizes are not
-  sorted, its first column is the share or a constant sample number;
-- two samples one below the other with only a text line between them (no second header) are merged
-  (the warning says the shares sum to 200 %); one sample per file;
-- a title line or "n/a" inside a one-column list of diameters makes it refused as text in a column.
+- a list of diameters with text columns beside it (an image label or name), a "Total" row above
+  it, or a title line or "n/a" inside a one-column list is refused; keep only the diameter column;
+- a WingSALD Excel table whose header repeats after 30 rows is refused;
+- a table split by a blank line where the sizes are not sorted is refused.
+
+Read, with a warning besides the standing one, but not as a person would read it:
+- channels that overlap are read as given (the warning names the first overlap); which share lies
+  where in the overlap is not known, and `--to-plain` refuses such a reading;
+- a list of diameters with a title line part way down (a second image) is read only to the title;
+- a bare "Passing" column holding grams of a sample is read as percent;
+- a WingSALD Excel table whose header repeats after 40 or more rows is read only to the repeat,
+  the rest placed below the smallest size;
+- a table split by a blank line, when its first column is the share or a constant sample number,
+  is read only to the blank;
+- two samples one below the other with only a text line between them (no second header) are
+  merged (the warning says the shares sum to 200 %); one sample per file.
+
+Read with only the standing warning, and wrong (seen in the reviewers' test sets): sizes that are
+the upper or lower edge of each channel but are not named so are read as channel centres (the
+percentiles move by half a channel; give `--sizes edges --edge-side upper` (or `lower`) to `import`, or write a plain file with the edges); a mean,
+standard deviation or sum row with no label under a list of diameters is read as a particle; a
+list of diameters with gaps or several columns may be read only in part. This is why every guessed
+layout carries the standing warning: compare the d10/d50/d90 as read with the instrument's report.
 
 The run folder holds `choices.txt` (each automatic choice and the
 card key that overrides it), the size and parameter files, one folder per seed and
