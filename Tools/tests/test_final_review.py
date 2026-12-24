@@ -1176,12 +1176,13 @@ def test_a_card_run_stopped_with_sigterm_reports_and_leaves_no_program_running(t
 
 
 # --- pre-release review R1, R2, R6: stop signals in `card run` ----------------------------------------
-def _fake_runs(monkeypatch, on_seed1, kill_seconds=0.5, on_kill=None, wait_for_others=True):
+def _fake_runs(monkeypatch, on_seed1, kill_seconds=0.5, on_kill=None, wait_for_others=True, started=None):
     """runner.run stand-in: seed 1 calls on_seed1() then ends (once another seed has started, so that
     a stop it sends finds a run to stop); the others wait to be stopped and take kill_seconds to end
-    (as killing a run with everything it started does). `ended` lists them."""
+    (as killing a run with everything it started does). `ended` lists them. `started`: an Event
+    set when one of the others has started."""
     ended = []
-    another = threading.Event()
+    another = started or threading.Event()
 
     def fake_run(exe, params, wd, *, stop=None, seed=None, **k):
         os.makedirs(wd, exist_ok=True)
@@ -1401,7 +1402,8 @@ def test_a_dead_terminal_does_not_stop_card_run_from_reporting(tmp_path, lib, mo
 # --- pre-release review S1 to S3: a stop at the edges of `card run` -----------------------------------
 def _stop_as_a_seed_is_started(monkeypatch, at, raise_it):
     """run_plan's pool: raise_it() in the main thread just after seed number `at` was handed to it
-    (the worst moment: that seed is running and run_plan does not hold its future yet)."""
+    (the worst moment: run_plan does not hold its future yet). raise_it waits for that seed's run
+    to have started, so that there is a run to stop however late its worker is scheduled."""
     import concurrent.futures as cf
     pools = []
 
@@ -1427,8 +1429,9 @@ def test_a_stop_signal_while_the_seeds_are_started_stops_them_and_reports(tmp_pa
     # is written.
     import signal
     import particula.__main__ as M
-    pools = _stop_as_a_seed_is_started(monkeypatch, 2, lambda: signal.raise_signal(signal.SIGTERM))
-    ended = _fake_runs(monkeypatch, lambda: None, wait_for_others=False)
+    started = threading.Event()
+    pools = _stop_as_a_seed_is_started(monkeypatch, 2, lambda: (started.wait(10), signal.raise_signal(signal.SIGTERM)))
+    ended = _fake_runs(monkeypatch, lambda: None, wait_for_others=False, started=started)
     card = card_file(tmp_path, MONO + "seeds = 3\nparallel = 3\n", "s.toml")
     out = tmp_path / "run"
     assert M.main(["card", "run", card, "--exe", sys.executable, "--out", str(out)]) == 143
@@ -1443,8 +1446,9 @@ def test_ctrl_c_while_the_seeds_are_started_in_run_plan(tmp_path, lib, monkeypat
     import signal
     old = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
-        pools = _stop_as_a_seed_is_started(monkeypatch, 2, lambda: signal.raise_signal(signal.SIGINT))
-        ended = _fake_runs(monkeypatch, lambda: None, wait_for_others=False)
+        started = threading.Event()
+        pools = _stop_as_a_seed_is_started(monkeypatch, 2, lambda: (started.wait(10), signal.raise_signal(signal.SIGINT)))
+        ended = _fake_runs(monkeypatch, lambda: None, wait_for_others=False, started=started)
         plan = C.plan_card(C.read_card(card_file(tmp_path, MONO + "seeds = 3\nparallel = 3\n", "l.toml")))
         rep = C.run_plan(plan, str(tmp_path / "run"), "x.exe", log=lambda m: None)
     finally:
