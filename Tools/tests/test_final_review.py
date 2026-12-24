@@ -1176,16 +1176,21 @@ def test_a_card_run_stopped_with_sigterm_reports_and_leaves_no_program_running(t
 
 
 # --- pre-release review R1, R2, R6: stop signals in `card run` ----------------------------------------
-def _fake_runs(monkeypatch, on_seed1, kill_seconds=0.5, on_kill=None):
-    """runner.run stand-in: seed 1 calls on_seed1() then ends; the others wait to be stopped and take
-    kill_seconds to end (as killing a run with everything it started does). `ended` lists them."""
+def _fake_runs(monkeypatch, on_seed1, kill_seconds=0.5, on_kill=None, wait_for_others=True):
+    """runner.run stand-in: seed 1 calls on_seed1() then ends (once another seed has started, so that
+    a stop it sends finds a run to stop); the others wait to be stopped and take kill_seconds to end
+    (as killing a run with everything it started does). `ended` lists them."""
     ended = []
+    another = threading.Event()
 
     def fake_run(exe, params, wd, *, stop=None, seed=None, **k):
         os.makedirs(wd, exist_ok=True)
         if seed == 1:
+            if wait_for_others:
+                another.wait(10)
             on_seed1()
             return runner.RunResult(5, False, 0.1, wd, os.path.join(wd, "Output1"), os.path.join(wd, "run.log"))
+        another.set()
         stop.wait(20)
         time.sleep(kill_seconds / 2)
         if on_kill:
@@ -1391,3 +1396,132 @@ def test_a_dead_terminal_does_not_stop_card_run_from_reporting(tmp_path, lib, mo
     out = tmp_path / "run"
     assert M.main(["card", "run", card, "--exe", sys.executable, "--out", str(out)]) == 143
     assert (out / "report.txt").is_file()
+
+
+# --- pre-release review S1 to S3: a stop at the edges of `card run` -----------------------------------
+def _stop_as_a_seed_is_started(monkeypatch, at, raise_it):
+    """run_plan's pool: raise_it() in the main thread just after seed number `at` was handed to it
+    (the worst moment: that seed is running and run_plan does not hold its future yet)."""
+    import concurrent.futures as cf
+    pools = []
+
+    class Pool(cf.ThreadPoolExecutor):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.handed = 0
+            pools.append(self)
+
+        def submit(self, *a, **k):
+            f = super().submit(*a, **k)
+            self.handed += 1
+            if self.handed == at:
+                raise_it()
+            return f
+    monkeypatch.setattr(C.cf, "ThreadPoolExecutor", Pool)
+    return pools
+
+
+def test_a_stop_signal_while_the_seeds_are_started_stops_them_and_reports(tmp_path, lib, monkeypatch):
+    # S1: the signal lands while the seeds are handed to the pool. The seed already started is
+    # stopped and has ended before the command returns, the third is never started, and the report
+    # is written.
+    import signal
+    import particula.__main__ as M
+    pools = _stop_as_a_seed_is_started(monkeypatch, 2, lambda: signal.raise_signal(signal.SIGTERM))
+    ended = _fake_runs(monkeypatch, lambda: None, wait_for_others=False)
+    card = card_file(tmp_path, MONO + "seeds = 3\nparallel = 3\n", "s.toml")
+    out = tmp_path / "run"
+    assert M.main(["card", "run", card, "--exe", sys.executable, "--out", str(out)]) == 143
+    assert ended == [2]
+    assert pools[0].handed == 2
+    assert not any(t.is_alive() for t in pools[0]._threads)
+    assert "stopped with SIGTERM" in (out / "report.txt").read_text(encoding="utf-8")
+
+
+def test_ctrl_c_while_the_seeds_are_started_in_run_plan(tmp_path, lib, monkeypatch):
+    # S1, the library path
+    import signal
+    old = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        pools = _stop_as_a_seed_is_started(monkeypatch, 2, lambda: signal.raise_signal(signal.SIGINT))
+        ended = _fake_runs(monkeypatch, lambda: None, wait_for_others=False)
+        plan = C.plan_card(C.read_card(card_file(tmp_path, MONO + "seeds = 3\nparallel = 3\n", "l.toml")))
+        rep = C.run_plan(plan, str(tmp_path / "run"), "x.exe", log=lambda m: None)
+    finally:
+        signal.signal(signal.SIGINT, old)
+    assert rep["interrupted"] and rep["stopped_by"] == "Ctrl+C" and ended == [2]
+    assert not any(t.is_alive() for t in pools[0]._threads)
+    assert os.path.isfile(tmp_path / "run" / "report.txt")
+
+
+@pytest.mark.parametrize("where", ["shutdown", "build", "write"])
+def test_a_stop_signal_after_the_last_seed_ended_still_gives_the_whole_report(tmp_path, lib, monkeypatch, where):
+    # S2: every seed has ended; the signal lands while the pool is closed, while the report is
+    # built, or half-way through writing it (report.txt there, report.json empty, no seeds.csv).
+    # All three files are whole afterwards and the exit code is the signal's.
+    import signal
+    import particula.__main__ as M
+    from particula import report as R
+    fired = []
+
+    def once():
+        if not fired:
+            fired.append(where)
+            signal.raise_signal(signal.SIGTERM)
+
+    def fake_run(exe, params, wd, *, stop=None, seed=None, **k):
+        os.makedirs(wd, exist_ok=True)
+        return runner.RunResult(5, False, 0.1, wd, os.path.join(wd, "Output1"), os.path.join(wd, "run.log"))
+    monkeypatch.setattr(runner, "run", fake_run)
+    monkeypatch.setattr(runner, "use_session_job", lambda: None)
+    if where == "shutdown":
+        import concurrent.futures as cf
+
+        class Pool(cf.ThreadPoolExecutor):
+            def shutdown(self, *a, **k):
+                once()
+                return super().shutdown(*a, **k)
+        monkeypatch.setattr(C.cf, "ThreadPoolExecutor", Pool)
+    elif where == "build":
+        real_build = R.build
+        monkeypatch.setattr(R, "build", lambda folder: (once(), real_build(folder))[1])
+    else:
+        real_write = R.write
+
+        def write(rep, folder):
+            real_write(rep, folder)
+            if not fired:
+                open(os.path.join(folder, "report.json"), "w").close()
+                os.remove(os.path.join(folder, "seeds.csv"))
+            once()
+        monkeypatch.setattr(R, "write", write)
+    card = card_file(tmp_path, MONO + "seeds = 2\nparallel = 2\n", "e.toml")
+    out = tmp_path / "run"
+    assert M.main(["card", "run", card, "--exe", sys.executable, "--out", str(out)]) == 143
+    assert fired == [where]
+    assert "stopped with SIGTERM after every seed had ended" in (out / "report.txt").read_text(encoding="utf-8")
+    rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert rep["interrupted"] is True and rep["stopped_by"] == "SIGTERM"
+    assert (out / "seeds.csv").stat().st_size > 0
+
+
+def test_a_dead_pipe_is_found_when_the_report_is_printed_not_at_exit(monkeypatch):
+    # S3: text that stays in Python's buffer fails only when Python flushes at exit (exit code
+    # 120). `card run` flushes each print, so the dead stream is found, and silenced, at once.
+    import particula.__main__ as M
+
+    class Pipe(io.StringIO):
+        dead = True
+
+        def flush(self):
+            if self.dead:
+                raise OSError(22, "Invalid argument")
+    silenced = []
+    monkeypatch.setattr(M, "_silence", silenced.append)
+    pipe = Pipe()
+    monkeypatch.setattr(sys, "stdout", pipe)
+    try:
+        M._say("the report\n", end="")
+    finally:
+        pipe.dead = False
+    assert silenced == [pipe]

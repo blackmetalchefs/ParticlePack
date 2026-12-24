@@ -162,6 +162,7 @@ import io
 import math
 import os
 import re
+import threading
 import zipfile
 from dataclasses import dataclass, field
 
@@ -2649,6 +2650,9 @@ def _plain_difference(a: SizeData, b: SizeData) -> str:
     return ""
 
 
+_UMASK_LOCK = threading.Lock()
+
+
 def _place_new(tmp, path, data):
     """Put the verified file at `path` without ever replacing a file there: a hard link (which
     fails if the name exists, on every system), else an exclusive create with the same bytes."""
@@ -2709,8 +2713,9 @@ def write_plain(sd: SizeData, path) -> str:
             fh.write(data)
         # the mode a new file gets (0o666 less the umask), not the temporary file's 0o600; the
         # umask can only be read by setting it, so it is put back at once
-        mask = os.umask(0o022)
-        os.umask(mask)
+        with _UMASK_LOCK:                       # two calls at once must not take each other's 0o022 for the old value
+            mask = os.umask(0o022)
+            os.umask(mask)
         os.chmod(tmp, 0o666 & ~mask)
         try:
             back = read_plain(tmp)

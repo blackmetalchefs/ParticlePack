@@ -163,6 +163,7 @@ def _say(*args, file=None, **kw):
     the run, the report or the exit code. The dead stream is then pointed at the null device, so
     that Python's own flush at exit does not fail (exit 120) either."""
     stream = sys.stdout if file is None else file
+    kw.setdefault("flush", True)                 # a dead pipe is found here, not at Python's exit
     try:
         print(*args, file=stream, **kw)
     except (OSError, ValueError):

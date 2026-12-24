@@ -1883,3 +1883,44 @@ def test_without_hard_links_a_file_made_meanwhile_is_still_kept(tmp_path, monkey
         I.write_plain(sd, str(target))
     assert target.read_text(encoding="utf-8") == "theirs"
     assert sorted(os.listdir(tmp_path)) == ["a.csv", "o.csv"]
+
+
+def test_two_write_plain_calls_at_once_do_not_change_the_umask(tmp_path, monkeypatch):
+    # S4: the umask is read by setting it and putting it back. Two calls at once must not overlap
+    # there (the second would read the first one's stand-in value and "restore" that for good).
+    # A stand-in umask holds the first reader until a second one arrives, if it can.
+    import threading
+    state = {"mask": 0o077}
+    reading, overlap, both = set(), [], threading.Event()
+
+    def umask(new):
+        me = threading.get_ident()
+        old, state["mask"] = state["mask"], new
+        if me not in reading:                           # the read (by setting)
+            reading.add(me)
+            if len(reading) > 1:
+                overlap.append(old)
+                both.set()
+            else:
+                both.wait(0.5)
+        else:                                           # the putting back
+            reading.discard(me)
+        return old
+    monkeypatch.setattr(I.os, "umask", umask)
+    sd = I.read(write(tmp_path, "t.csv", "Lower (um),Upper (um),Volume %\n20,30,10\n30,45,40\n45,60,50\n"))
+    go, errors = threading.Barrier(2), []
+
+    def one(name):
+        try:
+            go.wait(5)
+            I.write_plain(sd, str(tmp_path / name))
+        except Exception as exc:                        # noqa: BLE001 (reported below)
+            errors.append(exc)
+    threads = [threading.Thread(target=one, args=(n,)) for n in ("a_plain.csv", "b_plain.csv")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert not errors and not overlap
+    assert state["mask"] == 0o077
+    assert (tmp_path / "a_plain.csv").is_file() and (tmp_path / "b_plain.csv").is_file()

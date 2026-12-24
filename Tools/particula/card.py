@@ -1966,8 +1966,28 @@ def run_plan(plan: Plan, out: str | None, exe: str, *, parallel: int | None = No
     interrupted = False
     how = ["Ctrl+C"]                         # or the signal's name (a KeyboardInterrupt with .how)
     pool = cf.ThreadPoolExecutor(max_workers=par)
-    futs = [pool.submit(one, s) for s in plan.seeds]
+    futs = []
+
+    def finish():
+        rep = report.build(out)
+        if interrupted:
+            done = sorted(results)
+            rep["interrupted"] = True
+            rep["stopped_by"] = how[0]
+            if len(done) == len(plan.seeds):
+                rep["warnings"].insert(0, f"stopped with {how[0]} after every seed had ended")
+            else:
+                rep["warnings"].insert(0, f"stopped with {how[0]}: " + (f"seeds {', '.join(str(x) for x in done)} ran; " if done else "")
+                                       + "the others did not run or were stopped, and are left out")
+        report.write(rep, out)
+        return rep
+
+    # One try from the first seed handed to the pool until the report is written: a stop anywhere
+    # in it (while seeds are being started, while they run, while the report is built or written)
+    # takes the same path below.
     try:
+        for s in plan.seeds:
+            futs.append(pool.submit(one, s))
         todo = set(futs)
         while todo:
             # polled, so Ctrl+C is seen at once on Windows too (a plain wait there is not interrupted)
@@ -1982,6 +2002,8 @@ def run_plan(plan: Plan, out: str | None, exe: str, *, parallel: int | None = No
                 else:
                     log(f"seed {seed}: exit {r['exit_code']}{' (killed at the time limit)' if r['timed_out'] else ''}, "
                         f"{r['seconds']:.0f} s")
+        pool.shutdown(wait=True)
+        return finish()
     except KeyboardInterrupt as exc:
         interrupted = True
         how[0] = getattr(exc, "how", "Ctrl+C")
@@ -1991,23 +2013,23 @@ def run_plan(plan: Plan, out: str | None, exe: str, *, parallel: int | None = No
         _absorbing(stop, lambda: [f.cancel() for f in futs])
         _absorbing(stop, lambda: log(f"{how[0]}: stopping the runs; seeds not started are not started"), retry=False)
         _absorbing(stop, lambda: _wait_all(futs))
-    finally:
-        if interrupted:
-            _absorbing(stop, lambda: pool.shutdown(wait=True))
-        else:
-            pool.shutdown(wait=True)
+        # also a seed handed to the pool just as the stop came (not yet in futs): it sees stop set
+        _absorbing(stop, lambda: pool.shutdown(wait=True))
+        _absorbing(stop, lambda: _collect(futs, results))
+        return _absorbing(stop, finish)
+    except BaseException:
+        pool.shutdown(wait=True)             # an error in one seed's result: the others end first
+        raise
 
-    def finish():
-        rep = report.build(out)
-        if interrupted:
-            done = sorted(results)
-            rep["interrupted"] = True
-            rep["stopped_by"] = how[0]
-            rep["warnings"].insert(0, f"stopped with {how[0]}: " + (f"seeds {', '.join(str(x) for x in done)} ran; " if done else "")
-                                   + "the others did not run or were stopped, and are left out")
-        report.write(rep, out)
-        return rep
-    return _absorbing(stop, finish) if interrupted else finish()
+
+def _collect(futs, results):
+    """The seeds that ended by themselves before a stop reached them and were not yet read."""
+    for f in futs:
+        if f.cancelled() or f.exception() is not None:
+            continue
+        seed, r = f.result()
+        if r is not None and not r.get("interrupted"):
+            results.setdefault(seed, r)
 
 
 def _wait_all(futs):
