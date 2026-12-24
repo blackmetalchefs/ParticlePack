@@ -427,3 +427,24 @@ def test_compare_pack_counts_grains_hidden_by_disappear_at_bottom_as_accounted_f
     (tmp_path / "RunInfo.json").write_text('{"requested_grains": 100}')
     assert P.main(["compare", str(res_file), str(pf), "--requested", "100"]) == 0
     assert "lost 20" in capsys.readouterr().out
+
+
+def test_compare_on_the_poured_file_does_not_use_the_final_hidden_count(tmp_path, capsys):
+    # 100 requested; RunInfo says 30 hidden (final pack, 70 saved); the poured pack holds 90:
+    # 100 - 90 - 30 would be -20. For the poured file the hidden count is not known: missing 10
+    hdr = ("Name PositionX PositionY PositionZ RotationEu1 RotationEu2 RotationEu3 ScaleX ScaleY "
+           "ScaleZ Mass Density Volume SurfaceArea")
+    for name, n in (("Results_poured.dat", 90), ("Results.dat", 70)):
+        (tmp_path / name).write_text(hdr + "\n" + "\n".join(f"B1-G1-I{i} 0 0 0 0 0 0 1 1 1 1 1 1 1" for i in range(n)) + "\n")
+    (tmp_path / "RunInfo.json").write_text('{"requested_grains": 100, "disappeared_grains": 30}')
+    pf = tmp_path / "Mix.txt"
+    P.write_psd(str(pf), P.PSD([1.0], [1.0]))
+    assert P.main(["compare", str(tmp_path / "Results_poured.dat"), str(pf), "--requested", "100"]) == 0
+    out = capsys.readouterr().out
+    assert "missing 10 (lost or hidden: the Disappear At Bottom count is not known for this pack)" in out
+    assert "lost -" not in out and "hidden by" not in out
+    assert P.main(["compare", str(tmp_path / "Results.dat"), str(pf), "--requested", "100"]) == 0
+    assert "hidden by Disappear At Bottom 30  saved 70  lost 0" in capsys.readouterr().out
+    # a hidden count that does not fit the pack never gives a negative lost
+    res = P.compare_pack(str(tmp_path / "Results_poured.dat"), P.PSD([1.0], [1.0]), 100, disappeared=30)
+    assert res["lost"] is None and res["missing"] == 10 and "lost -" not in P.format_compare(res)

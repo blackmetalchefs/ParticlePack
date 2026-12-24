@@ -23,7 +23,7 @@ def write_pack(path, d, spacing, radius, height, rho):
     n = int(radius / spacing) + 1
     zs = np.arange(d / 2, height, spacing)
     k = 0
-    for z in zs:
+    for z in (float(v) for v in zs):       # plain floats: a numpy 2 scalar repr is np.float64(...)
         for i in range(-n, n + 1):
             for j in range(-n, n + 1):
                 x, y = i * spacing, j * spacing

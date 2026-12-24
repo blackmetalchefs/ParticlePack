@@ -248,6 +248,7 @@ def check_parallel(n: int, where: str) -> int:
 GRAINS_MAX = 50000            # grains per pack ([run] grains and max_grains)
 SEEDS_MAX = 20                # seeds per card
 TIMEOUT_MAX_MINUTES = 2880    # [run] timeout_minutes and the computed time limit per run (two days)
+CARD_TIME_MAX_MINUTES = 5760  # batches of seeds x the time limit per run, for the whole card (four days)
 TAPS_MAX = 5000               # [run] taps ("Tap Count" is set by the tool from it)
 TIME_KEYS = ("Fixed Delta Time", "Time Scale", "Deposition Rate Per Sec", "Tap Rate", "Settle Max Time")
 # parameter-file keys of the shake (spec 8): a card models a pour and taps only
@@ -1146,6 +1147,12 @@ def plan_card(card: Card) -> Plan:
                         f"{TIMEOUT_MAX_MINUTES} to run with that limit")
     plan.timeout_s = float(timeout)
     batches = math.ceil(n_seeds / max(1, min(parallel, n_seeds)))
+    if batches * timeout > CARD_TIME_MAX_MINUTES * 60:
+        raise CardError(f"{card.path}: {n_seeds} seeds, {min(parallel, n_seeds)} at a time, make {batches} batches of "
+                        f"up to {duration(timeout, 3)} each ([run] timeout_minutes or the tool's limit), "
+                        f"{duration(batches * timeout, 3)} in all, more than the limit of {CARD_TIME_MAX_MINUTES} "
+                        "minutes for a card (CARD_TIME_MAX_MINUTES). Raise [run] parallel, give fewer seeds, "
+                        "or lower the time limit per run (fewer grains or taps, or [run] timeout_minutes)")
     choices.append(("Runs", f"{min(parallel, n_seeds)} at a time ([run] parallel"
                     + ("" if "parallel" in r else f"; rule: every seed at once, at most {PARALLEL_MAX} and the "
                        "logical cores, since a run with one job worker barely slows the others") + f"); time limit "

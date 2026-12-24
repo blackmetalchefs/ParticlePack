@@ -131,6 +131,8 @@ def _card_cmd(a):
     out = card.check_out(a.out) if a.out else None
     print(plan.choices_text())
     print(card.summary_line(plan))
+    from . import runner
+    runner.use_session_job()         # the tool's own process: its runs end with it, however it ends
     rep = card.run_plan(plan, out, exe, parallel=a.parallel, card_path=a.card,
                         log=lambda m: print(m, flush=True))
     print(report.text(rep), end="")

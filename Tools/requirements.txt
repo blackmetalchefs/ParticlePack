@@ -3,6 +3,8 @@
 #
 # The lower bounds are the oldest versions the test suite has been run with, not proven minimums.
 # The tests have passed with numpy 1.26.4 and 2.1.3, pandas 2.2.3, scipy 1.15.1 and pytest 8.3.4 on Python 3.12.
+# The card, report, importer and PSD tests have also passed with numpy 2.5.5, pandas 3.1.2 and
+# scipy 1.18.1 on Linux (Python 3.12).
 # matplotlib is not needed. psutil, when installed, lets the tests check that stopped runs leave no process.
 
 # run time

@@ -241,16 +241,16 @@ files beside it (`size_file` and `shape_file` are bare file names), and links or
 followed: a link out of these folders is refused like a path. Network (UNC) and device paths
 are refused before anything is opened. For a card you wrote yourself, `--allow-outside` on the
 command line of `card check` and `card run` lifts this (it is never a card key). Errors and notes
-about a file name the file, the line and what was expected. Of a size file they show only column
-headers, sheet names and sieve labels, cut to 40 printable characters, and nothing of an `.ocf`
-file but a `std:` value of up to three digits; a value from a library powder file or a shape
-setting is shown only when it is a number or a short plain text (up to 40 letters, digits, spaces
-and `. _ ( ) % / + -`). A size file may be at most 20 MB, 200,000 rows and 500 columns (an Excel
-workbook also at most 100 MB unpacked and 2 million cells); a card at most 50,000 grains, 20 seeds,
+about a file name the file, the line and what was expected. Text taken from a file (a size file,
+a powder file, a TOML file, a shape setting) is shown only cut to 40 printable characters, and
+numbers as they are; of an `.ocf` file only a `std:` value of up to three digits is shown. A size
+file may be at most 20 MB, 200,000 rows and 500 columns (an Excel workbook also at most 100 MB
+unpacked, 30 MB per sheet and 2 million cells per sheet, counted before it is opened); a card at most 50,000 grains, 20 seeds,
 `parallel` up to 8 and the logical cores, `taps` up to 5,000, and `timeout_minutes` up to 2,880;
 the time limit the tool works out for a run (from the grains, taps, time step and rates) must stay
 under 2,880 minutes too, or the card names what drives it (give `timeout_minutes` to run with a
-shorter limit). `card check` prints
+shorter limit), and the seeds of a card, batch after batch, may take at most 5,760 minutes in all.
+`card check` prints
 what each size reader read and assumed (unit, lines and blocks skipped, sheet and columns used, blank
 sieve amounts counted as 0).
 
@@ -258,8 +258,9 @@ Exit codes of `python -m particula`: 0 done; 1 a run failed, a seed has no final
 check` found problems; 2 bad input (the message names the file, key or line); 3 an unexpected
 error in the tool (run again with `--traceback`); 130 stopped with Ctrl+C. On Ctrl+C `card run`
 starts no more seeds, stops the program runs it started (with everything they started) and writes
-the report for the seeds that finished; on Windows the runs also stop when the Python process is
-killed.
+the report for the seeds that finished; on Windows the runs of `card run` also stop when its
+Python process is killed, while `runner.run()` and `card.run_card()` called from your own script
+tie only each run (and what it starts) to its own job, so processes your script starts stay yours.
 
 Size files can be Shimadzu WingSALD `.dat` or `.csv` exports, WingSALD II Excel reports, CSV or Excel tables of size
 channels (differential or cumulative), sieve analyses and lists of measured diameters (see

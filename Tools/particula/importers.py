@@ -33,7 +33,9 @@ Formats
              measurements under "Mean Value" (its "Std Dev" columns are not read). The first sheet
              with such a table is read (`sheet=` chooses another; a note names the others). Basis
              from the report's "Dim of Particle Amount" row (Volume) or a Q3 header, else `basis=`.
-             The table's d50 is compared with the sheet's (or the report's) Median D in a note.
+             Blank rows inside the table are skipped. When the sheet (or the report) gives a
+             Median D, the table's d50 must lie within one channel of it, else the file is refused.
+             Recognised in format auto when a sheet names WingSALD II and a sheet holds the table.
 `ls230`      Beckman Coulter LS 230 ASCII/table export: a table whose size column is the channel's
              LOWER edge ("Channel Diameter (Lower)" or a header with "lower") and a "Volume %" or
              "Number %" differential column (or "Cum. <" cumulative). Recognised by "LS 230",
@@ -46,10 +48,10 @@ Formats
              'Mesh size (um)' wins), or cut labels such as `-325/+400`,
              `+100`, with an optional `pan` row. The amount column is chosen by its header: weight or
              percent retained on each sieve, cumulative percent retained, or percent passing (the
-             cumulative kinds are turned into the amount on each sieve; their header needs % or a
-             mass unit, unless the column plainly is percent: passing starting at 100, cumulative
-             retained reaching 100). A blank or '-' amount counts as 0 in a retained column and is
-             refused in a cumulative or passing one. Several retained columns must
+             cumulative kinds are turned into the amount on each sieve; with no % and no mass unit
+             in the header, values within 0 to 100 are taken as percent with a warning). A blank or
+             '-' amount counts as 0 in a retained column and is refused on a sieve of a cumulative or
+             passing one (a blank pan row there is skipped: the pan is worked out). Several retained columns must
              agree, else `weight_column=` chooses. Weight is
              taken as volume (one material). The top sieve's upper edge and the pan's lower edge are
              not measured: weight on the top sieve gets an upper edge of sqrt(2) x its opening and the
@@ -63,22 +65,32 @@ Generic tables (CSV/TSV/Excel)
 ------------------------------
 - Extra lines above the header and a summary block below the numbers are skipped (and reported).
   A file with several blocks of numbers (a percentile table above or below the size table, a
-  'Mean' and its value, a date alone on a line, another sample) uses the longest block, or the
-  first when the blocks are equally long or repeat the same header, and a note names the lines
-  used and skipped; if that is the wrong block, keep only the size table. A text cell inside a
-  column of numbers (between two parts of it, with no blank line, header or summary label such
-  as 'Mean' between) is refused, as is text in the first row of numbers. Cells right of the
-  table after an empty column are not read (a note says so).
+  'Mean' and its value, a date alone on a line, another sample) uses the first block headed with
+  a size and a share column (a volume one before a number one); without such headers the longest
+  block, or the first when the blocks are equally long or repeat the same header. A note names
+  the lines used and skipped, and another table not used is a warning; if that is the wrong
+  block, keep only the size table. A text cell inside a column of numbers (a row with the table's
+  columns between two parts of it, with no blank line, header or summary label such as 'Mean'
+  between) is refused, as is text in the first row of numbers; a shorter line (a footnote) is
+  skipped. A blank line is bridged when the rows after it have the table's columns and go on with
+  its sizes in the same direction. Cells right of the table after an empty column are not read
+  (a note says so). A row of units only ('um', '%') under a row of names is a two-row header and
+  is joined with it.
 - Delimiter: comma, semicolon or tab, whichever splits the data rows into the same number of
   fields. With a semicolon or tab every comma in a number is a decimal comma (`12,5`); in a
   comma-delimited file a quoted `1,180` is a thousands separator and a quoted `12,5` a decimal
   comma. A column mixing decimal commas with decimal points is refused. A data row with more values
-  than the header has columns is refused. Columns headed like a row or channel number are skipped.
+  than the header has columns is refused. Columns headed like a row or channel number are skipped;
+  a column headed 'Channel', 'Ch.', 'No.', '#', 'Index', 'Bin' or 'Class' that holds consecutive
+  whole numbers is an index, not the size, when another column is headed as a size.
 - Units from the header: um, µm, micron, micrometer, mm, millimeter, nm, nanometer (`(µm)`,
-  `[um]`, `size_um`). A size column with no unit is taken as microns, and a note says so. A
+  `[um]`, `size_um`, also with a trailing dot: `(mm.)`). A size column with no unit is taken as
+  microns, and a note says so. A
   header with a length unit and no share word ('Size below (um)', 'Over (um)') is a size
   column: below/under/to name each channel's upper edge, over/above/from its lower edge.
-- A cumulative column given as fractions of 1 is refused (give percent); a differential column that
+- A cumulative column given as fractions of 1 is refused (give percent), and so is one with more
+  than 5 % below the smallest size or above the largest (the table looks incomplete); up to 5 % is
+  placed in a channel one log step beyond, with a note. A differential column that
   does not sum to 100 % is scaled to 100 with a warning note (or read as fractions when it sums to 1).
   A percent column over 105 % that rises or falls steadily with size is refused as probably
   cumulative, unless columns= names it a differential.
@@ -99,12 +111,13 @@ Limits
 ------
 A file over MAX_FILE_BYTES (20 MB), with more than MAX_ROWS (200,000) rows or a row of more than
 MAX_COLUMNS (500) columns is refused; so is an Excel workbook that unpacks to more than
-MAX_XLSX_UNPACKED_BYTES (100 MB) or holds more than MAX_CELLS (2,000,000) cells. Instrument
-exports are far smaller. Excel rows are read as stored, not padded to the sheet's stated width.
-Error messages and notes name the file, the line and what was expected. Of a size file's text they
-show only column headers, sheet names and sieve labels, cut to SHOW_CHARS (40) printable
-characters; never a cell's content otherwise, and nothing of an .ocf file except a std: value of
-up to three digits.
+MAX_XLSX_UNPACKED_BYTES (100 MB), has a sheet part over MAX_XLSX_SHEET_BYTES (30 MB) or a sheet
+with more than MAX_CELLS (2,000,000) cells (counted in the sheet's XML before the workbook is
+opened). Instrument exports are far smaller. Excel rows are read as stored, not padded to the
+sheet's stated width.
+Error messages, notes, `summary()` and `as_dict()` show text taken from a file only cut to
+SHOW_CHARS (40) printable characters, and numbers as they are; of an .ocf file they show only a
+std: value of up to three digits.
 
 Representative size of a channel with edges a < b: the geometric mean sqrt(a b), which is how
 WingSALD defines a channel's representative diameter on its log size scale (WingSALD manual,
@@ -121,6 +134,7 @@ import zipfile
 from dataclasses import dataclass, field
 
 import numpy as np
+from zlib import error as zlib_error
 
 
 class ImportError_(ValueError):
@@ -132,6 +146,7 @@ MAX_FILE_BYTES = 20_000_000      # largest size file read
 MAX_ROWS = 200_000               # most rows (lines) in a table
 MAX_COLUMNS = 500                # most columns in a row
 MAX_XLSX_UNPACKED_BYTES = 100_000_000   # most bytes an Excel workbook may unpack to
+MAX_XLSX_SHEET_BYTES = 30_000_000       # most bytes one sheet part (xl/worksheets/*.xml) may unpack to
 MAX_CELLS = 2_000_000            # most cells read from one Excel sheet
 SHOW_CHARS = 40                  # a header or label from a size file is shown at most this long
 
@@ -141,6 +156,11 @@ def _show(text) -> str:
     whitespace made one space, at most SHOW_CHARS characters (cut with '...')."""
     t = " ".join("".join(ch if ch.isprintable() else " " for ch in str(text)).split())
     return t if len(t) <= SHOW_CHARS else t[:SHOW_CHARS - 3] + "..."
+
+
+def _shown_value(v):
+    """A meta value as shown: numbers as they are, text cut like _show."""
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else _show(v)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -236,13 +256,13 @@ class SizeData:
         except ValueError:
             pass
         for k, v in self.meta.items():
-            lines.append(f"{k}: {v}")
+            lines.append(f"{_show(k)}: {_shown_value(v)}")
         lines += [f"note: {n}" for n in self.notes]
         return "\n".join(lines)
 
     def as_dict(self) -> dict:
         out = {"kind": self.kind, "basis": self.basis, "source": self.source, "format": self.format,
-               "notes": list(self.notes), "meta": dict(self.meta)}
+               "notes": list(self.notes), "meta": {_show(k): _shown_value(v) for k, v in self.meta.items()}}
         if self.kind == "diameters":
             out["diameters_um"] = self.diameters_um.tolist()
         else:
@@ -269,7 +289,8 @@ def from_edges(lower_um, upper_um, share, basis, *, source="", format="", notes=
 
 # ---------------------------------------------------------------------------------------------
 # Cumulative to channels
-def channels_from_cumulative(edges_um, cum_percent, *, source="", oversize=False, notes=None):
+def channels_from_cumulative(edges_um, cum_percent, *, source="", oversize=False, notes=None,
+                             instrument_range=False):
     """Channel edges and shares from a cumulative curve given at sizes (any order).
 
     Undersize Q at ascending edges e_0 < ... < e_m gives channels [e_i, e_i+1] with share
@@ -300,6 +321,15 @@ def channels_from_cumulative(edges_um, cum_percent, *, source="", oversize=False
     if Q[-1] > 100 + 0.5 or Q[0] < -0.5:
         raise ImportError_(f"{source}: cumulative values run from {Q[0]:g} to {Q[-1]:g}; expected percent from 0 to 100")
     lo, hi, share = list(e[:-1]), list(e[1:]), list(np.maximum(dq, 0.0))
+    if Q[0] > 5 and instrument_range:
+        # a WingSALD export lists the instrument's whole range: its smallest size is the instrument's
+        # smallest, so material below it is real (seen on full-range exports), not a cut table
+        notes.append(f"warning: {Q[0]:.4g} % of the volume lies below the instrument's smallest size {e[0]:.4g} um "
+                     "(more than 5 %); it is placed one log step below, so the fine end is uncertain")
+    elif Q[0] > 5:
+        raise ImportError_(f"{source}: the cumulative curve starts at {Q[0]:g} % at the smallest size {e[0]:g} um, "
+                           f"so {Q[0]:g} % lies below the smallest size; the table looks incomplete (a table cut at a "
+                           "lower size, or a blank row inside it): export the full range")
     if Q[0] > 1e-9:
         lo.insert(0, e[0] * e[0] / e[1])
         hi.insert(0, e[0])
@@ -434,6 +464,39 @@ def _check_unpacked(path):
         raise ImportError_(f"{path}: the workbook unpacks to {n / 1e6:.3g} MB, more than the "
                            f"{MAX_XLSX_UNPACKED_BYTES / 1e6:g} MB the readers take (MAX_XLSX_UNPACKED_BYTES); "
                            "export only the size table")
+    # each sheet part: its size, then its cells counted in the XML (a small file can hold a row of
+    # millions of empty cells that openpyxl would build in memory first)
+    cell_tag = re.compile(rb"<(?:[A-Za-z_][\w.-]*:)?c[\s/>]")
+    try:
+        with zipfile.ZipFile(path) as z:
+            for i in z.infolist():
+                if not re.fullmatch(r"xl/worksheets/[^/]+\.xml", i.filename):
+                    continue
+                if i.file_size > MAX_XLSX_SHEET_BYTES:
+                    raise ImportError_(f"{path}: a sheet part unpacks to {i.file_size / 1e6:.3g} MB, more than the "
+                                       f"{MAX_XLSX_SHEET_BYTES / 1e6:g} MB the readers take (MAX_XLSX_SHEET_BYTES); "
+                                       "export only the size table")
+                cells, tail = 0, b""
+                with z.open(i) as fh:
+                    while True:
+                        chunk = fh.read(1 << 20)
+                        if not chunk:
+                            break
+                        buf = tail + chunk
+                        cut = max(0, len(buf) - 64)              # a tag split by the chunk is counted next time
+                        cells += len(cell_tag.findall(buf, 0, cut)) if cut else 0
+                        tail = buf[cut:]
+                        if cells > MAX_CELLS:
+                            raise ImportError_(f"{path}: a sheet holds more than {MAX_CELLS:,} cells (MAX_CELLS); "
+                                               "export only the size table")
+                cells += len(cell_tag.findall(tail))
+                if cells > MAX_CELLS:
+                    raise ImportError_(f"{path}: a sheet holds more than {MAX_CELLS:,} cells (MAX_CELLS); "
+                                       "export only the size table")
+    except ImportError_:
+        raise
+    except (zipfile.BadZipFile, OSError, EOFError, ValueError, zlib_error) as exc:
+        raise ImportError_(f"{path}: not a readable Excel workbook ({type(exc).__name__})") from None
 
 
 def _rows_from_excel(path, sheet=None):
@@ -455,7 +518,7 @@ def _rows_from_excel(path, sheet=None):
                     if len(names) > 1 else [])
         else:
             if sheet not in names:
-                raise ImportError_(f"{path}: no sheet {sheet!r} among the workbook's {len(names)} sheets")
+                raise ImportError_(f"{path}: no sheet {_show(sheet)!r} among the workbook's {len(names)} sheets")
             ws, note = wb[sheet], [f"read sheet {_show(sheet)!r}"]
         if hasattr(ws, "reset_dimensions"):
             ws.reset_dimensions()          # rows as stored, not padded to the stated sheet width
@@ -525,12 +588,41 @@ def _header_like(row):
     return False
 
 
+def _continues(parsed, i, j, n):
+    """True when row n, after blank lines, continues the run of rows i..j-1: the same columns (its
+    last number in the run's last column) and the first column's sizes going on in the same
+    direction."""
+    width = max(parsed[k][4] for k in range(i, j) if parsed[k][0])
+    if parsed[n][4] != width:
+        return False
+    firsts = [parsed[k][1][0] for k in range(i, j) if parsed[k][0] and parsed[k][1] and parsed[k][1][0] is not None]
+    nxt = parsed[n][1][0] if parsed[n][1] else None
+    if nxt is None or not firsts:
+        return False
+    if len(firsts) < 2:
+        return nxt != firsts[-1]
+    step = firsts[-1] - firsts[-2]
+    return step != 0 and (nxt - firsts[-1]) * step > 0
+
+
+def _share_table(rows, a):
+    """(has a size and a share header, the share header says volume) for the block starting at a."""
+    _, cells = _header_row(rows, a)
+    if not cells:
+        return False, False
+    roles = [(_classify(c), c) for c in cells if c]
+    size = any(r in ("size", "lower", "upper") for r, _ in roles)
+    shares = [c for r, c in roles if r in ("diff", "cum", "cum_over", "q_ambiguous")]
+    return size and bool(shares), any(_basis_from(c) == "volume" for c in shares)
+
+
 def _numeric_block(rows, delim, path=""):
     """The table's numbers. Returns (start, stop, values, notes, tail_from).
 
     A block is a run of consecutive rows with at least one numeric cell and no text cell (blank
-    cells allowed; a blank line inside a block is bridged only when the rows on both sides end in
-    the same column). Cells right of the table, after an empty column, are not read (a note says
+    cells allowed; blank lines, and lines of text with fewer cells than the block has columns,
+    inside a block are bridged when the rows after them have the block's columns and go on with
+    its sizes in the same direction). Cells right of the table, after an empty column, are not read (a note says
     so). Several blocks: under the same header repeated, the file holds samples one below the
     other and the first is used; otherwise the longest block is used (the first of equal ones) and
     the others are skipped with a note (a percentile table, a summary, another sample). Refused: a
@@ -567,7 +659,14 @@ def _numeric_block(rows, delim, path=""):
             kinds.append(kd)
             raws.append(c if isinstance(c, str) else None)
         parsed.append((ok and any_num, vals, kinds, raws, last))
-    runs = []
+    def short(k, i, j):
+        """Row k is a line of text with fewer cells than the run i..j-1 has columns (a page line,
+        a footnote): not part of the column."""
+        width = max(parsed[m][4] for m in range(i, j) if parsed[m][0])
+        cells = [c for c in rows[k] if c is not None and str(c).strip()]
+        return not parsed[k][0] and 0 < len(cells) < width + 1 and _cell_number(cells[0], delim)[0] is None
+
+    runs, bridged = [], []
     i = 0
     while i < len(parsed):
         if parsed[i][0]:
@@ -576,12 +675,11 @@ def _numeric_block(rows, delim, path=""):
                 if parsed[j][0]:
                     j += 1
                     continue
-                if not _blank(rows[j]):
-                    break
                 n = j
-                while n < len(parsed) and _blank(rows[n]):
+                while n < len(parsed) and (_blank(rows[n]) or short(n, i, j)):
                     n += 1
-                if n < len(parsed) and parsed[n][0] and parsed[n][4] == parsed[j - 1][4]:
+                if n > j and n < len(parsed) and parsed[n][0] and _continues(parsed, i, j, n):
+                    bridged += [k for k in range(j, n) if not _blank(rows[k])]
                     j = n
                     continue
                 break
@@ -594,15 +692,19 @@ def _numeric_block(rows, delim, path=""):
     # a row of text inside a column of numbers: refused, it would split the column
     for (a0, b0), (a1, b1) in zip(runs, runs[1:]):
         between = rows[b0:a1]
-        if between and not any(_blank(r) for r in between) and not any(_header_like(r) for r in between) \
+        # a row whose first cell is a number is a data row with text in it, not a header
+        if between and not any(_blank(r) for r in between) \
+                and not any(_header_like(r) and not (r and _cell_number(r[0], delim)[0] is not None) for r in between) \
                 and not any(isinstance(c, str) and _SUMMARY.match(c) for r in between for c in r if c is not None) \
-                and all(len([c for c in r if c is not None and str(c).strip()]) <= parsed[b0 - 1][4] + 1 for r in between):
+                and all(len([c for c in r if c is not None and str(c).strip()]) == parsed[b0 - 1][4] + 1 for r in between):
             raise ImportError_(f"{path}, line {b0 + 1}: text inside a column of numbers (numbers on lines {a0 + 1} "
                                f"to {b0} and again from line {a1 + 1}); make it a number or blank, and keep only "
                                "the size table")
     # which block
     notes = [f"line {li + 1}: cells from column {c + 1} on (right of the table, after an empty column) not read"
              for li, c in side if any(a <= li < b for a, b in runs)]
+    notes += [f"line {k + 1}: a line of text with fewer cells than the table has columns, inside the table; "
+              "skipped (the rows after it go on with the same columns and sizes)" for k in bridged]
     s, e = runs[0]
     tail_from = e
     if len(runs) > 1:
@@ -614,10 +716,21 @@ def _numeric_block(rows, delim, path=""):
                          + ", ".join(str(k) for k in starts) + f"); used the first, lines {s + 1} to {e}")
             tail_from = runs[-1][1]
         else:
-            s, e = max(runs, key=lambda ab: (sum(1 for k in range(ab[0], ab[1]) if parsed[k][0]), -ab[0]))
+            tables = [(ab, *_share_table(rows, ab[0])) for ab in runs]
+            cand = [ab for ab, t, _ in tables if t]
+            vol = [ab for ab, t, v in tables if t and v]
+            if cand:
+                s, e = (vol or cand)[0]
+                why = "the first table by volume" if vol else "the first with size and share headers"
+            else:
+                s, e = max(runs, key=lambda ab: (sum(1 for k in range(ab[0], ab[1]) if parsed[k][0]), -ab[0]))
+                why = "the longest" if len({b - a for a, b in runs}) > 1 else "the first"
             others = [(a, b) for a, b in runs if (a, b) != (s, e)]
-            notes.append(f"the file holds {len(runs)} blocks of numbers: used lines {s + 1} to {e} (the "
-                         + ("longest" if len({b - a for a, b in runs}) > 1 else "first") + "); skipped "
+            for a, b in others:
+                if (a, b) in cand:
+                    notes.append(f"warning: another table in this file was not used (lines {a + 1} to {b}); if it "
+                                 "is the one wanted, keep only that table")
+            notes.append(f"the file holds {len(runs)} blocks of numbers: used lines {s + 1} to {e} ({why}); skipped "
                          + ", ".join((f"line {a + 1}" if b - a == 1 else f"lines {a + 1} to {b}") for a, b in others)
                          + " (a percentile table, a summary or another sample); if the wrong block was used, "
                          "keep only the size table")
@@ -656,12 +769,12 @@ def _numeric_block(rows, delim, path=""):
             for k, t in zip(idx, thou):
                 vals[k][c] = t
             thousands_cols.add(c)
-            notes.append(f"column {c + 1}: values such as {comma[0].strip()} read as thousands "
-                         f"({comma[0].strip().replace(',', '')}): read as decimal commas the column would not "
+            notes.append(f"column {c + 1}: values such as {_show(comma[0])} read as thousands "
+                         f"({_show(comma[0].strip().replace(',', ''))}): read as decimal commas the column would not "
                          "rise or fall steadily")
         else:
-            notes.append(f"column {c + 1}: values such as {comma[0].strip()} read as decimal commas "
-                         f"({comma[0].strip().replace(',', '.')}); if they are thousands, remove the commas")
+            notes.append(f"column {c + 1}: values such as {_show(comma[0])} read as decimal commas "
+                         f"({_show(comma[0].strip().replace(',', '.'))}); if they are thousands, remove the commas")
     if any("dcomma" in k for c, k in per_col.items() if c not in thousands_cols) and \
             not any(n.startswith("column ") and "decimal commas" in n for n in notes):
         notes.append("read decimal commas")
@@ -686,7 +799,7 @@ def _unit_factor(header):
     return None
 
 
-_BAD_UNIT = re.compile(r"[(\[]\s*(cm|m|dm|in|inch|inches|ft|feet|mil|mils|pm|\u00e5|angstroms?)\s*[)\]]"
+_BAD_UNIT = re.compile(r"[(\[]\s*(cm|m|dm|in|inch|inches|ft|feet|mil|mils|pm|\u00e5|angstroms?)\s*\.?\s*[)\]]"
                        r"|\b(cm|inch|inches|centimet(er|re)s?|angstroms?)\b|_(cm|in|m)\b")
 
 
@@ -761,8 +874,12 @@ def _basis_from(header):
     return None
 
 
-def _header_row(rows, start):
-    """The nearest non-blank row above the numeric block, if it holds text cells."""
+_UNIT_ONLY = re.compile(r"^[(\[]?\s*(µm|um|μm|mm|nm|microns?|%|vol\.?\s*%|num\.?\s*%)\s*\.?\s*[)\]]?$", re.I)
+
+
+def _header_row(rows, start, notes=None):
+    """The nearest non-blank row above the numeric block, if it holds text cells. A row of units
+    only ('um', '%') under a row of names is a two-row header: the two are joined cell by cell."""
     k = start - 1
     while k >= 0 and _blank(rows[k]):
         k -= 1
@@ -771,7 +888,25 @@ def _header_row(rows, start):
     cells = ["" if c is None else str(c).strip() for c in rows[k]]
     if not any(c and _cell_number(c, ";")[0] is None for c in cells):
         return None, None
+    if k > 0 and all(_UNIT_ONLY.match(c) for c in cells if c) and not _blank(rows[k - 1]):
+        above = ["" if c is None else str(c).strip() for c in rows[k - 1]]
+        if any(c and _cell_number(c, ";")[0] is None for c in above) and \
+                not any(_cell_number(c, ";")[0] is not None for c in above if c):
+            n = max(len(above), len(cells))
+            above, low = above + [""] * (n - len(above)), cells + [""] * (n - len(cells))
+            cells = [f"{a} {b}".strip() for a, b in zip(above, low)]
+            if notes is not None:
+                notes.append(f"two header rows (lines {k} and {k + 1}) joined: the column names above, their "
+                             "units below")
     return k, cells
+
+
+_INDEX_HEAD = re.compile(r"^(channel|ch\.?|no\.?|nr\.?|#|index|bin|class)(\s*(no\.?|nr\.?|number|#))?$")
+
+
+def _consecutive_whole(v):
+    v = v[np.isfinite(v)]
+    return len(v) >= 2 and bool(np.all(v == np.round(v))) and bool(np.all(np.abs(np.diff(v)) == 1))
 
 
 def read_table(path, *, sheet=None, basis=None, columns=None, sizes=None, edge_side=None,
@@ -801,7 +936,7 @@ def read_table(path, *, sheet=None, basis=None, columns=None, sizes=None, edge_s
     data = np.full((len(vals), ncol), np.nan)
     for i, v in enumerate(vals):
         data[i, :len(v)] = [np.nan if x is None else x for x in v]
-    hrow, header = _header_row(rows, start)
+    hrow, header = _header_row(rows, start, notes)
     if hrow is not None:
         nhead = max((i + 1 for i, h in enumerate(header) if h), default=0)
         for i, v in enumerate(vals):
@@ -820,17 +955,23 @@ def read_table(path, *, sheet=None, basis=None, columns=None, sizes=None, edge_s
             else:
                 matches = [i for i, h in enumerate(header) if h.strip().lower() == str(which).strip().lower()]
                 if not matches:
-                    raise ImportError_(f"{path}: no column headed {which!r} in the header"
+                    raise ImportError_(f"{path}: no column headed {_show(which)!r} in the header"
                                        + (f" on line {hrow + 1}" if hrow is not None else ""))
                 idx = matches[0]
             if not 0 <= idx < ncol:
-                raise ImportError_(f"{path}: column {which!r} is outside the table ({ncol} columns)")
+                raise ImportError_(f"{path}: column {_show(which)!r} is outside the table ({ncol} columns)")
             roles[role] = idx
         notes.append("columns as given: " + ", ".join(f"{k} = {_show(header[v]) or v}" for k, v in roles.items()))
     else:
         extra_amount = []
+        # a channel or row number column (consecutive whole numbers) is never the size when another
+        # column is headed as one
+        idx_cols = {i for i, h in enumerate(header[:ncol])
+                    if _INDEX_HEAD.match(h.strip().lower()) and _consecutive_whole(data[:, i])}
+        if not any(_classify(h) in ("size", "lower", "upper") for i, h in enumerate(header[:ncol]) if i not in idx_cols):
+            idx_cols = set()
         for i, h in enumerate(header[:ncol]):
-            r = _classify(h)
+            r = "index" if i in idx_cols else _classify(h)
             if r == "dlog":
                 raise ImportError_(f"{path}: column {i + 1} is a differential per log size (q/log x); "
                                    "export the differential percent per channel instead")
@@ -1121,10 +1262,10 @@ def read_sald_dat(path, *, basis=None) -> SizeData:
     pos = a[:, 0] > 0
     d, Q, diff = a[pos, 0], a[pos, 1], a[pos, 2]
     notes = [f"{n_rows} rows after PSD1; diameters are channel edges, cumulative % undersize at each"] + bnotes
-    lo, hi, q = channels_from_cumulative(d, Q, source=path, notes=notes)
+    lo, hi, q = channels_from_cumulative(d, Q, source=path, notes=notes, instrument_range=True)
     _check_diff_alignment(d, Q, diff, notes)
-    meta = {"measured": head.get("DATE", ""), "sample id": head.get("S ID", ""),
-            "refractive index": head.get("OP1", ""), "software": head.get("PROG", ""), **bmeta}
+    meta = {"measured": _show(head.get("DATE", "")), "sample id": _show(head.get("S ID", "")),
+            "refractive index": _show(head.get("OP1", "")), "software": _show(head.get("PROG", "")), **bmeta}
     return from_edges(lo, hi, q, b, source=path, format="sald_dat", notes=notes, meta=meta)
 
 
@@ -1141,7 +1282,7 @@ def read_sald_csv(path, *, basis=None) -> SizeData:
     meta = {}
     for r in rows[:k]:
         if len(r) >= 2 and r[0].strip() in ("File Name", "Sample ID", "Meas Date", "Ref Index", "Median D", "Meas Unit"):
-            meta[r[0].strip()] = r[1].strip()
+            meta[r[0].strip()] = _show(r[1])
     data = []
     for j, r in enumerate(rows[k + 1:], k + 2):
         if not r or not any(c.strip() for c in r):
@@ -1158,7 +1299,7 @@ def read_sald_csv(path, *, basis=None) -> SizeData:
     b, bnotes, bmeta = _ocf_basis(path, basis)
     pos = a[:, 0] > 0
     notes = [f"{len(a)} rows in the Diam/Cum%/Diff% table; diameters are channel edges"] + bnotes
-    lo, hi, q = channels_from_cumulative(a[pos, 0], a[pos, 1], source=path, notes=notes)
+    lo, hi, q = channels_from_cumulative(a[pos, 0], a[pos, 1], source=path, notes=notes, instrument_range=True)
     _check_diff_alignment(a[pos, 0], a[pos, 1], a[pos, 2], notes)
     meta.update(bmeta)
     return from_edges(lo, hi, q, b, source=path, format="sald_csv", notes=notes, meta=meta)
@@ -1237,8 +1378,8 @@ def _sald_xlsx_table(rows):
             if got:
                 started = True
                 data += got
-            elif started:
-                break
+            elif started and not _blank(r2):
+                break                       # a blank row is skipped: numbers under the columns may follow
         return h, groups, data
     return None
 
@@ -1277,10 +1418,10 @@ def read_sald_xlsx(path, *, basis=None, sheet=None) -> SizeData:
     with_table = [t for t, _, tb in tables if tb is not None]
     if sheet is not None:
         if sheet not in names:
-            raise ImportError_(f"{path}: no sheet {sheet!r} among the workbook's {len(names)} sheets")
+            raise ImportError_(f"{path}: no sheet {_show(sheet)!r} among the workbook's {len(names)} sheets")
         title, rows, tb = next(x for x in tables if x[0] == sheet)
         if tb is None:
-            raise ImportError_(f"{path}: sheet {sheet!r} holds no Diam/Cum%/Diff% table; the sheets with one: "
+            raise ImportError_(f"{path}: sheet {_show(sheet)!r} holds no Diam/Cum%/Diff% table; the sheets with one: "
                                f"{[_show(x) for x in with_table]}")
         notes = [f"read sheet {_show(title)!r}, as given"]
     else:
@@ -1320,7 +1461,7 @@ def read_sald_xlsx(path, *, basis=None, sheet=None) -> SizeData:
                                "Amount' Volume row); give basis='volume' or basis='number'")
     pos = a[:, 0] > 0
     d, Q, diff = a[pos, 0], a[pos, 1], a[pos, 2]
-    lo, hi, q = channels_from_cumulative(d, Q, source=path, notes=notes)
+    lo, hi, q = channels_from_cumulative(d, Q, source=path, notes=notes, instrument_range=True)
     _check_diff_alignment(d, Q, diff, notes)
     meta = {}
     med, where = _sald_xlsx_value(rows, "Median D"), "the sheet's"
@@ -1336,12 +1477,16 @@ def read_sald_xlsx(path, *, basis=None, sheet=None) -> SizeData:
         meta["Median D (um)"] = med
         e, c = d[::-1], Q[::-1]                     # ascending
         k = int(np.searchsorted(c, 50.0))
-        if 0 < k < len(e):
-            d50 = float(np.exp(np.interp(50.0, c[k - 1:k + 1], np.log(e[k - 1:k + 1]))))
-            ok = e[max(k - 2, 0)] <= med <= e[min(k + 1, len(e) - 1)]
-            notes.append(("" if ok else "warning: ") + f"d50 of the table {d50:.4g} um; {where} Median D "
-                         f"{med:.4g} um " + ("agrees (within one channel)" if ok else
-                                             "does not agree (more than one channel apart): check the sheet"))
+        if not 0 < k < len(e):
+            raise ImportError_(f"{path}: the table on sheet {_show(title)!r} does not reach 50 % (its cumulative runs "
+                               f"from {c[0]:g} to {c[-1]:g} %), so it cannot give {where} Median D {med:.4g} um; "
+                               "the table is incomplete: check the sheet, or export the distribution as .csv")
+        d50 = float(np.exp(np.interp(50.0, c[k - 1:k + 1], np.log(e[k - 1:k + 1]))))
+        if not e[max(k - 2, 0)] <= med <= e[min(k + 1, len(e) - 1)]:
+            raise ImportError_(f"{path}: the d50 of the table on sheet {_show(title)!r} is {d50:.4g} um, but {where} "
+                               f"Median D is {med:.4g} um, more than one channel apart: the table was not read as "
+                               "the report holds it; check the sheet, or export the distribution as .csv")
+        notes.append(f"d50 of the table {d50:.4g} um; {where} Median D {med:.4g} um agrees (within one channel)")
     return from_edges(lo, hi, q, b, source=path, format="sald_xlsx", notes=notes, meta=meta)
 
 
@@ -1371,7 +1516,7 @@ def mesh_to_um(mesh) -> float:
     """Nominal opening (um) of an ASTM E11 sieve number."""
     m = int(mesh)
     if m != mesh or m not in ASTM_E11_UM:
-        raise ImportError_(f"mesh {mesh!r} is not an ASTM E11 sieve number "
+        raise ImportError_(f"mesh {_shown_value(mesh)!r} is not an ASTM E11 sieve number "
                            f"({', '.join(str(k) for k in ASTM_E11_UM)}); give the opening in um")
     return float(ASTM_E11_UM[m])
 
@@ -1518,7 +1663,7 @@ def read_sieve(path=None, *, rows=None, mesh=None, pan_lower_um=None, sheet=None
             else:
                 m = [j for j, h in enumerate(header) if h.lower() == str(weight_column).strip().lower()]
                 if not m:
-                    raise ImportError_(f"{path}: no column headed {weight_column!r} in the header on line "
+                    raise ImportError_(f"{path}: no column headed {_show(weight_column)!r} in the header on line "
                                        f"{(hdr_i or 0) + 1}")
                 pick = m[0]
             kind = _weight_role(header[pick] if pick < len(header) else "") or "retained"
@@ -1540,6 +1685,18 @@ def read_sieve(path=None, *, rows=None, mesh=None, pan_lower_um=None, sheet=None
                                    "give a number, leave it blank or put '-' for none")
             return v
 
+        if kind != "retained":
+            # a blank pan row in a cumulative or passing column: the pan is 100 % retained or 0 %
+            # passing, recomputed below, so the row is skipped
+            keep_rows = []
+            for r, li in zip(body_rows, body_lines):
+                if str(r[0]).strip().lower() in _PAN and all(amount_of(r, j, li) is None for j in cols):
+                    notes.append(f"line {li}: the pan row is blank; skipped (in a "
+                                 + ("passing" if kind == "passing" else "cumulative")
+                                 + " column the pan is worked out from the finest sieve)")
+                    continue
+                keep_rows.append((r, li))
+            body_rows, body_lines = [r for r, _ in keep_rows], [li for _, li in keep_rows]
         vals = np.full((len(body_rows), len(cols)), np.nan)
         for n, (r, li) in enumerate(zip(body_rows, body_lines)):
             got = [amount_of(r, j, li) for j in cols]
@@ -1576,16 +1733,15 @@ def read_sieve(path=None, *, rows=None, mesh=None, pan_lower_um=None, sheet=None
             elif kind == "passing" and _MASS.search(ah):
                 raise ImportError_(f"{path}: the passing column is a mass; give percent passing "
                                    "(header with '%'), or the weight retained on each sieve")
-            elif abs(float(np.nanmax(amount)) - 100.0) <= 0.5:
-                notes.append(f"amount column {_show(amount_header)!r} names no unit; taken as percent ("
-                             + ("it starts at 100 on the top sieve)" if kind == "passing"
-                                else "it reaches 100 at the last row)"))
+            elif float(np.nanmin(amount)) >= 0 and float(np.nanmax(amount)) <= 100.5:
+                notes.append(f"warning: amount column {_show(amount_header)!r} taken as percent: the header names no "
+                             "unit (its values lie within 0 to 100; if they are grams, name the unit)")
             elif kind == "passing":
-                raise ImportError_(f"{path}: the passing column's header says no %, and the column does not "
-                                   "start at 100 on the top sieve; name it, for example 'Passing (%)'")
+                raise ImportError_(f"{path}: the passing column's header says no %, and its values run above 100; "
+                                   "name it, for example 'Passing (%)'")
             else:
-                raise ImportError_(f"{path}: the cumulative column's header says neither % nor a mass unit, and the "
-                                   "column does not reach 100; name it, for example 'Cumulative retained (%)' or "
+                raise ImportError_(f"{path}: the cumulative column's header says neither % nor a mass unit, and its "
+                                   "values run above 100; name it, for example 'Cumulative retained (%)' or "
                                    "'Cumulative retained (g)' (with a pan or total row)")
         notes.append(f"amount column {_show(amount_header)!r} read as "
                      + {"retained": "the amount retained on each sieve",
@@ -1619,7 +1775,7 @@ def read_sieve(path=None, *, rows=None, mesh=None, pan_lower_um=None, sheet=None
                 else:
                     plain.append((to_um(v), w, str(lab)))
             else:
-                cuts.append((*_parse_cut_label(lab, to_um), w, str(lab)))
+                cuts.append((*_parse_cut_label(lab, to_um), w, _show(lab)))
         except ImportError_ as exc:
             raise ImportError_(f"{src}, line {li}: {exc}") from None
     if plain and cuts:
@@ -1675,7 +1831,7 @@ def read_sieve(path=None, *, rows=None, mesh=None, pan_lower_um=None, sheet=None
         if len({o[0] for o in ops}) != len(ops):
             raise ImportError_(f"{src}: the same sieve appears twice")
         for i, (op, w, lab) in enumerate(ops):
-            classes.append((op, ops[i - 1][0] if i > 0 else None, w, f"on {lab}"))
+            classes.append((op, ops[i - 1][0] if i > 0 else None, w, f"on {_show(lab)}"))
         if kind == "retained":
             notes.append("each amount is what stayed ON that sieve (between its opening and the next larger one)")
     classes += [c for c in cuts]
@@ -1744,7 +1900,7 @@ def read_diameters(path, *, column=None, sheet=None, unit_um=None) -> SizeData:
     else:
         m = [i for i, h in enumerate(header) if h.strip().lower() == str(column).strip().lower()]
         if not m:
-            raise ImportError_(f"{path}: no column headed {column!r} in the header"
+            raise ImportError_(f"{path}: no column headed {_show(column)!r} in the header"
                                + (f" on line {hrow + 1}" if hrow is not None else ""))
         idx = m[0]
     d = np.array([v[idx] if idx < len(v) and v[idx] is not None else np.nan for v in vals], float)
@@ -1797,18 +1953,31 @@ def _header_cells(rows):
     return best or []
 
 
-def detect_format(path) -> tuple[str, str]:
-    """(format, why). Instrument files by their own markers; tables by their header row."""
+def _is_sald_report(path, sheet=None):
+    """True for a WingSALD II Excel report: a sheet names WingSALD II in its first 60 rows and a
+    sheet holds a Diam/Cum%/Diff% table (the reader then reads the sheet given, or refuses it with
+    the sheets that have one)."""
+    sheets = _excel_sheets(path)
+    marked = any("wingsald ii" in " ".join(" ".join("" if c is None else str(c) for c in r)
+                                           for r in rows[:60]).lower() for _, rows in sheets)
+    if not marked:
+        return False
+    return any(_sald_xlsx_table(rows) is not None for _, rows in sheets)
+
+
+def detect_format(path, sheet=None) -> tuple[str, str]:
+    """(format, why). Instrument files by their own markers; tables by their header row (of the
+    sheet given, for a workbook)."""
     ext = os.path.splitext(path)[1].lower()
-    rows, delim, _ = read_rows(path)
+    if ext in (".xlsx", ".xlsm") and _is_sald_report(path, sheet):
+        return "sald_xlsx", "WingSALD II Excel report (its version line and a Diam/Cum%/Diff% table)"
+    rows, delim, _ = read_rows(path, sheet)
     if ext in (".xlsx", ".xlsm"):
         head = " ".join(" ".join("" if c is None else str(c) for c in r) for r in rows[:60]).lower()
     else:
         head = _read_text(path)[:6000].lower()
     if ext == ".dat" and "psd1" in head and "wingsald" in head:
         return "sald_dat", "WingSALD .dat (PROG WingSALD and a PSD1 line)"
-    if ext in (".xlsx", ".xlsm") and "wingsald ii" in head:
-        return "sald_xlsx", "WingSALD II Excel report (its version line)"
     if '"diam","cum%","diff%"' in head.replace(" ", ""):
         return "sald_csv", "WingSALD .csv export (Diam/Cum%/Diff% table)"
     if re.search(r"\bls\s?230\b|coulter", head):
@@ -1855,7 +2024,7 @@ def read(path, format="auto", **options) -> SizeData:
     why = "as given"
     if format == "auto":
         try:
-            format, why = detect_format(path)
+            format, why = detect_format(path, options.get("sheet"))
         except (csv.Error, UnicodeError, zipfile.BadZipFile, EOFError, OSError) as exc:
             raise ImportError_(f"{path}: could not be read ({type(exc).__name__})") from None
     if format not in FORMATS:

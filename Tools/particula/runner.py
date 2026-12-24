@@ -19,11 +19,12 @@ on disk has changed.
 The program and everything it starts are stopped with it: at the time limit, when `stop` (a
 threading.Event) is set, and when this Python process dies. On Windows each run is started
 suspended inside its own job object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (ctypes, no extra
-package), so the player's crash handler is in the job too, and the job is ended as a whole. The
-first run also puts this Python process in a session job with the same limit, held only here:
-a process this Python starts is in it from its creation, so when Python dies even a run caught
-between its start and its own job (still suspended) ends with it; so does any other process this
-Python started after the first run. On
+package), so the player's crash handler is in the job too, and the job is ended as a whole.
+The command line (`python -m particula card run`, through use_session_job()) also puts its own
+Python process in a session job with the same limit, held only there: every process it starts
+is in that job from its creation, so a run caught between its suspended start and its own job
+ends with the tool too. A library call (run(), card.run_card()) does not, so processes the
+caller starts afterwards are not tied to it. On
 Linux each run gets its own session and its process group is killed. (PR_SET_PDEATHSIG is not
 used: it would need preexec_fn, which is unsafe with the threads that run seeds at once, so on
 Linux a parent killed with SIGKILL leaves its runs going until their own Max Run Time.)
@@ -170,6 +171,12 @@ def resolve_inside(base: str, value: str, what: str, suffix: str = "") -> str:
     return full
 
 
+def use_session_job():
+    """For the command line only: from the next run on, this Python process is in a job that ends
+    every process it started when it dies (see the module text). Not for library callers."""
+    _Child._session_wanted = True
+
+
 class _Child:
     """A started program run that can be killed with everything it started (see the module text)."""
 
@@ -181,6 +188,7 @@ class _Child:
             self.proc = subprocess.Popen(args, cwd=cwd, start_new_session=True)
 
     _session = None          # this Python's session job (see the module text): None not tried, 0 failed
+    _session_wanted = False  # set by use_session_job(): only the command line asks for it
 
     @classmethod
     def _session_job(cls, k32, make_job):
@@ -232,7 +240,8 @@ class _Child:
                 j = None
             return j
 
-        self._session_job(k32, make_job)
+        if _Child._session_wanted:
+            self._session_job(k32, make_job)
         job = make_job()
         if not job:
             return subprocess.Popen(args, cwd=cwd)              # no job: started as before

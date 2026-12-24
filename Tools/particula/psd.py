@@ -565,12 +565,15 @@ def sampled_rows(psd: PSD, *, multiplier: float = 1.0, offset: float = 0.0,
 
 def compare_pack(saved_diameters, psd: PSD, requested: int, *, edges=None,
                  max_classes: int = 12, multiplier: float = 1.0, offset: float = 0.0,
-                 volume_proportion: bool = False, disappeared: int = 0) -> dict:
+                 volume_proportion: bool = False, disappeared: int | None = 0) -> dict:
     """Expected and saved grain counts by size class.
 
     disappeared: grains the program hid with `Disappear At Bottom` (RunInfo.json
     `disappeared_grains`); they are accounted for, not lost: lost = requested - saved -
     disappeared, and the expected counts are for the requested - disappeared grains that stay.
+    disappeared=None: the hidden count is not known for this pack (a poured file; RunInfo.json
+    counts the final one): lost is None and "missing" (requested - saved) is lost or hidden.
+    lost is never negative: more saved than requested - disappeared gives lost None too.
 
     expected = requested * number share of the class; sd = sqrt(requested * P * (1 - P)), the
     sampling spread of the class count under random deposition (multinomial draw of `requested`
@@ -584,9 +587,11 @@ def compare_pack(saved_diameters, psd: PSD, requested: int, *, edges=None,
         saved_diameters = read_results_diameters(saved_diameters)
     s = _reals(saved_diameters, "saved diameters")
     requested = int(_real(requested, "requested", positive=True))
+    known = disappeared is not None
+    disappeared = 0 if disappeared is None else disappeared
     if isinstance(disappeared, bool) or not isinstance(disappeared, (int, np.integer)) or not 0 <= disappeared <= requested:
         raise ValueError(f"disappeared must be a whole number from 0 to requested ({requested}), "
-                         f"not {disappeared!r}")
+                         f"not {disappeared}")
     kept = requested - int(disappeared)
     if isinstance(max_classes, bool) or not isinstance(max_classes, (int, np.integer)) or max_classes < 1:
         raise ValueError(f"max_classes must be a whole number of at least 1, not {max_classes!r}")
@@ -610,8 +615,9 @@ def compare_pack(saved_diameters, psd: PSD, requested: int, *, edges=None,
                       "share": P, "expected": exp, "saved": n_saved,
                       "shortfall": exp - n_saved, "sd": sd,
                       "z": (exp - n_saved) / sd if sd > 0 else float("nan")})
-    return {"requested": int(requested), "disappeared": int(disappeared), "saved": int(len(s)),
-            "lost": int(kept - len(s)),
+    lost = kept - len(s) if known and kept >= len(s) else None
+    return {"requested": int(requested), "disappeared": int(disappeared) if known else None, "saved": int(len(s)),
+            "lost": lost, "missing": int(requested - len(s)),
             "unmatched": int(np.sum(near > 1e-3)), "classes": table}
 
 
@@ -632,7 +638,15 @@ def format_compare(res: dict, unit_um: float | None = None) -> str:
     u = unit_um
     hdr = f"{'class (units)':>22} {'share':>9} {'expected':>9} {'saved':>7} {'short':>8} {'sd':>7} {'z':>6}"
     hidden = f"hidden by Disappear At Bottom {res['disappeared']}  " if res.get("disappeared") else ""
-    out = [f"requested {res['requested']}  {hidden}saved {res['saved']}  lost {res['lost']}  "
+    if res["lost"] is not None:
+        lost = f"lost {res['lost']}"
+    elif res.get("disappeared") is None:
+        lost = (f"missing {res['missing']} (lost or hidden: the Disappear At Bottom count is not known for "
+                "this pack)")
+    else:
+        lost = (f"missing {res['missing']} (more grains saved than requested minus hidden: the hidden count "
+                "is not for this pack)")
+    out = [f"requested {res['requested']}  {hidden}saved {res['saved']}  {lost}  "
            f"saved diameters not within 0.1% of a PSD row: {res['unmatched']}", hdr]
     for r in res["classes"]:
         rng = f"{r['lo']:.4g}-{r['hi']:.4g}"
@@ -679,7 +693,7 @@ def main(argv=None) -> int:
     c.add_argument("--classes", type=int, default=12)
     c.add_argument("--disappeared", type=int, default=None,
                    help="grains hidden by Disappear At Bottom (default: disappeared_grains from the "
-                        "RunInfo.json beside the results file, else 0)")
+                        "RunInfo.json beside the results file, else 0; for Results_poured.dat not known)")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "make":
@@ -695,7 +709,9 @@ def main(argv=None) -> int:
         else:
             psd = read_psd(a.file, a.unit_um)
             gone = a.disappeared
-            if gone is None:
+            if gone is None and os.path.basename(a.results).lower() == "results_poured.dat":
+                gone = None      # RunInfo.json counts the hidden grains of the final pack only
+            elif gone is None:
                 gone = disappeared_from_run_info(os.path.join(os.path.dirname(os.path.abspath(a.results)),
                                                               "RunInfo.json"))
             res = compare_pack(a.results, psd, a.requested, max_classes=a.classes,

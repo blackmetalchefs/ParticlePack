@@ -554,11 +554,11 @@ def test_ctrl_c_stops_the_seeds_and_writes_the_report(tmp_path, lib, monkeypatch
 
 
 @pytest.mark.skipif(not os.environ.get("PARTICULA_EXE"), reason="needs PARTICULA_EXE")
-def test_ctrl_c_and_a_killed_parent_leave_no_program_running(tmp_path, lib):
+def test_ctrl_c_leaves_no_program_running(tmp_path, lib):
     """A real run: Ctrl+C in card run kills the program runs it started (checked by their PIDs,
-    never by name), and a Python process killed outright takes its runs with it (the job object)."""
+    never by name): the job object on Windows, the process group on Linux."""
     import _thread
-    psutil = pytest.importorskip("psutil")
+    pytest.importorskip("psutil")
     exe = os.environ["PARTICULA_EXE"]
     body = MONO + "seeds = 2\ngrains = 3000\ntaps = 100\nmax_grains = 3000\n"
     plan = C.plan_card(C.read_card(card_file(tmp_path, body)))
@@ -577,7 +577,16 @@ def test_ctrl_c_and_a_killed_parent_leave_no_program_running(tmp_path, lib):
     assert rep["interrupted"] and len(pids) == 2
     time.sleep(1.0)
     assert not any(_alive(p) for p in pids)
-    # a parent killed outright
+
+
+@pytest.mark.skipif(not os.environ.get("PARTICULA_EXE"), reason="needs PARTICULA_EXE")
+@pytest.mark.skipif(os.name != "nt", reason="Windows only: on Linux a card run killed outright (SIGKILL) "
+                    "leaves its runs going until their Max Run Time (no PR_SET_PDEATHSIG, see runner.py)")
+def test_a_card_run_killed_outright_leaves_no_program_running(tmp_path, lib):
+    """`python -m particula card run` killed outright takes its runs with it (the job objects)."""
+    psutil = pytest.importorskip("psutil")
+    exe = os.environ["PARTICULA_EXE"]
+    body = MONO + "seeds = 2\ngrains = 3000\ntaps = 100\nmax_grains = 3000\n"
     card = card_file(tmp_path, body, "k.toml")
     tools = os.path.dirname(os.path.dirname(os.path.abspath(C.__file__)))
     parent = subprocess.Popen([sys.executable, "-m", "particula", "card", "run", card, "--exe", exe, "--out",
@@ -691,7 +700,7 @@ def _file_link(link, target):
     try:
         os.symlink(target, link)
     except (OSError, NotImplementedError):
-        pytest.skip("file links cannot be made here (no privilege)")
+        pytest.skip("file links cannot be made here (Windows needs a privilege for them); these tests run on Linux, e.g. in WSL")
 
 
 @pytest.mark.parametrize("which", ["size_file", "ocf", "entry", "shape_file"])
@@ -810,45 +819,58 @@ def test_a_failed_resume_kills_the_suspended_process(tmp_path, monkeypatch):
 
 
 # --- review R8: library, shape and TOML messages do not repeat file content ------------------------
-def test_entry_values_in_messages_are_shown_only_when_short_and_plain(tmp_path):
+def test_text_from_a_file_in_messages_is_cut_to_40_characters(tmp_path):
+    # one rule (review S13): numbers as they are, text cut to 40 printable characters
     from particula.tomlio import shown
     assert shown(3.5) == "3.5" and shown(True) == "true" and shown("2026-13-01") == "'2026-13-01'"
-    assert shown("SECRETWORD " * 5) == "a text of 55 characters (not shown)"
-    assert shown("pass=x") == "a text of 6 characters (not shown)"
+    assert shown("SECRETWORD " * 5) == "'" + ("SECRETWORD " * 4)[:37] + "...'"
+    assert shown("a\x00b\n c") == "'a b c'"
     L = tmp_path / "L"
     L.mkdir()
-    secret = "my password is hunter2; do not share"
+    secret = "x" * 37 + "TAIL-NOT-SHOWN"
     (L / "p.toml").write_text(f'name = "p"\nmaterial = "m"\ndensity_g_cm3 = 4.5\ndensity_source = "s"\n'
                               f'size_source = "s"\ndate = "{secret}"\n[size]\ndiameters_um = [10.0]\n', encoding="utf-8")
-    with pytest.raises(LibraryError, match="date a text of 36 characters \\(not shown\\)") as e:
+    with pytest.raises(LibraryError, match="date 'x{37}\\.\\.\\.' must be a real date") as e:
         Library(str(L)).get("p")
-    assert "hunter2" not in str(e.value)
+    assert "TAIL" not in str(e.value)
     (L / "p.toml").write_text(f'name = "p"\nmaterial = "m"\ndensity_g_cm3 = 4.5\ndensity_source = "s"\n'
                               f'size_source = "s"\ndate = "2026-01-02"\n"{secret}" = 1\n[size]\ndiameters_um = [10.0]\n',
                               encoding="utf-8")
     with pytest.raises(LibraryError) as e:
         Library(str(L)).get("p")
-    assert "hunter2" not in str(e.value) and "unknown key a text of" in str(e.value)
+    assert "TAIL" not in str(e.value) and "unknown key 'xxx" in str(e.value)
     with pytest.raises(ValueError) as e:
         SH.parse_shape({"shape": "clump", "shape_settings": {"Spheres": secret}}, "w", str(tmp_path))
-    assert "hunter2" not in str(e.value) and "Spheres must be a number" in str(e.value)
+    assert "TAIL" not in str(e.value) and "Spheres must be a number" in str(e.value)
+    # a table declared twice: the parser's quoted table name is cut too
+    with pytest.raises(Exception) as e:
+        loads_toml(f'["{secret}"]\n["{secret}"]\n', "t.toml")
+    assert "TAIL" not in str(e.value) and "declare ('xxx" in str(e.value)
+
+
+def _parent_script(tmp_path, body):
+    tools = os.path.dirname(os.path.dirname(os.path.abspath(runner.__file__)))
+    script = tmp_path / "parent.py"
+    script.write_text("import subprocess, sys, time\n" f"sys.path.insert(0, {tools!r})\n"
+                      "from particula import runner\n" + body, encoding="utf-8")
+    return subprocess.Popen([sys.executable, str(script)], cwd=str(tmp_path), stdout=subprocess.PIPE, text=True)
+
+
+def _kill_left(pids):
+    for p in pids:
+        if _alive(p):
+            import psutil
+            psutil.Process(p).kill()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="the job object is Windows only")
-def test_a_python_killed_outright_takes_every_process_it_started_after_the_first_run(tmp_path):
-    # a run caught between its suspended start and its own job is in this Python's session job
-    # from its creation; a plain Popen started after the first run stands in for it here
-    tools = os.path.dirname(os.path.dirname(os.path.abspath(runner.__file__)))
-    script = tmp_path / "parent.py"
-    script.write_text(
-        "import subprocess, sys, time\n"
-        f"sys.path.insert(0, {tools!r})\n"
-        "from particula import runner\n"
-        "ch = runner._Child([sys.executable, '-c', 'import time; time.sleep(120)'], '.')\n"
-        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
-        "print(ch.proc.pid, p.pid, flush=True)\n"
-        "time.sleep(120)\n", encoding="utf-8")
-    parent = subprocess.Popen([sys.executable, str(script)], cwd=str(tmp_path), stdout=subprocess.PIPE, text=True)
+def test_the_command_line_killed_outright_takes_every_process_it_started(tmp_path):
+    # the command line asks for the session job: a run caught between its suspended start and its
+    # own job is in it from creation; a plain Popen started after the first run stands in for it
+    parent = _parent_script(tmp_path, "runner.use_session_job()\n"
+                            "ch = runner._Child([sys.executable, '-c', 'import time; time.sleep(120)'], '.')\n"
+                            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+                            "print(ch.proc.pid, p.pid, flush=True)\ntime.sleep(120)\n")
     pids = []
     try:
         pids = [int(x) for x in parent.stdout.readline().split()]
@@ -863,7 +885,65 @@ def test_a_python_killed_outright_takes_every_process_it_started_after_the_first
     finally:
         if parent.poll() is None:
             parent.kill()
-        for p in pids:
-            if _alive(p):
-                import psutil
-                psutil.Process(p).kill()
+        _kill_left(pids)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the job object is Windows only")
+def test_a_library_callers_own_process_outlives_its_normal_exit(tmp_path):
+    # a script does one run, starts its own viewer (detached, new process group) and exits: the
+    # viewer must keep running; only the run was tied to a job
+    parent = _parent_script(tmp_path,
+                            "ch = runner._Child([sys.executable, '-c', 'pass'], '.')\nch.proc.wait()\nch.close()\n"
+                            "v = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
+                            " creationflags=0x00000008 | 0x00000200)\n"
+                            "print(v.pid, flush=True)\n")
+    pids = []
+    try:
+        pids = [int(x) for x in parent.stdout.readline().split()]
+        assert parent.wait(timeout=30) == 0
+        time.sleep(1.0)
+        assert _alive(pids[0])
+    finally:
+        _kill_left(pids)
+
+
+def test_only_card_run_on_the_command_line_asks_for_the_session_job(tmp_path, lib, monkeypatch):
+    from particula.__main__ import main
+    monkeypatch.setattr(runner._Child, "_session_wanted", False)
+    seen = []
+    monkeypatch.setattr(C, "run_plan", lambda plan, out, exe, **k: seen.append(runner._Child._session_wanted)
+                        or {"seeds": [], "warnings": []})
+    monkeypatch.setattr("particula.report.text", lambda rep: "")
+    exe = tmp_path / "fake.exe"
+    exe.write_text("")
+    card = card_file(tmp_path, MONO + "grains = 300\n")
+    assert main(["card", "run", card, "--exe", str(exe), "--out", str(tmp_path / "o")]) == 0
+    assert seen == [True]
+    monkeypatch.setattr(runner._Child, "_session_wanted", False)
+    C.run_card(card, str(exe), str(tmp_path / "o2"), log=lambda *a: None)
+    assert seen == [True, False]                        # a library call leaves it off
+
+
+# --- review S7: the whole card's time is capped too ------------------------------------------------
+def test_a_card_whose_seeds_take_too_long_in_all_is_refused(tmp_path, lib):
+    # 20 seeds one at a time x 300 minutes = 6000 > 5760; at 288 minutes = 5760, the limit itself, it runs
+    body = MONO + "grains = 300\nseeds = 20\nparallel = 1\n"
+    with pytest.raises(C.CardError, match="20 seeds, 1 at a time, make 20 batches.*5760 minutes for a card"):
+        C.plan_card(C.read_card(card_file(tmp_path, body + "timeout_minutes = 300\n")))
+    assert C.plan_card(C.read_card(card_file(tmp_path, body + "timeout_minutes = 288\n", "b.toml"))).timeout_s == 288 * 60
+    p = C.plan_card(C.read_card(card_file(tmp_path, MONO + "grains = 300\nseeds = 20\nparallel = 2\ntimeout_minutes = 300\n",
+                                          "c.toml")))      # 10 batches x 300 = 3000
+    assert p.timeout_s == 300 * 60
+
+
+# --- review S18: numpy scalars never reach a file as np.float64(...) --------------------------------
+def test_numpy_scalars_are_written_as_plain_numbers():
+    from particula.tomlio import shown
+    from particula.params import fmt_number
+    assert dumps_value(np.float64(0.25)) == "0.25" and dumps_value(np.int64(3)) == "3"
+    assert dumps_value([np.float64(1.5), np.int32(2)]) == "[1.5, 2]"
+    assert loads_toml("k = " + dumps_value(np.float32(0.5)))["k"] == 0.5
+    assert shown(np.float64(1.5)) == "1.5" and shown(np.int64(7)) == "7"
+    assert fmt_number(np.float64(0.1)) == "0.1" and fmt_number(np.int64(4)) == "4"
+    with pytest.raises(ValueError, match="cannot write nan"):
+        dumps_value(np.float64("nan"))

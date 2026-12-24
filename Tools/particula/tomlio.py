@@ -6,6 +6,7 @@ the `tomli` package (the same parser, listed in requirements.txt for those versi
 from __future__ import annotations
 
 import math
+import numbers
 import re
 
 try:
@@ -28,7 +29,9 @@ def loads_toml(text: str, where: str = "<text>") -> dict:
     try:
         return _toml.loads(text)
     except _toml.TOMLDecodeError as exc:
-        raise TomlError(f"{where}: not valid TOML: {exc}") from None
+        # the parser quotes key and table names: cut them like any text from the file
+        msg = re.sub(r"'([^']*)'", lambda m: repr(cut(m.group(1))), str(exc))
+        raise TomlError(f"{where}: not valid TOML: {msg}") from None
     except RecursionError:
         raise TomlError(f"{where}: not valid TOML: values nested too deeply") from None
 
@@ -44,19 +47,27 @@ def load_toml(path: str) -> dict:
     return loads_toml(text, path)
 
 
-_PLAIN = re.compile(r"[A-Za-z0-9 ._()%/+-]{1,40}")
+SHOW_CHARS = 40          # text from a file is shown at most this long (the same rule as importers)
+
+
+def cut(text) -> str:
+    """Text from a file as a message shows it: printable characters only, runs of whitespace made
+    one space, at most SHOW_CHARS characters (cut with '...')."""
+    t = " ".join("".join(ch if ch.isprintable() else " " for ch in str(text)).split())
+    return t if len(t) <= SHOW_CHARS else t[:SHOW_CHARS - 3] + "..."
 
 
 def shown(v) -> str:
-    """A value from a file, for an error message: a number, true/false, or a short plain text (at
-    most 40 letters, digits, spaces and . _ ( ) % / + -) is shown; anything else is described but
-    not shown, so a message never repeats a file's content."""
+    """A value from a file, for an error message: numbers and true/false as they are, text cut to
+    SHOW_CHARS printable characters (cut()), anything else by its kind."""
     if isinstance(v, bool):
         return "true" if v else "false"
-    if isinstance(v, (int, float)):
-        return repr(v)
+    if isinstance(v, numbers.Integral):
+        return str(int(v))
+    if isinstance(v, numbers.Real):
+        return repr(float(v))        # float() first: a numpy 2 scalar's repr is np.float64(...)
     if isinstance(v, str):
-        return repr(v) if _PLAIN.fullmatch(v) else f"a text of {len(v)} characters (not shown)"
+        return repr(cut(v))
     return f"a {type(v).__name__} (not shown)"
 
 
@@ -64,12 +75,12 @@ def dumps_value(v) -> str:
     """A TOML value for a str, bool, int, float, list of those, or a flat dict (inline table)."""
     if isinstance(v, bool):
         return "true" if v else "false"
-    if isinstance(v, int):
-        return str(v)
-    if isinstance(v, float):
+    if isinstance(v, numbers.Integral):          # numpy integers too
+        return str(int(v))
+    if isinstance(v, numbers.Real):              # float() first: a numpy 2 scalar's repr is np.float64(...)
         if not math.isfinite(v):
-            raise ValueError(f"cannot write {v!r} to TOML")
-        return repr(v)
+            raise ValueError(f"cannot write {float(v)!r} to TOML")
+        return repr(float(v))
     if isinstance(v, str):
         esc = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\t": "\\t", "\r": "\\r"}
         out = "".join(esc.get(ch, ch) if (ch in esc or not (ord(ch) < 32 or ord(ch) == 0x7f))

@@ -110,9 +110,10 @@ def test_cumulative_undersize_and_oversize_give_the_same_channels(tmp_path):
 
 
 def test_cumulative_material_below_the_smallest_size_gets_a_channel(tmp_path):
-    # Q(10) = 10 %: a channel one log step below, [10^2/30, 10] = [3.333, 10], with 10 %; [10, 30] 90 %
-    sd = I.read(write(tmp_path, "c.csv", "Size um,Cumulative volume %\n10,10\n30,100\n"))
-    assert sd.lower_um == pytest.approx([100 / 30, 10], rel=TOL) and sd.share == pytest.approx([0.1, 0.9], rel=TOL)
+    # Q(10) = 4 % (at most 5 % is placed below): a channel one log step below, [10^2/30, 10] =
+    # [3.333, 10], with 4 %; [10, 30] 96 %
+    sd = I.read(write(tmp_path, "c.csv", "Size um,Cumulative volume %\n10,4\n30,100\n"))
+    assert sd.lower_um == pytest.approx([100 / 30, 10], rel=TOL) and sd.share == pytest.approx([0.04, 0.96], rel=TOL)
     assert any("below the smallest size" in n for n in sd.notes)
 
 
@@ -334,7 +335,7 @@ def test_pan_lower_edge_can_be_given(tmp_path):
 
 def test_laser_table_whose_title_mentions_mesh_is_a_table(tmp_path):
     sd = I.read(write(tmp_path, "t.csv", "Sample: Ti -325 mesh\nSize (um),Volume %,Cum. volume %\n"
-                                         "10,25,25\n20,50,75\n40,25,100\n"))
+                                         "10,5,5\n20,50,55\n40,45,100\n"))
     assert sd.format == "table"
 
 
